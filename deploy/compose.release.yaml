@@ -1,0 +1,16 @@
+x-release-control: &release-control
+  image: autoship-control:${AUTOSHIP_RELEASE:?required}
+  pull_policy: never
+
+services:
+  api:
+    <<: *release-control
+  scheduler:
+    <<: *release-control
+  supervisor:
+    <<: *release-control
+    environment:
+      SOURCE_ROOT: ${AUTOSHIP_RELEASE_SOURCE:?required}
+  web:
+    image: autoship-web:${AUTOSHIP_RELEASE:?required}
+    pull_policy: never

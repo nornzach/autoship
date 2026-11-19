@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "adapter": "general",
+  "repository": "nornzach/llm-calculate",
+  "baseBranch": "main",
+  "visibility": "public",
+  "language": "go",
+  "snapshot": {
+    "include": ["**/*.go", "go.mod", "README.md", "web/**", "data/**"],
+    "exclude": ["docs/**"],
+    "maxFiles": 60,
+    "maxFileBytes": 8388608,
+    "maxTotalBytes": 16777216
+  },
+  "context": {
+    "files": ["calc/calc.go", "main.go", "README.md", "go.mod", "main_test.go"],
+    "maxBytes": 262144
+  },
+  "scope": {
+    "editable": ["calc/calc.go", "main.go"],
+    "maxFiles": 2,
+    "maxFileBytes": 262144
+  },
+  "sourcePolicy": {
+    "kind": "go-ast",
+    "module": "llmcalc",
+    "allowedImports": [
+      "encoding/json", "fmt", "math", "slices", "sort", "strings",
+      "embed", "flag", "io", "io/fs", "log", "net/http", "net/http/httptest", "os", "path/filepath",
+      "errors", "strconv", "llmcalc/calc"
+    ]
+  },
+  "verification": {
+    "image": "sha256:9e00fed5e3a9b0923228c1825319398360e4cdcb72c5406e5be776b033eddc7f",
+    "memory": "1g",
+    "cpus": "2",
+    "pids": 128,
+    "timeoutMs": 180000,
+    "tmpfsExec": true,
+    "regression": [{ "name": "go-test", "argv": ["test", "-count=1", "./..."] }],
+    "acceptance": {
+      "kind": "go-test",
+      "mountPath": "zz_autoship_acceptance_test.go",
+      "packageDir": ".",
+      "testPrefix": "TestAutoshipAcceptance",
+      "argv": ["test", "-run", "^TestAutoshipAcceptance", "-count=1", "."]
+    },
+    "baselineRegression": true
+  },
+  "agent": { "contextWindow": 131072, "maxRequestBytes": 1048576, "maxOutputTokens": 4096 },
+  "ci": { "workflowPath": ".github/workflows/autoship-checks.yml", "jobs": ["regression"] },
+  "integration": { "merge": "auto", "method": "squash" },
+  "notify": { "issueComment": true }
+}

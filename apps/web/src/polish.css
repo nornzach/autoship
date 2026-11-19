@@ -1,0 +1,30 @@
+/* Global refinements: scrollbars, selection, motion and gentle card grouping.
+   Additive only — layout and design tokens stay in style.css. */
+* { scrollbar-width: thin; scrollbar-color: #d3d6de transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #d6d9e1; border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: #b9bdc9; background-clip: content-box; }
+*::-webkit-scrollbar-corner { background: transparent; }
+::selection { background: #e2def8; color: #3a3470; }
+
+button, a, summary, .pipeline-node-circle { transition: color .18s ease, background-color .18s ease, border-color .18s ease, box-shadow .18s ease, transform .15s ease, opacity .18s ease; }
+
+.attempt-block { margin-top: 16px; padding: 12px 14px; border: 1px solid #eef0f4; border-radius: 10px; background: #fcfcfe; }
+.attempt-block + .attempt-block { margin-top: 12px; }
+.evidence-summary { padding: 11px 13px 12px; margin-top: 10px; border: 1px solid #eef0f4; border-radius: 9px; background: #fff; }
+.evidence-summary.denied { border-color: #f0dcdd; background: #fdf7f7; }
+.execution-row { border-radius: 7px; }
+.model-ledger .table-scroll, .table-scroll { border-radius: 10px; }
+
+.task-header h1 { font-weight: 680; }
+.current-outcome { border-radius: 0 9px 9px 0; }
+.current-outcome.succeeded { border-left-color: #7fb89c; background: #f3f9f5; }
+.current-outcome.succeeded strong { color: #3f7a5f; }
+.current-outcome.succeeded p { color: #7fa290; }
+.current-outcome.failed, .current-outcome.waiting_model_capacity { border-left-color: #d8b077; background: #fbf6ec; }
+.current-outcome.failed strong, .current-outcome.waiting_model_capacity strong { color: #9a742f; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+}
