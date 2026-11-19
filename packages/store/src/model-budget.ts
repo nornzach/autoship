@@ -7,9 +7,19 @@ import { validClaim } from './claim.js';
 import { execute, rows, transaction } from './db.js';
 
 export interface ModelLimits { maxRequestBytes: number; maxCalls: number; maxOutputTokens: number; maxRunCalls?: number; allowedTools?: string[]; maxTools?: number }
-export function reservationMicrousd(limits?: Pick<ModelLimits, 'maxRequestBytes' | 'maxOutputTokens'>): number {
+// 1 USD per million tokens is exactly 1 microUSD per token, so list prices apply directly.
+export type RoutePricing = Pick<ModelRoute, 'provider'> & Partial<Pick<ModelRoute, 'inputUsdPerMtok' | 'outputUsdPerMtok'>>;
+interface Rates { input: number; output: number }
+const explicitRates = (route?: RoutePricing): Rates | null => typeof route?.inputUsdPerMtok === 'number' && typeof route.outputUsdPerMtok === 'number'
+  ? { input: route.inputUsdPerMtok, output: route.outputUsdPerMtok } : null;
+export function reservationMicrousd(limits?: Pick<ModelLimits, 'maxRequestBytes' | 'maxOutputTokens'>, route?: RoutePricing): number {
   // One token per UTF-8 byte bounds the verified tokenizer at cache-miss prices.
-  return Math.max(50000, Math.ceil((limits?.maxRequestBytes ?? 65536) * 0.3 + (limits?.maxOutputTokens ?? 4096) * 1.2));
+  // Routes without an explicit price keep the pilot price; configured prices raise the bound.
+  const rates = explicitRates(route) ?? { input: 0.3, output: 1.2 };
+  return Math.max(50000, Math.ceil((limits?.maxRequestBytes ?? 65536) * rates.input + (limits?.maxOutputTokens ?? 4096) * rates.output));
+}
+export function settlementRates(route: RoutePricing): Rates {
+  return explicitRates(route) ?? (route.provider === 'typesafe' ? { input: 0.042, output: 0 } : { input: 0.3, output: 1.2 });
 }
 export interface ModelContext { pool: Pool; purpose: string; claim?: Claim; limits?: ModelLimits; configuration?: ConfigurationSnapshot }
 export interface ModelSettlement { input: number; output: number; model: string; digest: string; cost: number }
@@ -17,7 +27,7 @@ export function reserveCall(context: ModelContext, route: ModelRoute, requestDig
   return transaction(context.pool, connection => reserveCallInTransaction(connection, context, route, requestDigest));
 }
 export async function reserveCallInTransaction(connection: PoolConnection, context: ModelContext, route: ModelRoute, requestDigest: string): Promise<string> {
-  const reservation = reservationMicrousd(context.limits);
+  const reservation = reservationMicrousd(context.limits, route);
   if (context.claim && !await validClaim(connection, context.claim)) throw new Error('lease_lost');
   const [budget] = await rows<{ limit_microusd: number | null; committed_microusd: number; max_calls: number | null; calls: number }>(connection,
     "SELECT * FROM model_budgets WHERE id = 'live-pilot' FOR UPDATE");

@@ -5,7 +5,8 @@ import { createCredential, getCredential, listCredentials, readCredential, recor
 import { credentialCreateSchema, modelBudgetLimits, type ModelBudget } from '../../../packages/contracts/src/connections.js';
 import type { CredentialKind } from '../../../packages/contracts/src/connections.js';
 import type { ModelRoute } from '../../../packages/contracts/src/delivery.js';
-import { validateLiveRoute } from '../../../packages/delivery/src/live-models.js';
+import { routeCredentialKinds, validateLiveRoute } from '../../../packages/delivery/src/live-models.js';
+import { modelProtocols } from '../../../packages/contracts/src/delivery.js';
 import { DomainError } from '../../../packages/core/src/invariants.js';
 import { execute, rows, transaction } from '../../../packages/store/src/db.js';
 import { resolveConfiguration } from '../../../packages/store/src/configuration-store.js';
@@ -17,8 +18,12 @@ export async function assertRouteCredential(store: Store, route: Pick<ModelRoute
   if (route.provider === 'mock') return;
   const credential = route.credentialRef ? await getCredential(store.pool, route.credentialRef) : null;
   if (!credential) throw new DomainError('credential_not_found', 404);
-  if (credential.kind !== (route.provider === 'typesafe' ? 'typesafe' : 'deepseek')) throw new DomainError('credential_kind_mismatch', 400);
+  if (!(routeCredentialKinds(route) as readonly CredentialKind[]).includes(credential.kind)) throw new DomainError('credential_kind_mismatch', 400);
 }
+
+// Specific, actionable reasons are safe to expose; anything else stays generic.
+export const routeValidationCode = (error: unknown) => error instanceof Error
+  && ['model_protocol_not_supported', 'model_price_required', 'credential_not_configured', 'endpoint_not_allowlisted'].includes(error.message) ? error.message : 'live_route_not_supported';
 
 export function connectionsApi(app: FastifyInstance, store: Store): void {
   app.get('/api/connections', async (_request, reply) => {
@@ -84,25 +89,28 @@ export function connectionsApi(app: FastifyInstance, store: Store): void {
     }
     return reply.header('Cache-Control', 'no-store').send({ credential: await getCredential(store.pool, credential.id) });
   });
-  app.post<{ Body: Pick<ModelRoute, 'id' | 'name' | 'role' | 'provider' | 'model' | 'endpoint' | 'credentialRef'> }>('/api/models', {
+  app.post<{ Body: Pick<ModelRoute, 'id' | 'name' | 'role' | 'provider' | 'model' | 'endpoint' | 'credentialRef' | 'protocol' | 'inputUsdPerMtok' | 'outputUsdPerMtok'> }>('/api/models', {
     schema: { body: { type: 'object', additionalProperties: false,
       required: ['id', 'name', 'role', 'provider', 'model', 'endpoint', 'credentialRef'], properties: {
         id: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' }, name: { type: 'string', minLength: 1, maxLength: 160 },
         role: { enum: ['decision', 'coding'] }, provider: { enum: ['typesafe', 'openai'] },
         model: { type: 'string', minLength: 1, maxLength: 160 }, endpoint: { type: 'string', minLength: 1, maxLength: 512 },
         credentialRef: credentialIdSchema,
+        protocol: { enum: [...modelProtocols] },
+        inputUsdPerMtok: { anyOf: [{ type: 'number', exclusiveMinimum: 0, maximum: 100000 }, { type: 'null' }] },
+        outputUsdPerMtok: { anyOf: [{ type: 'number', exclusiveMinimum: 0, maximum: 100000 }, { type: 'null' }] },
       } } },
   }, async (request, reply) => {
-    const input = request.body;
-    const route: ModelRoute = { ...input, revision: 1, probeStatus: 'not_probed', probeReason: null, probeDigest: null };
+    const { protocol = 'openai_chat', inputUsdPerMtok = null, outputUsdPerMtok = null, ...input } = request.body;
+    const route: ModelRoute = { ...input, protocol, inputUsdPerMtok, outputUsdPerMtok, revision: 1, probeStatus: 'not_probed', probeReason: null, probeDigest: null };
     const { allowedModelOrigins } = (await resolveConfiguration(store.pool)).values.runtime;
-    try { validateLiveRoute(route, allowedModelOrigins); } catch { throw new DomainError('live_route_not_supported', 400); }
+    try { validateLiveRoute(route, allowedModelOrigins); } catch (error) { throw new DomainError(routeValidationCode(error), 400); }
     await assertRouteCredential(store, route);
     try {
       await transaction(store.pool, async connection => {
-        await execute(connection, 'INSERT INTO model_routes(id,name,role,provider,model,endpoint,credential_ref) VALUES (?,?,?,?,?,?,?)',
-          [route.id, route.name, route.role, route.provider, route.model, route.endpoint, route.credentialRef]);
-        await execute(connection, "INSERT INTO configuration_audit(kind,data) VALUES ('route.created',?)", [JSON.stringify({ routeId: route.id, credentialId: route.credentialRef })]);
+        await execute(connection, 'INSERT INTO model_routes(id,name,role,provider,model,endpoint,protocol,input_usd_per_mtok,output_usd_per_mtok,credential_ref) VALUES (?,?,?,?,?,?,?,?,?,?)',
+          [route.id, route.name, route.role, route.provider, route.model, route.endpoint, protocol, inputUsdPerMtok, outputUsdPerMtok, route.credentialRef]);
+        await execute(connection, "INSERT INTO configuration_audit(kind,data) VALUES ('route.created',?)", [JSON.stringify({ routeId: route.id, credentialId: route.credentialRef, protocol, inputUsdPerMtok, outputUsdPerMtok })]);
       });
     } catch (error) {
       if ((error as { code?: string }).code === 'ER_DUP_ENTRY') throw new DomainError('route_id_exists', 409);

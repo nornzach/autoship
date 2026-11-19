@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Pool } from 'mysql2/promise';
+import { credentialKinds } from '../../contracts/src/connections.js';
 import type { CredentialKind, CredentialView } from '../../contracts/src/connections.js';
 import { DomainError } from '../../core/src/invariants.js';
 import { execute, rows, transaction } from './db.js';
@@ -54,7 +55,7 @@ export async function getCredential(pool: Pool, id: string): Promise<CredentialV
 // part of CredentialInput or the HTTP schema. Even migration cannot overwrite.
 export async function createCredential(pool: Pool, input: CredentialInput, optionalId?: string): Promise<CredentialView> {
   if (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 160
-    || !['github', 'typesafe', 'deepseek'].includes(input.kind)
+    || !credentialKinds.includes(input.kind)
     || typeof input.secret !== 'string' || !input.secret.trim() || input.secret.length > 8192) {
     throw new DomainError('invalid_credential', 400);
   }
@@ -92,10 +93,10 @@ export async function createCredential(pool: Pool, input: CredentialInput, optio
 
 // Reading is a trusted-server operation. Probe readiness is checked by callers;
 // a failed probe must not prevent reading the immutable value for a later probe.
-export async function readCredential(pool: Pool, id: string, expectedKind: CredentialKind): Promise<string> {
+export async function readCredential(pool: Pool, id: string, expectedKind: CredentialKind | readonly CredentialKind[]): Promise<string> {
   const [row] = await rows<SecretRow>(pool, 'SELECT id, kind, ciphertext, iv, tag FROM credentials WHERE id = ?', [id]);
   if (!row) throw new DomainError('credential_not_found', 404);
-  if (row.kind !== expectedKind) throw new DomainError('credential_kind_mismatch', 409);
+  if (!(Array.isArray(expectedKind) ? expectedKind as readonly CredentialKind[] : [expectedKind]).includes(row.kind)) throw new DomainError('credential_kind_mismatch', 409);
   const key = await masterKey();
   try {
     if (!Buffer.isBuffer(row.ciphertext) || row.ciphertext.length === 0

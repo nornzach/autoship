@@ -56,6 +56,7 @@ export function useExecution(token: string, projectId: string) {
   const save = useMutation({
     mutationFn: (route: ModelRoute) => api(token, `/models/${route.id}`, { method: 'PUT', body: JSON.stringify({
       revision: route.revision, name: route.name, model: route.model, endpoint: route.endpoint, credentialRef: route.credentialRef,
+      ...(route.provider === 'openai' ? { protocol: route.protocol ?? 'openai_chat', inputUsdPerMtok: route.inputUsdPerMtok ?? null, outputUsdPerMtok: route.outputUsdPerMtok ?? null } : {}),
     }) }),
     onMutate: () => setFeedback(''),
     onSuccess: async () => { setFeedback('路线已保存，需要重新运行连接与 Agent 组合探针。'); await refresh(); },

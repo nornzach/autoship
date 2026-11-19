@@ -3,7 +3,8 @@ import { useQuery } from '@tanstack/react-query';
 import type { ArtifactView, DeliveryView } from '../../../packages/contracts/src/delivery.js';
 import { usesRepositoryScope } from '../../../packages/contracts/src/profile.js';
 import { api, errorText } from './api.js';
-import { reasonText, text } from './task-presenter.js';
+import { text } from './task-presenter.js';
+import { CodingRounds } from './task-rounds.js';
 import { Icon } from './icons.js';
 
 function Code({ source }: { source: string }) {
@@ -91,8 +92,8 @@ export function TaskInspector({ token, projectId, runId, view }: { token: string
       {view.data.acceptance && <div><dt>独立验收</dt><dd>{view.data.acceptance.authorModel}<small>包 {view.data.acceptance.packageDir} · {view.data.acceptance.digest.slice(0, 12)}</small></dd></div>}
     </dl>
     {view.data.baseline && <div className={`verification-line ${view.data.baseline.reproduced ? 'passed' : ''}`}><Icon name={view.data.baseline.reproduced ? 'check' : 'clock'} size={15} /><div><strong>基线复现缺陷</strong><span>{view.data.baseline.reproduced ? '原始代码出现预期断言失败，验收测试由模型独立编写' : '尚未记录复现结果'}</span></div></div>}
-    {!!view.data.repairCount && <p className="notice warning">已进行 {view.data.repairCount} 次有界修复{view.data.repairContext?.length ? `（${view.data.repairContext.map(r => reasonText(r.reason)).join('、')}）` : ''}，仍未通过则停止。</p>}
     </section>}
+    {!isPullRequest && <CodingRounds view={view} />}
     {!isPullRequest && <section className="inspector-section"><h2><Icon name="shield" size={16} />独立验证</h2>
       <div className={`verification-line ${baselineFailed ? 'passed' : ''}`}><Icon name={baselineFailed ? 'check' : 'clock'} size={15} /><div><strong>基线复现问题</strong><span>{baselineFailed ? '原始代码出现预期断言失败' : '尚无已记录的复现结果'}</span></div></div>
       <div className={`verification-line ${verification?.passed ? 'passed' : ''}`}><Icon name={verification?.passed ? 'check' : 'clock'} size={15} /><div><strong>隔离回归与验收</strong><span>{verification?.passed ? `${verification.runs} 次独立容器验证通过` : '尚无已保存的独立验证通过回执'}</span></div></div>

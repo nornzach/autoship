@@ -2,10 +2,16 @@ import type { Stage, ProjectEvent, RunStatus } from './index.js';
 import type { RepositoryProfile } from './profile.js';
 import type { AuditBoundary, ConfigurationSnapshot } from './configuration.js';
 
+// Upstream wire format of a coding route. Agents always talk to the per-attempt
+// broker in their own dialect; the control plane converts to this one.
+export const modelProtocols = ['openai_chat', 'anthropic_messages', 'openai_responses'] as const;
+export type ModelProtocol = typeof modelProtocols[number];
 export interface ModelRoute {
   id: string; name: string; role: 'decision' | 'coding'; provider: 'mock' | 'openai' | 'typesafe';
   model: string; endpoint: string; credentialRef: string | null; revision: number;
   probeStatus: string; probeReason: string | null; probeDigest: string | null;
+  // Absent on rows predating configurable routes: openai_chat and the built-in pilot price.
+  protocol?: ModelProtocol; inputUsdPerMtok?: number | null; outputUsdPerMtok?: number | null;
 }
 export interface DecisionModelResponse {
   model: string;

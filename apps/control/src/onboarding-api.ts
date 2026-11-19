@@ -77,7 +77,7 @@ export function onboardingApi(app: FastifyInstance, store: Store): void {
     const [budget] = await rows<{ limit_microusd: number | null; committed_microusd: number; calls: number; max_calls: number | null }>(store.pool,
       "SELECT limit_microusd,committed_microusd,calls,max_calls FROM model_budgets WHERE id='live-pilot'");
     const budgetReady = Boolean(budget && (budget.max_calls === null || budget.calls < budget.max_calls)
-      && (budget.limit_microusd === null || budget.limit_microusd - budget.committed_microusd >= reservationMicrousd(profile?.agent)));
+      && (budget.limit_microusd === null || budget.limit_microusd - budget.committed_microusd >= reservationMicrousd(profile?.agent, coding)));
     const executorList = await executors.list();
     const executor = executorList.find(item => item.id === (config?.executorId ?? 'primary'));
     const githubReady = credential?.kind === 'github' && (credential.status === 'ready' || repositoryReady);

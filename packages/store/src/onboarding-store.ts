@@ -57,7 +57,8 @@ export async function assertProjectOnboarding(connection: PoolConnection, config
 }
 
 const routeColumns = `id, name, role, provider, model, endpoint, credential_ref AS credentialRef,
-  revision, probe_status AS probeStatus, probe_reason AS probeReason, probe_digest AS probeDigest`;
+  revision, probe_status AS probeStatus, probe_reason AS probeReason, probe_digest AS probeDigest,
+  protocol, CAST(input_usd_per_mtok AS DOUBLE) AS inputUsdPerMtok, CAST(output_usd_per_mtok AS DOUBLE) AS outputUsdPerMtok`;
 const checkColumns = `id, kind, project_id AS projectId, route_id AS routeId, agent_id AS agentId,
   COALESCE(JSON_UNQUOTE(request->'$.executorId'), 'primary') AS executorId,
   status, reason, evidence, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS createdAt`;

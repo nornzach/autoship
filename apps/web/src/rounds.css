@@ -1,0 +1,16 @@
+.coding-rounds .rounds-summary { font-size: 13px; margin-bottom: 8px; }
+.coding-rounds .rounds-summary strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.rounds-meter { display: flex; gap: 4px; margin-bottom: 14px; }
+.rounds-meter i { flex: 1; max-width: 36px; height: 5px; border-radius: 3px; background: var(--line); }
+.rounds-meter i.used { background: var(--amber); }
+.rounds-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 10px; }
+.rounds-list li { position: relative; padding: 10px 12px 10px 14px; border: 1px solid var(--line); border-left: 3px solid #cfd3dc; border-radius: 6px; background: #fff; min-width: 0; }
+.rounds-list li.running { border-left-color: var(--accent); }
+.rounds-list li.succeeded { border-left-color: var(--green); }
+.rounds-list li.abandoned { border-left-color: var(--amber); }
+.round-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.round-reason { display: flex; gap: 6px; align-items: flex-start; margin-top: 6px; font-size: 12px; color: var(--amber); overflow-wrap: anywhere; }
+.round-reason svg { margin-top: 4px; }
+.rounds-list details { margin-top: 6px; }
+@media (max-width: 700px) { .rounds-meter i { max-width: none; } }
+.coding-rounds h3 { margin: 14px 0 8px; font-size: 12px; color: var(--muted); font-weight: 600; }

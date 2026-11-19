@@ -3,26 +3,37 @@ import { resolveConfiguration } from '../../store/src/configuration-store.js';
 import type { ChangeGateConfiguration, WorkflowAudit } from '../../contracts/src/configuration.js';
 import type { DecisionModelResponse, DeliveryData, ModelRoute, PullRequestFinding, RequirementClause, RequirementDecision } from '../../contracts/src/delivery.js';
 import { matchesAny } from '../../contracts/src/profile.js';
-import { finishCall, reserveCall } from '../../store/src/model-budget.js';
+import { finishCall, reserveCall, settlementRates } from '../../store/src/model-budget.js';
 import type { ModelContext } from '../../store/src/model-budget.js';
 import { decisionDigest, reserveDecision, settleDecision } from '../../store/src/decision-journal.js';
+import { modelProtocols } from '../../contracts/src/delivery.js';
 import { digest, ModelUnavailable, validateEndpoint } from './models.js';
+import { normalizeUpstream, upstreamCall } from './upstream.js';
 
 export interface ModelResponse extends DecisionModelResponse {
   choices?: { index: number; message: Record<string, unknown>; finish_reason: string }[];
   id?: string; created?: number;
 }
+// The pilot price is built in for exactly this route. Any other coding route must carry its own price.
+const pilotCoding = (route: ModelRoute) => route.endpoint === 'https://api.deepseek.com' && route.model === 'deepseek-flash';
+const validPrice = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100000;
 export function validateLiveRoute(route: ModelRoute, allowedOrigins?: readonly string[]) {
   validateEndpoint(route, allowedOrigins);
-  // Pilot price and protocol validation is deliberately restricted. A new model
-  // requires its own probe and price policy before it can consume this budget.
   if (!route.credentialRef || !/^[A-Za-z0-9_-]{1,64}$/.test(route.credentialRef)) throw new Error('credential_not_configured');
   if (route.provider === 'typesafe' && route.endpoint === 'https://api.typesafe.ai'
     && route.role === 'decision' && ['jev-1.14.0', 'jev-latest'].includes(route.model)) return;
-  if (route.provider === 'openai' && route.endpoint === 'https://api.deepseek.com'
-    && route.role === 'coding' && route.model === 'deepseek-flash') return;
+  // Coding routes may be any OpenAI chat, Anthropic Messages or OpenAI Responses compatible endpoint.
+  // The origin allowlist, an explicit price (budget reservation/settlement) and a passing probe gate its use.
+  if (route.provider === 'openai' && route.role === 'coding' && route.model.trim()) {
+    if (!modelProtocols.some(protocol => protocol === (route.protocol ?? 'openai_chat'))) throw new Error('model_protocol_not_supported');
+    const priced = route.inputUsdPerMtok != null || route.outputUsdPerMtok != null;
+    if (priced ? !validPrice(route.inputUsdPerMtok) || !validPrice(route.outputUsdPerMtok) : !pilotCoding(route)) throw new Error('model_price_required');
+    return;
+  }
   throw new Error('live_route_not_supported');
 }
+export const codingCredentialKinds = ['model_key', 'deepseek'] as const;
+export const routeCredentialKinds = (route: Pick<ModelRoute, 'provider'>) => route.provider === 'typesafe' ? ['typesafe'] as const : codingCredentialKinds;
 function requestPayload(route: ModelRoute, body: Record<string, unknown>, context: ModelContext): string {
   validateLiveRoute(route, context.configuration?.values.runtime.allowedModelOrigins);
   const payload = JSON.stringify({ ...body, model: route.model });
@@ -40,12 +51,15 @@ async function exchangeModel(route: ModelRoute, body: Record<string, unknown>, c
   const current = await resolveConfiguration(context.pool);
   validateLiveRoute(route, current.values.runtime.allowedModelOrigins);
   const payload = requestPayload(route, body, context);
-  const key = (await readCredential(context.pool, route.credentialRef!, route.provider === 'typesafe' ? 'typesafe' : 'deepseek')).trim();
+  const key = (await readCredential(context.pool, route.credentialRef!, routeCredentialKinds(route))).trim();
   if (!key) throw new ModelUnavailable('credential_not_configured');
   signal.throwIfAborted();
-  const response = await fetch(`${route.endpoint}${route.provider === 'typesafe' ? '/v1/systemone' : '/chat/completions'}`, {
-    method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: payload, signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
+  const call = route.provider === 'typesafe'
+    ? { url: `${route.endpoint}/v1/systemone`, headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.parse(payload) as Record<string, unknown> }
+    : upstreamCall(route, JSON.parse(payload) as Record<string, unknown>, key);
+  const response = await fetch(call.url, {
+    method: 'POST', redirect: 'error', headers: call.headers,
+    body: JSON.stringify(call.body), signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
   });
   if (!response.ok) { await response.body?.cancel(); throw new ModelUnavailable(`model_http_${response.status}`); }
   const reader = response.body!.getReader(); const chunks: Uint8Array[] = []; let bytes = 0;
@@ -53,14 +67,16 @@ async function exchangeModel(route: ModelRoute, body: Record<string, unknown>, c
     while (true) { const { value, done } = await reader.read(); if (done) break;
       bytes += value.length; if (bytes > 524288) throw new Error('model_response_too_large'); chunks.push(value); }
   } finally { await reader.cancel(); }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as ModelResponse;
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+  return route.provider === 'typesafe' ? parsed as unknown as ModelResponse : normalizeUpstream(route, parsed);
 }
 function modelSettlement(route: ModelRoute, result: ModelResponse) {
   const input = result.usage?.input_tokens ?? result.usage?.prompt_tokens;
   const output = result.usage?.output_tokens ?? result.usage?.completion_tokens;
   if (!Number.isSafeInteger(input) || !Number.isSafeInteger(output) || input! < 0 || output! < 0 || typeof result.model !== 'string') throw new Error('model_usage_missing');
   // Cache-miss pricing is an estimate, not the provider invoice.
-  const cost = Math.ceil(route.provider === 'typesafe' ? input! * 0.042 : input! * 0.3 + output! * 1.2);
+  const rates = settlementRates(route);
+  const cost = Math.ceil(input! * rates.input + output! * rates.output);
   return { input: input!, output: output!, model: result.model, digest: digest(result), cost };
 }
 async function liveRequest(route: ModelRoute, body: Record<string, unknown>, context: ModelContext, signal: AbortSignal, exchange = exchangeModel): Promise<ModelResponse> {
@@ -117,7 +133,8 @@ async function codeJudgment(route: ModelRoute, state: Record<string, unknown>, q
       const response = await exchangeModel(selected, body, modelContext, abort);
       const choice = response.choices?.[0];
       if (choice?.finish_reason !== 'stop' || typeof choice.message.content !== 'string') throw new Error('invalid_decision_response');
-      const verdict = JSON.parse(choice.message.content) as Record<string, unknown>;
+      // Anthropic-style upstreams have no JSON mode and may wrap the object in a Markdown fence.
+      const verdict = JSON.parse(choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/, '$1')) as Record<string, unknown>;
       const answers = Object.fromEntries(Object.keys(questions).map(key => {
         if (verdict?.[key] !== 0 && verdict?.[key] !== 1) throw new Error('invalid_decision_response');
         return [key, { type: 'noul' as const, noul: verdict[key] }];
@@ -486,8 +503,9 @@ export function chat(route: ModelRoute, body: Record<string, unknown>, context: 
     await beforeExchange();
     return exchangeModel(candidate, payload, modelContext, modelSignal);
   } : exchangeModel;
+  // `thinking` is a DeepSeek extension; other OpenAI-compatible endpoints may reject unknown fields.
   return liveRequest(route, { messages: body.messages, ...(tools ? { tools } : {}), stream: false,
-    thinking: { type: 'disabled' }, max_tokens: context.limits?.maxOutputTokens ?? 4096 }, context, signal, exchange);
+    ...(pilotCoding(route) ? { thinking: { type: 'disabled' } } : {}), max_tokens: context.limits?.maxOutputTokens ?? 4096 }, context, signal, exchange);
 }
 export async function probeLive(route: ModelRoute, context: ModelContext) {
   const signal = AbortSignal.timeout(60000);
@@ -497,6 +515,7 @@ export async function probeLive(route: ModelRoute, context: ModelContext) {
     return { ready: true, reason: 'live_decision_protocol_verified', digest: digest(result.evidence) };
   }
   const result = await chat(route, { messages: [{ role: 'user', content: 'Reply with exactly the word READY.' }] }, context, signal);
-  if (result.choices?.[0]?.message.content !== 'READY' || result.choices[0].finish_reason !== 'stop') throw new Error('coding_probe_rejected');
+  const content = result.choices?.[0]?.message.content;
+  if (typeof content !== 'string' || content.trim() !== 'READY' || result.choices?.[0]?.finish_reason !== 'stop') throw new Error('coding_probe_rejected');
   return { ready: true, reason: 'live_chat_protocol_verified', digest: digest(result) };
 }

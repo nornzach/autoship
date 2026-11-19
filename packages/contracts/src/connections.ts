@@ -1,4 +1,7 @@
-export type CredentialKind = 'github' | 'typesafe' | 'deepseek';
+// model_key is the generic API key for any OpenAI/Anthropic/Responses-compatible coding endpoint;
+// deepseek is kept for credentials created before routes became configurable.
+export const credentialKinds = ['github', 'typesafe', 'deepseek', 'model_key'] as const;
+export type CredentialKind = typeof credentialKinds[number];
 
 export const modelBudgetLimits = {
   limitMicrousd: { type: 'integer', minimum: 50000, maximum: 4000000000 },
@@ -34,7 +37,7 @@ export const credentialCreateSchema = {
   type: 'object', additionalProperties: false, required: ['name', 'kind', 'secret'],
   properties: {
     name: { type: 'string', minLength: 1, maxLength: 160, pattern: '\\S' },
-    kind: { type: 'string', enum: ['github', 'typesafe', 'deepseek'] },
+    kind: { type: 'string', enum: [...credentialKinds] },
     secret: { type: 'string', minLength: 1, maxLength: 8192, pattern: '\\S' },
   },
 } as const;

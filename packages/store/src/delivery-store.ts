@@ -23,7 +23,8 @@ import { appendEvent, lockProject, schedule } from './store.js';
 import type { Claim, WorkRow } from './store.js';
 
 const routeColumns = `id, name, role, provider, model, endpoint, credential_ref AS credentialRef,
-  revision, probe_status AS probeStatus, probe_reason AS probeReason, probe_digest AS probeDigest`;
+  revision, probe_status AS probeStatus, probe_reason AS probeReason, probe_digest AS probeDigest,
+  protocol, CAST(input_usd_per_mtok AS DOUBLE) AS inputUsdPerMtok, CAST(output_usd_per_mtok AS DOUBLE) AS outputUsdPerMtok`;
 const configColumns = `project_id AS projectId, revision, enabled, mode, repository, base_branch AS baseBranch,
   decision_route AS decisionRoute, coding_route AS codingRoute, fallback_route AS fallbackRoute, agent_id AS agentId,
   executor_id AS executorId, github_credential_id AS githubCredentialId`;
@@ -435,7 +436,11 @@ export class DeliveryStore {
             const [saved] = await rows<{ data: DeliveryData }>(connection, 'SELECT data FROM delivery_runs WHERE run_id = ?', [item.run_id]);
             const [current] = saved ? [] : await rows<{ profile: RepositoryProfile }>(connection, 'SELECT profile FROM repository_profiles WHERE project_id = ?', [projectId]);
             const profile = saved?.data.profile ?? current?.profile;
-            const reservation = reservationMicrousd(profile?.adapter === 'general' ? profile.agent : undefined);
+            // A dearer coding route reserves more; checking with the default price would requeue into another denial.
+            const [priced] = await rows<{ provider: ModelRoute['provider']; inputUsdPerMtok: number | null; outputUsdPerMtok: number | null }>(connection,
+              `SELECT r.provider, CAST(r.input_usd_per_mtok AS DOUBLE) AS inputUsdPerMtok, CAST(r.output_usd_per_mtok AS DOUBLE) AS outputUsdPerMtok
+                FROM project_execution e JOIN model_routes r ON r.id = e.coding_route WHERE e.project_id = ?`, [projectId]);
+            const reservation = reservationMicrousd(profile?.adapter === 'general' ? profile.agent : undefined, priced);
             const [capacity] = await rows(connection, `SELECT id FROM model_budgets WHERE id = 'live-pilot'
               AND (max_calls IS NULL OR calls < max_calls)
               AND (limit_microusd IS NULL OR committed_microusd + ? <= limit_microusd)`, [reservation]);

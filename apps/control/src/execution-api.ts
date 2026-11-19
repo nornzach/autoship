@@ -1,10 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import { assertRouteCredential } from './connections-api.js';
+import { assertRouteCredential, routeValidationCode } from './connections-api.js';
 import { getCredential, recordCredentialCheck } from '../../../packages/store/src/credentials.js';
 import type { Store } from '../../../packages/store/src/store.js';
 import { DeliveryStore } from '../../../packages/store/src/delivery-store.js';
 import { rows, execute, transaction } from '../../../packages/store/src/db.js';
-import { executionSelectionSchema, type ExecutionSelection } from '../../../packages/contracts/src/delivery.js';
+import { executionSelectionSchema, modelProtocols, type ExecutionSelection, type ModelProtocol } from '../../../packages/contracts/src/delivery.js';
 import { executionCapabilities } from '../../../packages/store/src/execution-capabilities.js';
 import { resolveConfiguration } from '../../../packages/store/src/configuration-store.js';
 import { repositoryProfileSchema, withRepositoryScope } from '../../../packages/contracts/src/profile.js';
@@ -41,13 +41,17 @@ export function executionApi(app: FastifyInstance, store: Store) {
       { status: result.ready ? 'ready' : 'unavailable', reason: result.reason, metadata: { routeId: route.id, routeRevision: route.revision, model: route.model } });
     return result;
   });
-  app.put<{ Params: { routeId: string }; Body: { revision: number; name: string; model: string; endpoint: string; credentialRef: string | null } }>('/api/models/:routeId', {
+  app.put<{ Params: { routeId: string }; Body: { revision: number; name: string; model: string; endpoint: string; credentialRef: string | null;
+    protocol?: ModelProtocol; inputUsdPerMtok?: number | null; outputUsdPerMtok?: number | null } }>('/api/models/:routeId', {
     schema: {
       params: { type: 'object', required: ['routeId'], properties: { routeId: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' } } },
       body: { type: 'object', additionalProperties: false, required: ['revision', 'name', 'model', 'endpoint', 'credentialRef'], properties: {
         revision: { type: 'integer', minimum: 1 }, name: { type: 'string', minLength: 1, maxLength: 160 },
         model: { type: 'string', minLength: 1, maxLength: 160 }, endpoint: { type: 'string', minLength: 1, maxLength: 512 },
         credentialRef: { anyOf: [{ type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' }, { type: 'null' }] },
+        protocol: { enum: [...modelProtocols] },
+        inputUsdPerMtok: { anyOf: [{ type: 'number', exclusiveMinimum: 0, maximum: 100000 }, { type: 'null' }] },
+        outputUsdPerMtok: { anyOf: [{ type: 'number', exclusiveMinimum: 0, maximum: 100000 }, { type: 'null' }] },
       } },
     },
   }, async request => {
@@ -55,14 +59,18 @@ export function executionApi(app: FastifyInstance, store: Store) {
     if (!route) throw new DomainError('route_not_found', 404);
     const { allowedModelOrigins } = (await resolveConfiguration(store.pool)).values.runtime;
     try { validateEndpoint({ ...route, endpoint: request.body.endpoint }, allowedModelOrigins); } catch { throw new DomainError('endpoint_not_allowlisted', 400); }
-    if (route.provider !== 'mock') try { validateLiveRoute({ ...route, ...request.body }, allowedModelOrigins); } catch { throw new DomainError('live_route_not_supported', 400); }
-    await assertRouteCredential(store, { ...route, ...request.body });
+    // Omitted protocol/price keep the stored values, so older clients cannot silently reset them.
+    const { protocol = route.protocol ?? 'openai_chat', inputUsdPerMtok = route.inputUsdPerMtok ?? null, outputUsdPerMtok = route.outputUsdPerMtok ?? null, ...fields } = request.body;
+    const next = { ...route, ...fields, protocol, inputUsdPerMtok, outputUsdPerMtok };
+    if (route.provider !== 'mock') try { validateLiveRoute(next, allowedModelOrigins); } catch (error) { throw new DomainError(routeValidationCode(error), 400); }
+    await assertRouteCredential(store, next);
     await transaction(store.pool, async connection => {
       const result = await execute(connection, `UPDATE model_routes SET name = ?, model = ?, endpoint = ?, credential_ref = ?,
+        protocol = ?, input_usd_per_mtok = ?, output_usd_per_mtok = ?,
         revision = revision + 1, probe_status = 'not_probed', probe_reason = 'configuration_changed', probe_digest = NULL, probed_at = NULL
-        WHERE id = ? AND revision = ?`, [request.body.name, request.body.model, request.body.endpoint, request.body.credentialRef, route.id, request.body.revision]);
+        WHERE id = ? AND revision = ?`, [fields.name, fields.model, fields.endpoint, fields.credentialRef, protocol, inputUsdPerMtok, outputUsdPerMtok, route.id, fields.revision]);
       if (result.affectedRows !== 1) throw new DomainError('configuration_changed_reload', 409);
-      await execute(connection, `INSERT INTO configuration_audit(kind, data) VALUES ('route.updated', ?)`, [JSON.stringify({ routeId: route.id, ...request.body })]);
+      await execute(connection, `INSERT INTO configuration_audit(kind, data) VALUES ('route.updated', ?)`, [JSON.stringify({ routeId: route.id, ...fields, protocol, inputUsdPerMtok, outputUsdPerMtok })]);
     });
     return { changed: true };
   });
