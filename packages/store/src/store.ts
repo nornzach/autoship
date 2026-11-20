@@ -4,9 +4,11 @@ import type {
   Project, ProjectEvent, RunDetail, RunSummary, SubmissionInput, SubmissionReceipt,
   WorkItemView, WorkMessage, Stage, RunStatus,
 } from '../../contracts/src/index.js';
-import { canReplanFailedRun } from '../../contracts/src/recovery.js';
+import { canReplanRun, isModelCapacityWait } from '../../contracts/src/recovery.js';
+import { configuredAgents } from '../../contracts/src/agents.js';
+import { validateConfigurationValue } from './configuration-store.js';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
-import type { WorkflowConfiguration } from '../../contracts/src/configuration.js';
+import type { ConfigurationSnapshot, WorkflowConfiguration } from '../../contracts/src/configuration.js';
 import type { ExecutionConfig } from '../../contracts/src/delivery.js';
 import { DomainError, normalizeSubmission, retryAfterExpiry, submissionDigest } from '../../core/src/invariants.js';
 import { execute, rows, transaction } from './db.js';
@@ -137,9 +139,10 @@ export class Store {
         if (!run) throw new Error('submission_run_invariant');
         return { submissionId: existing[0].id, ...run, replayed: true };
       }
+      let replanReason = 'repository_scope_changed';
       if (replanFrom) {
         if (!execution || (source && !('issueNumber' in source)) || promotion || restart || retry) throw new DomainError('run_replan_unavailable', 409);
-        await this.assertReplanSource(connection, projectId, replanFrom, execution, digest, source);
+        replanReason = await this.assertReplanSource(connection, projectId, replanFrom, execution, digest, source);
       }
       if (promotion) {
         const [policy] = await rows<{ value_json: WorkflowConfiguration | null }>(connection,
@@ -243,10 +246,10 @@ export class Store {
         workItemId, ...(promotion ? { reason: 'github_delivery_enabled', previousRunId: promotion.promoteFrom! } : {}),
         ...(restart ? { reason: 'closed_issue_redispatched', previousRunId: restart.runId, actorId, generation: restart.generation } : {}),
         ...(retry ? { reason: retry.unlimited ? 'issue_restarted_with_current_budget' : 'issue_restarted_on_new_base', previousRunId: retry.runId } : {}),
-        ...(replanFrom ? { reason: 'repository_scope_changed', previousRunId: replanFrom.runId, actorId } : {}),
+        ...(replanFrom ? { reason: replanReason, previousRunId: replanFrom.runId, actorId } : {}),
       });
       if (replanFrom) await appendEvent(connection, projectId, replanFrom.runId, 'run.replanned', {
-        reason: 'repository_scope_changed', nextRunId: runId, generation: replanFrom.generation, actorId,
+        reason: replanReason, nextRunId: runId, generation: replanFrom.generation, actorId,
       });
       if (restart) await appendEvent(connection, projectId, restart.runId, 'issue.redispatched', { nextRunId: runId, actorId, generation: restart.generation });
       if (retry) await appendEvent(connection, projectId, retry.runId, 'issue.redispatched', { nextRunId: runId, actorId,
@@ -262,25 +265,42 @@ export class Store {
   }
 
   private async assertReplanSource(connection: PoolConnection, projectId: string, prior: { runId: string; generation: number },
-    execution: Pick<ExecutionConfig, 'mode' | 'repository' | 'baseBranch'>, digest: string, source?: GitHubIssueSource): Promise<void> {
+    execution: Pick<ExecutionConfig, 'mode' | 'repository' | 'baseBranch'>, digest: string, source?: GitHubIssueSource): Promise<string> {
     const [run] = await rows<Pick<RunSummary, 'stage' | 'status' | 'reason'>>(connection,
       'SELECT stage, status, reason FROM unit_runs WHERE project_id = ? AND id = ? FOR UPDATE', [projectId, prior.runId]);
-    if (!run || !canReplanFailedRun(run) || execution.mode !== 'live') throw new DomainError('run_replan_unavailable', 409);
+    if (!run || !canReplanRun(run) || execution.mode !== 'live') throw new DomainError('run_replan_unavailable', 409);
+    const capacityWait = isModelCapacityWait(run);
     const work = await rows<WorkRow & { lease_expires_at: Date | null }>(connection,
       'SELECT * FROM work_items WHERE project_id = ? AND run_id = ? ORDER BY id FOR UPDATE', [projectId, prior.runId]);
     const current = work.find(item => item.stage === run.stage);
     if (!current || current.status !== run.status || current.reason !== run.reason || current.generation !== prior.generation
-      || work.some(item => ['queued', 'running', 'waiting_model_capacity'].includes(item.status)
+      || current.generation >= 4294967295 || work.some(item => ['queued', 'running'].includes(item.status)
+        || item.status === 'waiting_model_capacity' && !((capacityWait || run.reason === 'browser_acceptance_rejected') && item.id === current.id)
         || item.lease_owner || item.lease_expires_at || item.active_attempt_id)) throw new DomainError('run_replan_unavailable', 409);
-    const [saved] = await rows<{ config: ExecutionConfig; data: { profile?: RepositoryProfile } }>(connection,
+    const [saved] = await rows<{ config: ExecutionConfig; data: { profile?: RepositoryProfile; configuration?: ConfigurationSnapshot } }>(connection,
       'SELECT config, data FROM delivery_runs WHERE project_id = ? AND run_id = ?', [projectId, prior.runId]);
     const [repository] = await rows<{ profile: RepositoryProfile }>(connection,
       'SELECT profile FROM repository_profiles WHERE project_id = ? FOR SHARE', [projectId]);
     if (saved?.config.mode !== 'live' || saved.config.repository !== execution.repository || saved.config.baseBranch !== execution.baseBranch
       || !saved.data.profile?.scope || !repository || repository.profile.repository !== execution.repository
       || repository.profile.baseBranch !== execution.baseBranch) throw new DomainError('run_replan_unavailable', 409);
-    const scope = (profile: RepositoryProfile) => JSON.stringify([...profile.scope.editable].sort());
-    if (scope(saved.data.profile) === scope(repository.profile)) throw new DomainError('run_replan_scope_unchanged', 409);
+    if (capacityWait) {
+      const previous = saved.data.configuration?.values.runtime;
+      const [runtime] = await rows<{ value_json: ConfigurationSnapshot['values']['runtime'] }>(connection,
+        "SELECT value_json FROM system_configs WHERE scope_type = 'system' AND scope_id = 'global' AND config_key = 'runtime' FOR SHARE");
+      if (!previous || !runtime) throw new DomainError('run_replan_unavailable', 409);
+      validateConfigurationValue('runtime', runtime.value_json);
+      const priorAgent = configuredAgents(previous).find(agent => agent.id === saved.config.agentId);
+      const nextAgent = configuredAgents(runtime.value_json).find(agent => agent.id === saved.config.agentId);
+      const cap = (limit: number | null | undefined, fallback: number) => limit === undefined ? fallback : limit === null ? Number.POSITIVE_INFINITY : limit;
+      const increased = run.reason === 'run_model_call_limit'
+        ? cap(runtime.value_json.maxRunModelCalls, 32) > cap(previous.maxRunModelCalls, 32)
+        : !!priorAgent && !!nextAgent && cap(nextAgent.maxCalls, 0) > cap(priorAgent.maxCalls, 0);
+      if (!increased) throw new DomainError('run_replan_capacity_unchanged', 409);
+    } else if (run.reason !== 'browser_acceptance_rejected') {
+      const scope = (profile: RepositoryProfile) => JSON.stringify([...profile.scope.editable].sort());
+      if (scope(saved.data.profile) === scope(repository.profile)) throw new DomainError('run_replan_scope_unchanged', 409);
+    }
     const [origin] = await rows<{ issueNumber: number; digest: string; dispatchKind: number }>(connection,
       'SELECT issue_number AS issueNumber, source_digest AS digest, dispatch_kind AS dispatchKind FROM github_sources WHERE project_id = ? AND run_id = ?', [projectId, prior.runId]);
     if (origin ? origin.issueNumber !== source?.issueNumber || origin.digest !== source.digest || origin.digest !== digest || origin.dispatchKind === replannedIssueDispatch : !!source) {
@@ -303,6 +323,14 @@ export class Store {
       if (other) throw new DomainError('run_replan_unavailable', 409);
     }
     await execute(connection, 'DELETE FROM scope_claims WHERE project_id = ? AND run_id = ?', [projectId, prior.runId]);
+    const browserRejected = run.reason === 'browser_acceptance_rejected';
+    const reason = capacityWait ? 'model_capacity_changed' : browserRejected ? 'browser_acceptance_replanned' : 'repository_scope_changed';
+    if (capacityWait || browserRejected) {
+      await execute(connection, "UPDATE work_items SET status = 'cancelled', reason = ?, generation = generation + 1 WHERE id = ?", [reason, current.id]);
+      await execute(connection, "UPDATE unit_runs SET status = 'cancelled', reason = ?, updated_at = UTC_TIMESTAMP(6) WHERE project_id = ? AND id = ?", [reason, projectId, prior.runId]);
+      await appendEvent(connection, projectId, prior.runId, 'run.cancelled', { reason, generation: current.generation + 1 });
+    }
+    return reason;
   }
 
   async archiveRun(projectId: string, runId: string, generation: number, archived: boolean, actorId: string): Promise<void> {

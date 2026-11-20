@@ -1,7 +1,8 @@
 import { Ajv } from 'ajv';
+import { reservedAgentIds } from '../../contracts/src/agents.js';
 import type { ValidateFunction } from 'ajv';
 import type { Pool } from 'mysql2/promise';
-import { auditBoundaries, configurationKeys, configurationSchemas, nodeIds } from '../../contracts/src/configuration.js';
+import { auditBoundaries, configurationKeys, configurationSchemas, modelOriginProblem, nodeIds } from '../../contracts/src/configuration.js';
 import type {
   ConfigurationChange, ConfigurationEntry, ConfigurationHistory, ConfigurationKey, ConfigurationScope,
   ConfigurationSnapshot, ConfigurationValues, ConfigurationView,
@@ -45,14 +46,12 @@ export function validateConfigurationValue(key: ConfigurationKey, value: unknown
   if (!configurationKeys.includes(key) || !validators[key](value)) throw new DomainError('invalid_configuration_value', 400);
   rejectCredentials(value);
   if (key === 'runtime') {
+    const agents = (value as ConfigurationValues['runtime']).agents ?? [];
+    if (new Set(agents.map(agent => agent.id)).size !== agents.length || agents.some(agent => reservedAgentIds.includes(agent.id))) {
+      throw new DomainError('invalid_configuration_agents', 400);
+    }
     for (const origin of (value as ConfigurationValues['runtime']).allowedModelOrigins) {
-      if (origin === 'http://mock:4200') continue;
-      let url: URL;
-      try { url = new URL(origin); } catch { throw new DomainError('invalid_model_origin', 400); }
-      // Exact origin comparison also rejects empty ?/#, backslashes, normalized
-      // dot paths, trailing slash, credentials and URL-parser whitespace repair.
-      if (url.protocol !== 'https:' || origin !== url.origin || url.username || url.password
-        || url.search || url.hash || url.pathname !== '/') throw new DomainError('invalid_model_origin', 400);
+      if (modelOriginProblem(origin)) throw new DomainError('invalid_model_origin', 400);
     }
   }
   if (key === 'git.intake') {

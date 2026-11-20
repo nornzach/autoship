@@ -1,6 +1,9 @@
 import type { Stage, ProjectEvent, RunStatus } from './index.js';
+import { agentIdPattern, builtinAgents } from './agents.js';
 import type { RepositoryProfile } from './profile.js';
+import type { BrowserAcceptanceReview, BrowserReceipt } from './browser.js';
 import type { AuditBoundary, ConfigurationSnapshot } from './configuration.js';
+import type { ArtifactRef } from './artifact.js';
 
 // Upstream wire format of a coding route. Agents always talk to the per-attempt
 // broker in their own dialect; the control plane converts to this one.
@@ -30,11 +33,10 @@ export interface ExecutorView {
 }
 export interface AgentPreset { id: string; name: string; status: 'ready' | 'unavailable'; reason: string; boundary: string; }
 export const agentPresets: AgentPreset[] = [
-  { id: 'patch-agent', name: 'Remote Patch Agent', status: 'ready', reason: '受限文件改动 · 远端 Docker 执行', boundary: '阶段边界切换' },
-  { id: 'patch-agent-strict', name: 'Remote Patch Agent · Strict', status: 'ready', reason: '同一隔离执行器 · 两次独立验证', boundary: '阶段边界切换' },
-  { id: 'pi', name: 'pi CLI · Remote isolated', status: 'unavailable', reason: '等待镜像与模型组合探针', boundary: '真实 CLI · 受限模型代理 · 独立验证' },
-  ...['claude-code', 'codex', 'omp', 'dsh'].map(id => ({ id, name: id, status: 'unavailable' as const,
-    reason: '尚未完成 CLI、凭据与隔离兼容性探针', boundary: '等待兼容性验证' })),
+  { id: 'patch-agent', name: 'Patch Agent', status: 'ready', reason: '受限文件改动 · Docker 隔离执行', boundary: '阶段边界切换' },
+  { id: 'patch-agent-strict', name: 'Patch Agent · Strict', status: 'ready', reason: '同一隔离执行器 · 两次独立验证', boundary: '阶段边界切换' },
+  ...builtinAgents.map(({ id, name }) => ({ id, name, status: 'unavailable' as const,
+    reason: '等待镜像、模型与执行主机组合探针', boundary: '真实 CLI · 受限模型代理 · 独立验证' })),
 ];
 export type ReleaseFollowup = 'release_tag' | 'release';
 export type FollowupKind = 'pr_comment' | 'merge' | 'pr_comment_final' | 'pr_receipt' | ReleaseFollowup;
@@ -59,6 +61,10 @@ export interface IssueResolutionEvidence extends IssueResolutionCandidate {
   mainSha: string; parentSha: string; acceptanceDigest: string; outputDigests: string[];
   testResults?: { parentFailed: string[]; parentPassed: string[]; mergedPassed: string[]; currentMainPassed: string[] };
 }
+export interface IssueSatisfiedEvidence {
+  mainSha: string; acceptanceDigest: string; outputDigests: string[]; browser: BrowserReceipt;
+  tests: { expected: string[]; passed: string[]; failed: string[] }; reviewDecisionId: string;
+}
 export interface IssueResolution {
   issueNumber: number; sourceDigest: string; executionRevision: number; workflowRevision: number;
   authorizationEvidenceVersion?: 2 | 3;
@@ -70,6 +76,7 @@ export interface IssueResolution {
   historicalAcceptance?: NonNullable<DeliveryData['acceptance']>;
   coverageRepair?: { previous: IssueResolutionEvidence; acceptance?: NonNullable<DeliveryData['acceptance']> };
   verified?: IssueResolutionEvidence & { decisionId: string };
+  satisfied?: IssueSatisfiedEvidence;
   commentUrl?: string;
   issueUrl?: string;
 }
@@ -136,8 +143,8 @@ export interface DeliveryData {
   routes?: ModelRoute[];
   fixture?: 'sum' | 'greet'; scope?: string[]; plan?: string; plannedPaths?: string[]; baseSha?: string;
   baseTree?: string; files?: Record<string, string>; edits?: FileEdit[]; artifactDigest?: string;
-  verification?: { passed: boolean; baselineFailed: boolean; image: string; digest: string; runs: number; policy?: 'go_test_events_v1';
-    policyDigest?: string; outputDigests?: string[]; regressionDigest?: string;
+  verification?: { passed: boolean; baselineFailed: boolean; image: string; digest: string; runs: number; policy?: 'go_test_events_v1' | 'browser_geometry_v1';
+    policyDigest?: string; outputDigests?: string[]; regressionDigest?: string; browserReceipts?: BrowserReceipt[]; browserBaselineDigest?: string;
     testReceipts?: { expected: string[]; passed: string[]; failed: string[]; skipped: string[] }[] };
   grantDigest?: string; headSha?: string; prNumber?: number; prUrl?: string;
   checks?: { name: string; status: string; conclusion: string | null; url: string | null }[];
@@ -146,11 +153,22 @@ export interface DeliveryData {
   profile?: RepositoryProfile; profileDigest?: string;
   prTitle?: string;
   acceptance?: { path: string; content: string; digest: string; authorRoute: string; authorModel: string; packageDir: string; tests?: string[] };
-  baseline?: { reproduced: boolean; acceptancePassed: boolean; regressionPassed: boolean; outputDigest: string; excerpt: string };
+  baseline?: { reproduced: boolean; acceptancePassed: boolean; regressionPassed: boolean; outputDigest: string; excerpt: string; browser?: BrowserReceipt; additive?: string[] };
   snapshotMeta?: { files: number; totalBytes: number; digest: string };
+  repositoryArtifact?: ArtifactRef;
+  repositoryFileModes?: Record<string, '100644' | '100755' | '120000'>;
   repairCount?: number;
   repairContext?: { reason: string; stage: string; excerpt: string; digest: string }[];
   replanCount?: number;
+  browserReview?: BrowserAcceptanceReview;
+  browserAuthorRejection?: { review: BrowserAcceptanceReview; spec: string; acceptanceDigest: string };
+  browserObservationUpgrade?: { id: string; actorId: string; generation: number; decisionId: string; acceptanceDigest: string; baselineDigest?: string };
+  browserUpgrade?: { id: string; actorId: string; generation: number; prepared?: true; policy?: string;
+    test?: NonNullable<DeliveryData['acceptance']>; authorAttempts?: number;
+    previous?: { id: string; actorId: string; generation: number; authorAttempts?: number; acceptance: NonNullable<DeliveryData['acceptance']>;
+      baseline: NonNullable<DeliveryData['baseline']>; planDecision: Record<string, unknown> };
+    prior: { profile: RepositoryProfile; profileDigest: string; acceptance: NonNullable<DeliveryData['acceptance']>;
+      baseline: NonNullable<DeliveryData['baseline']>; planDecision: Record<string, unknown> } };
   isolation?: Record<string, unknown>;
   planAuthor?: { route: string; model: string; digest: string };
   planCorrection?: { previous: string; evidenceDigest: string;
@@ -185,6 +203,7 @@ export interface ArtifactView {
   files: { path: string; before: string; after: string }[];
 }
 export interface DeliveryView {
+  scopeHeld?: boolean;
   executionEvents?: ExecutionEventView[];
   calls?: ModelCallView[];
   source?: { issueNumber: number; repository: string } | null;
@@ -197,6 +216,9 @@ export interface DeliveryView {
   evidence: { stage: Stage; generation: number; evidence: Record<string, unknown>; createdAt: string }[];
   action: { status: string; prUrl: string | null; headSha: string | null } | null;
   followups?: { kind: FollowupKind; status: string; ref: string | null; createdAt: string }[];
+}
+export interface ModelResponseReceipt {
+  protocol: string; httpStatus: number; requestId: string | null; body: string; bodyDigest: string; complete: boolean; receivedAt: string;
 }
 export interface ModelCallView {
   id: string; attemptId: string | null; routeId: string; purpose: string; status: 'reserved' | 'completed' | 'unknown';
@@ -243,7 +265,7 @@ export const executionSelectionSchema = {
     decisionRoute: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' },
     codingRoute: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' },
     fallbackRoute: { anyOf: [{ type: 'string', pattern: '^[a-z0-9-]{1,64}$' }, { type: 'null' }] },
-    agentId: { type: 'string', enum: agentPresets.map(agent => agent.id) },
+    agentId: { type: 'string', pattern: agentIdPattern },
     executorId: { type: 'string', pattern: '^(primary|[0-9a-f-]{36})$' },
     githubCredentialId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' },
   },

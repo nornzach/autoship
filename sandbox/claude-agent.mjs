@@ -76,4 +76,4 @@ emit({ kind: 'session.finished' });
 await telemetry;
 relay.closeAllConnections(); relay.close();
 if (code !== 0 || failed) { console.error('claude_execution_failed'); console.error(errors); process.exit(1); }
-console.log(JSON.stringify({ agent: 'claude-code', version: '2.1.325', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));
+console.log(JSON.stringify({ agent: input.agentId, driver: 'claude-code', version: '2.1.325', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));

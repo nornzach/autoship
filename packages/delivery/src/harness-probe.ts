@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { HarnessSetupRequest } from '../../contracts/src/onboarding.js';
-import { pinnedImagePattern, supportedOnboardingAgents } from '../../contracts/src/onboarding.js';
+import { pinnedImagePattern } from '../../contracts/src/onboarding.js';
+import { agentLimits, builtinAgents } from '../../contracts/src/agents.js';
 import { validateProfile } from '../../contracts/src/profile.js';
 import type { Claim } from '../../store/src/store.js';
 import type { AgentModelContext } from './model-broker.js';
@@ -20,7 +21,9 @@ function count(value: unknown): number {
 export async function runHarnessProbe(request: HarnessSetupRequest, context: AgentModelContext,
   signal: AbortSignal): Promise<Record<string, unknown>> {
   const { route, agentId, agentImage, verificationImage } = request;
-  if (!supportedOnboardingAgents.some(id => id === agentId) || !pinnedImagePattern.test(agentImage)) throw new Error('agent_image_not_configured');
+  const definition = request.agentDefinition ?? builtinAgents.find(agent => agent.id === agentId);
+  if (!definition || definition.id !== agentId || (request.agentDefinition && request.agentDefinition.image !== agentImage)
+    || !pinnedImagePattern.test(agentImage)) throw new Error('agent_image_not_configured');
   if (!pinnedImagePattern.test(verificationImage)) throw new Error('verification_image_not_ready');
   if (route.role !== 'coding' || route.provider !== 'openai' || route.probeStatus !== 'ready') throw new Error('coding_route_not_ready');
   const profile = validateProfile({
@@ -49,14 +52,12 @@ export async function runHarnessProbe(request: HarnessSetupRequest, context: Age
   const baselineRegression = await verifyGeneralStep(claim, files, profile, signal, 'baseline-regression', 'regression');
   const baseline = await verifyGeneralStep(claim, { ...files, [mount]: acceptanceSource }, profile, signal, 'baseline', 'acceptance');
   if (!baselineRegression.passed || baseline.passed || !baseline.assertionFailure) throw new Error('harness_probe_verification_failed');
-  const agentTools = agentId === 'codex' ? { allowedTools: ['exec_command', 'write_stdin', 'apply_patch', 'view_image', 'shell'], maxTools: 8 }
-    : agentId === 'claude-code' ? { allowedTools: ['Read', 'Edit', 'Write'], maxTools: 3 }
-    : { allowedTools: ['read', 'edit', 'write'], maxTools: 3 };
+  const agentTools = agentLimits(definition);
   const result = await runRepositoryAgent(claim, files, profile,
     { title: 'Add returns a-b instead of a+b', body: 'Add(2,3) must equal 5.' },
     'Correct Add in main.go to return a + b. Only main.go may change.',
     'Expected behavior: Add(2,3)=5. The frozen acceptance test reproduces this on baseline.', undefined,
-    route, { ...context, limits: { maxRequestBytes: 1048576, maxCalls: 12, maxOutputTokens: 4096, maxRunCalls: 32, ...agentTools } }, signal, agentImage, agentId);
+    route, { ...context, limits: { maxRequestBytes: 1048576, maxOutputTokens: 4096, maxRunCalls: 32, ...agentTools } }, signal, agentImage, agentId);
   if (result.edits.length !== 1 || result.edits[0]!.path !== 'main.go' || count(result.evidence.toolCalls) < 1 || count(result.evidence.modelCalls) < 1) {
     throw new Error('harness_probe_verification_failed');
   }

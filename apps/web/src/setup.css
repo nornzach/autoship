@@ -22,7 +22,7 @@
 .setup-card .text-button { white-space: normal; text-align: left; }
 .form-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
 .form-fields > label, .form-grid > label { margin: 17px 0 0; font-size: 13px; }
-.form-fields label input:not([type=checkbox]), .form-fields label select, .form-fields label textarea, .form-grid label input, .form-grid label select, .profile-ci > label input:not([type=checkbox]) { display: block; width: 100%; margin-top: 7px; }
+.form-fields label input:not([type=checkbox]), .form-fields label select, .form-fields label textarea, .form-grid label input:not([type=checkbox]), .form-grid label select, .profile-ci > label input:not([type=checkbox]) { display: block; width: 100%; margin-top: 7px; }
 .form-fields:disabled { opacity: .7; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
 .form-grid > label, .form-grid > div { min-width: 0; }
@@ -102,6 +102,22 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; f
 .profile-ci > label:not(.checkbox-label) { margin-top: 17px; }
 .profile-boundaries { margin-top: 22px; }
 .login-card .brand { margin-bottom: 35px; }
+.budget-form { margin-top: 20px; }
+.budget-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.budget-card { border: 1px solid #e5e8ef; border-radius: 10px; padding: 16px 18px 14px; background: #fcfcfe; min-width: 0; transition: border-color .18s ease, background-color .18s ease; }
+.budget-card.is-unlimited { border-color: #d9d5f6; background: #f8f7ff; }
+.budget-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 11px; }
+.budget-card-head > span { font-size: 13px; font-weight: 550; color: #3f4859; }
+.budget-card > small { display: block; margin-top: 7px; font-size: 11px; color: #6e7789; }
+.budget-usage { margin-top: 16px; padding: 13px 16px; border: 1px solid #eef0f4; border-radius: 9px; background: #fafbfe; }
+.budget-usage-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 12px; color: #5b6478; }
+.budget-usage-head strong { color: #2b3247; font-variant-numeric: tabular-nums; }
+.budget-usage-head > span:last-child { color: #6e7789; font-size: 11px; }
+.budget-meter { height: 5px; border-radius: 3px; background: #e6e9f2; margin-top: 10px; overflow: hidden; }
+.budget-meter i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, #8b5cf6, #4f46e5); transition: width .5s cubic-bezier(.22, .61, .36, 1); }
+.budget-meter i.hot { background: repeating-linear-gradient(45deg, #a16207 0 4px, #d3a94c 4px 8px); }
+.budget-form .form-actions { margin-top: 18px; }
+.budget-form .form-actions .error, .budget-form .form-actions .config-feedback { margin: 0; }
 .login .form-fields label { margin-top: 17px; color: #736c86; font-size: 13px; }
 .login .field-help { font-size: 12px; color: #8a8399; }
 .login .notice { margin-top: 19px; }
@@ -133,6 +149,7 @@ input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; f
   .setup-card .section-heading { align-items: flex-start; gap: 10px; }
   .setup-card .section-heading .quiet { flex-shrink: 0; }
   .form-grid, .project-grid { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .budget-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .project-grid { gap: 15px; }
   .form-grid input, .form-grid select, .form-fields input, .form-fields select, .string-list-row input { font-size: 16px; }
   .form-actions { gap: 10px; }

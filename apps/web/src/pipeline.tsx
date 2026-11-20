@@ -1,7 +1,7 @@
 import type { RunDetail, Stage } from '../../../packages/contracts/src/index.js';
 import type { DeliveryView } from '../../../packages/contracts/src/delivery.js';
 import { Icon } from './icons.js';
-import { elapsed, money, stageNames, taskStages } from './task-presenter.js';
+import { closedEarly, elapsed, money, stageNames, taskStages } from './task-presenter.js';
 
 type IconName = Parameters<typeof Icon>[0]['name'];
 const stageIcon: Record<Stage, IconName> = { intake: 'inbox', pr_review: 'eye', relations: 'sparkle', planning: 'file', coding: 'code', verification: 'beaker', publishing: 'branch', observing: 'eye' };
@@ -19,9 +19,9 @@ function nodeIcon(state: string, stage: Stage): IconName {
 
 export function Pipeline({ run, view, onJump }: { run: RunDetail; view?: DeliveryView | undefined; onJump: (stage: Stage) => void }) {
   const workflowStages = taskStages(view);
-  const declined = run.status === 'succeeded' && ['issue_plan_declined', 'issue_unverified_declined', 'issue_contract_preserved'].includes(run.reason ?? '');
+  const closed = closedEarly(run);
   const stateOf = (stage: Stage) => run.workItems.find(w => w.stage === stage)?.status
-    ?? (declined && workflowStages.indexOf(stage) > workflowStages.indexOf(run.stage) ? 'skipped' : 'pending');
+    ?? (closed && workflowStages.indexOf(stage) > workflowStages.indexOf(run.stage) ? 'skipped' : 'pending');
   const states = workflowStages.map(stateOf);
   const done = states.filter(state => state === 'succeeded').length;
   const applicable = workflowStages.length - states.filter(state => state === 'skipped').length;

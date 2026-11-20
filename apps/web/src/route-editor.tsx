@@ -37,33 +37,33 @@ export function RouteEditor({ token, route, saving, error, onSave, onClose, relo
   };
 
   return <form className="route-editor" onSubmit={event => { event.preventDefault(); if (!busy && valid && !conflict && !current.data) onSave(draft); }} aria-busy={busy}>
-    <h3>配置 {route.name}</h3><p className="fine-print">编辑基于路线 v{draft.revision}，不会随后台刷新覆盖草稿。</p>
+    <h3>配置 {route.name}</h3><p className="fine-print">基于 v{draft.revision} · 刷新不覆盖草稿</p>
     <label>显示名称<input value={draft.name} disabled={busy} maxLength={160} onChange={event => setDraft({ ...draft, name: event.target.value })} required /></label>
-    {draft.provider === 'mock' ? <p className="notice neutral">Mock 演练路线 · {draft.model} · {draft.endpoint}。不用于真实项目。</p> : <>
-      <p>{draft.role === 'decision' ? '决策路线 · TypeSafe' : '编码路线 · 自定义兼容端点'}。路线类型不可更改。{!busy && <Link to={`/connections?setup=${draft.role === 'decision' ? customPresetId : 'jev'}`} onClick={event => {
+    {draft.provider === 'mock' ? <p className="notice neutral">Mock 演练 · {draft.model} · {draft.endpoint}</p> : <>
+      <p>{draft.role === 'decision' ? '决策 · TypeSafe' : '编码 · 自定义端点'} · 类型不可改{!busy && <Link to={`/connections?setup=${draft.role === 'decision' ? customPresetId : 'jev'}`} onClick={event => {
         const changed = draft.name !== route.name || draft.model !== route.model || draft.endpoint !== route.endpoint || draft.credentialRef !== route.credentialRef
           || draft.protocol !== route.protocol || draft.inputUsdPerMtok !== route.inputUsdPerMtok || draft.outputUsdPerMtok !== route.outputUsdPerMtok;
-        if (changed && !window.confirm('当前路线有未保存更改。前往添加其他路线会放弃这些更改，继续？')) { event.preventDefault(); return; }
+        if (changed && !window.confirm('有未保存更改，离开将放弃。继续？')) { event.preventDefault(); return; }
         onClose();
       }}>{draft.role === 'decision' ? '添加编码模型路线' : '添加 Jev 决策路线'}</Link>}</p>
       {freeForm ? <>
         <CustomRouteFields value={fields} origins={origins} disabled={busy} onChange={setFields} />
         {fieldsProblem && <p className="field-help" role="status">{fieldsProblem}</p>}
-      </> : <>{preset && presets.length === 1 ? <p className="field-help">模型：{preset.name}</p> : <label>已适配模型预设<select required value={preset?.id ?? ''} disabled={busy} onChange={event => { const selected = presets.find(item => item.id === event.target.value); if (selected) setDraft({ ...draft, model: selected.model, endpoint: selected.endpoint }); }}><option value="" disabled>请选择当前支持的预设</option>{presets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
+      </> : <>{preset && presets.length === 1 ? <p className="field-help">模型：{preset.name}</p> : <label>已适配模型预设<select required value={preset?.id ?? ''} disabled={busy} onChange={event => { const selected = presets.find(item => item.id === event.target.value); if (selected) setDraft({ ...draft, model: selected.model, endpoint: selected.endpoint }); }}><option value="" disabled>选择预设</option>{presets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
       <p className="field-help">{draft.model} · {draft.endpoint}</p></>}
-      <label>{freeForm ? '通用模型 API Key' : '同类模型 Key'}<select required value={draft.credentialRef ?? ''} disabled={busy || connections.isPending} onChange={event => setDraft({ ...draft, credentialRef: event.target.value || null })}><option value="">选择已保存的连接</option>{draft.credentialRef && !credentials.some(item => item.id === draft.credentialRef) && <option value={draft.credentialRef} disabled>{draft.credentialRef} · 旧引用，请选择新连接</option>}{credentials.map(item => <option key={item.id} value={item.id}>{item.name} · {item.masked}</option>)}</select></label>
-      <p className="field-help">新 Key 请先在连接管理中保存。修改路线将创建新版本，不改写历史快照；需重新运行连接与 Agent 探针。</p>
+      <label>{freeForm ? '模型 API Key' : '同类模型 Key'}<select required value={draft.credentialRef ?? ''} disabled={busy || connections.isPending} onChange={event => setDraft({ ...draft, credentialRef: event.target.value || null })}><option value="">选择已保存的连接</option>{draft.credentialRef && !credentials.some(item => item.id === draft.credentialRef) && <option value={draft.credentialRef} disabled>{draft.credentialRef} · 引用失效</option>}{credentials.map(item => <option key={item.id} value={item.id}>{item.name} · {item.masked}</option>)}</select></label>
+      <p className="field-help">新 Key 先在连接管理保存 · 修改创建新版本，需重新探针</p>
       {connections.error && <p className="error" role="alert">{errorText(connections.error)}</p>}
     </>}
     {!!error && <p className="error" role="alert">{errorText(error)}</p>}
-    {conflict && <p className="notice warning">这份草稿的版本已过期。先读取当前路线，再选择保留草稿或采用远端内容；不会自动覆盖或重试保存。</p>}
+    {conflict && <p className="notice warning">版本已过期 · 读取当前路线后选择</p>}
     {(conflict || current.isError || current.data) && <div className="route-conflict">
       <button className="quiet" type="button" disabled={busy} onClick={() => current.mutate()}>{current.isPending ? '正在读取…' : '重新读取当前路线'}</button>
       {current.isError && <p className="error" role="alert">{errorText(current.error)}</p>}
       {current.data && <>
         <h3>远端当前路线 v{current.data.revision}</h3>
         <dl><div><dt>名称</dt><dd>{current.data.name}</dd></div><div><dt>模型</dt><dd>{current.data.model}</dd></div><div><dt>地址</dt><dd>{current.data.endpoint}</dd></div>{current.data.provider === 'openai' && <div><dt>协议 / 单价</dt><dd>{current.data.protocol ?? 'openai_chat'} · {current.data.inputUsdPerMtok != null ? `$${current.data.inputUsdPerMtok} / $${current.data.outputUsdPerMtok}` : '内置试点单价'}</dd></div>}<div><dt>凭据引用</dt><dd>{current.data.credentialRef ?? '无凭据'}</dd></div></dl>
-        <p className="fine-print">保留草稿会更新它的版本基准；仍需确认“保存路线”才会写入。</p>
+        <p className="fine-print">保留草稿仅更新版本基准 · 需再次保存</p>
         <div className="route-conflict-actions"><button className="quiet" type="button" disabled={busy} onClick={() => adopt(true)}>保留草稿，使用当前版本</button><button className="quiet" type="button" disabled={busy} onClick={() => adopt(false)}>采用当前路线，放弃草稿</button></div>
       </>}
     </div>}

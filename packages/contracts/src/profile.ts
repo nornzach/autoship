@@ -1,3 +1,6 @@
+import { browserServerSchema } from './browser.js';
+import type { BrowserServer } from './browser.js';
+
 // Versioned, per-project repository contract. The worker reads this instead of
 // hardcoding fixture paths, languages, CI jobs or visibility. A run freezes the
 // profile and its digest; grants bind that digest so a later profile edit cannot
@@ -11,15 +14,15 @@ export interface RepositoryProfile {
   language: 'javascript' | 'go';
   snapshot: {
     include: string[]; exclude: string[];
-    maxFiles: number; maxFileBytes: number; maxTotalBytes: number;
+    maxFiles: number | null; maxFileBytes: number | null; maxTotalBytes: number | null;
   };
   context: { files: string[]; maxBytes: number };
-  scope: { editable: string[]; maxFiles: number; maxFileBytes: number };
+  scope: { editable: string[]; maxFiles: number | null; maxFileBytes: number | null };
   sourcePolicy: { kind: 'acorn-pilot' | 'go-ast'; module?: string; allowedImports?: string[] };
   verification: {
     image: string; memory: string; cpus: string; pids: number; timeoutMs: number; tmpfsExec: boolean;
     regression: { name: string; argv: string[] }[];
-    acceptance: { kind: 'go-test' | 'node-assert'; mountPath: string; packageDir: string; testPrefix: string; argv: string[] };
+    acceptance: { kind: 'go-test' | 'node-assert' | 'browser'; mountPath: string; packageDir: string; testPrefix: string; argv: string[]; server?: BrowserServer };
     baselineRegression: boolean;
   };
   agent: { contextWindow: number; maxRequestBytes: number; maxOutputTokens: number };
@@ -46,9 +49,9 @@ export const repositoryProfileSchema = {
       properties: {
         include: { type: 'array', minItems: 1, maxItems: 40, items: globPattern },
         exclude: { type: 'array', maxItems: 40, items: globPattern },
-        maxFiles: { type: 'integer', minimum: 1, maximum: 2000 },
-        maxFileBytes: { type: 'integer', minimum: 1, maximum: 8388608 },
-        maxTotalBytes: { type: 'integer', minimum: 1, maximum: 33554432 },
+        maxFiles: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+        maxFileBytes: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+        maxTotalBytes: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
       },
     },
     context: {
@@ -62,8 +65,8 @@ export const repositoryProfileSchema = {
       type: 'object', additionalProperties: false, required: ['editable', 'maxFiles', 'maxFileBytes'],
       properties: {
         editable: { type: 'array', minItems: 1, maxItems: 20, items: globPattern },
-        maxFiles: { type: 'integer', minimum: 1, maximum: 20 },
-        maxFileBytes: { type: 'integer', minimum: 1, maximum: 1048576 },
+        maxFiles: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
+        maxFileBytes: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }] },
       },
     },
     sourcePolicy: {
@@ -91,7 +94,7 @@ export const repositoryProfileSchema = {
         acceptance: {
           type: 'object', additionalProperties: false, required: ['kind', 'mountPath', 'packageDir', 'testPrefix', 'argv'],
           properties: {
-            kind: { enum: ['go-test', 'node-assert'] },
+            kind: { enum: ['go-test', 'node-assert', 'browser'] }, server: browserServerSchema,
             mountPath: { type: 'string', minLength: 1, maxLength: 200 },
             packageDir: { type: 'string', minLength: 1, maxLength: 200 },
             testPrefix: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,60}$' },
@@ -161,15 +164,13 @@ export function usesRepositoryScope(profile: RepositoryProfile): boolean {
 
 export function withRepositoryScope(profile: RepositoryProfile): RepositoryProfile {
   if (profile.adapter !== 'general') return profile;
-  return { ...profile, scope: { ...profile.scope, editable: ['**'], maxFiles: 20 },
-    snapshot: { ...profile.snapshot, include: ['**'] } };
+  return { ...profile, scope: { editable: ['**'], maxFiles: null, maxFileBytes: null },
+    snapshot: { include: ['**'], exclude: [], maxFiles: null, maxFileBytes: null, maxTotalBytes: null } };
 }
 
 export function isRepositorySourcePath(path: string): boolean {
-  return path.length <= 200 && /^[A-Za-z0-9_./-]+$/.test(path)
-    && !path.includes('..') && path.split('/').every(part => part && part !== '.')
-    && !/(^|\/)(\.git|\.github|node_modules|vendor|\.env[^/]*|\.npmrc|\.netrc|id_rsa|id_ed25519)(\/|$)/i.test(path)
-    && !/\.(pem|key|p12|pfx)$/i.test(path);
+  return !!path && !path.startsWith('/') && !path.includes('\0')
+    && path.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
 }
 
 // Editable scope never includes test files, VCS metadata, CI workflows or
@@ -198,10 +199,14 @@ export function validateProfile(value: unknown): RepositoryProfile {
     if (profile.sourcePolicy?.kind !== 'go-ast') throw new Error('general_source_policy_required');
     if (!profile.sourcePolicy.module || !profile.sourcePolicy.allowedImports?.length) throw new Error('go_policy_contract_required');
     if (!profile.verification.regression?.length || !profile.verification.acceptance?.argv?.length) throw new Error('verification_commands_required');
-    if (profile.verification.acceptance.kind !== 'go-test') throw new Error('general_acceptance_kind_required');
+    if (!['go-test', 'browser'].includes(profile.verification.acceptance.kind)) throw new Error('general_acceptance_kind_required');
+    if (profile.verification.acceptance.kind === 'browser' && !profile.verification.acceptance.server) throw new Error('browser_server_required');
     for (const pattern of [...profile.snapshot.include, ...profile.snapshot.exclude, ...profile.scope.editable, ...profile.context.files]) globToRegExp(pattern);
     if (profile.integration?.merge === 'auto' && !profile.ci) throw new Error('auto_merge_requires_ci');
   }
   if (profile.integration && !['disabled', 'auto'].includes(profile.integration.merge)) throw new Error('invalid_repository_profile');
   return profile;
+}
+export function verificationPolicy(profile: RepositoryProfile): 'go_test_events_v1' | 'browser_geometry_v1' {
+  return profile.verification.acceptance.kind === 'browser' ? 'browser_geometry_v1' : 'go_test_events_v1';
 }

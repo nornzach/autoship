@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { uuidSchema } from '../../../packages/contracts/src/index.js';
-import { archiveRunSchema, canReplanFailedRun, restartClosedIssueSchema, semanticExceptionInputSchema } from '../../../packages/contracts/src/recovery.js';
+import { archiveRunSchema, canReplanRun, restartClosedIssueSchema, semanticExceptionInputSchema } from '../../../packages/contracts/src/recovery.js';
 import type { ArchiveRunInput, RestartClosedIssueInput, SemanticExceptionInput } from '../../../packages/contracts/src/recovery.js';
 import { githubContent, githubSubmission } from '../../../packages/core/src/github-source.js';
 import { DomainError, submissionDigest } from '../../../packages/core/src/invariants.js';
@@ -35,6 +35,18 @@ export function recoveryApi(app: FastifyInstance, store: Store): void {
   app.post<{ Params: Params; Body: SemanticExceptionInput }>(`${base}/semantic-exception`, {
     ...options, schema: { params, body: semanticExceptionInputSchema },
   }, async request => recovery.allow(request.params.projectId, request.params.runId, request.body, request.auth!.user.id));
+  app.post<{ Params: Params; Body: RestartClosedIssueInput }>(`${base}/browser-verification`, {
+    ...options, schema: { params, body: restartClosedIssueSchema },
+  }, async request => recovery.upgradeBrowserVerification(request.params.projectId, request.params.runId, request.body, request.auth!.user.id));
+  app.post<{ Params: Params; Body: RestartClosedIssueInput }>(`${base}/browser-observations`, {
+    ...options, schema: { params, body: restartClosedIssueSchema },
+  }, async request => recovery.upgradeBrowserVerification(request.params.projectId, request.params.runId, request.body, request.auth!.user.id, true));
+  app.post<{ Params: Params; Body: RestartClosedIssueInput }>(`${base}/retry-observation`, {
+    ...options, schema: { params, body: restartClosedIssueSchema },
+  }, async request => recovery.retryObservation(request.params.projectId, request.params.runId, request.body, request.auth!.user.id));
+  app.post<{ Params: Params; Body: RestartClosedIssueInput }>(`${base}/retry-planning`, {
+    ...options, schema: { params, body: restartClosedIssueSchema },
+  }, async request => recovery.retryPlanning(request.params.projectId, request.params.runId, request.body, request.auth!.user.id));
   app.post<{ Params: Params; Body: ArchiveRunInput }>(`${base}/archive`, {
     ...options, schema: { params, body: archiveRunSchema },
   }, async request => {
@@ -51,7 +63,7 @@ export function recoveryApi(app: FastifyInstance, store: Store): void {
       WHERE project_id = ? AND run_id = ? AND kind = 'run.replanned' AND CAST(data->>'$.generation' AS UNSIGNED) = ? LIMIT 1`,
     [projectId, runId, generation]);
     if (existing) return existing;
-    if (!canReplanFailedRun(run) || run.workItems.find(item => item.stage === run.stage)?.generation !== generation) {
+    if (!canReplanRun(run) || run.workItems.find(item => item.stage === run.stage)?.generation !== generation) {
       throw new DomainError('run_replan_unavailable', 409);
     }
     const config = await delivery.config(projectId);

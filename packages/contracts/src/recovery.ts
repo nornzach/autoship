@@ -14,8 +14,13 @@ export const archiveRunSchema = {
   properties: { ...restartClosedIssueSchema.properties, archived: { type: 'boolean' } },
 } as const;
 
-export function canReplanFailedRun(run: Pick<RunSummary, 'status' | 'stage' | 'reason'>): boolean {
-  return run.status === 'failed' && run.stage === 'coding' && run.reason === 'all_model_routes_unavailable';
+export function isModelCapacityWait(run: Pick<RunSummary, 'status' | 'stage' | 'reason'>): boolean {
+  return run.status === 'waiting_model_capacity' && ['planning', 'coding', 'verification'].includes(run.stage)
+    && ['run_model_call_limit', 'attempt_model_call_limit'].includes(run.reason ?? '');
+}
+export function canReplanRun(run: Pick<RunSummary, 'status' | 'stage' | 'reason'>): boolean {
+  return isModelCapacityWait(run) || run.status === 'failed' && run.stage === 'coding' && run.reason === 'all_model_routes_unavailable'
+    || run.status === 'waiting_model_capacity' && run.stage === 'planning' && run.reason === 'browser_acceptance_rejected';
 }
 export interface SemanticExceptionInput {
   requestId: string;

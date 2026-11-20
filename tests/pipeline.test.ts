@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPipeline } from '../apps/supervisor/src/pipeline.js';
+import { isolationProbe, verifyGeneralStep } from '../packages/delivery/src/sandbox.js';
 import type { Store, Claim } from '../packages/store/src/store.js';
 import type { DeliveryStore } from '../packages/store/src/delivery-store.js';
 import type { GitHubAdapter } from '../packages/delivery/src/github.js';
@@ -9,11 +10,11 @@ import type { DeliveryData, ExecutionConfig, ModelRoute } from '../packages/cont
 const claim: Claim = { projectId: 'project', runId: 'run', workItemId: 'work', attemptId: 'attempt', owner: 'worker', generation: 1, stage: 'observing' };
 const config: ExecutionConfig = { projectId: 'project', revision: 1, enabled: true, mode: 'live', repository: 'fixture/repo', baseBranch: 'main',
   decisionRoute: 'decision', codingRoute: 'coding', fallbackRoute: null, agentId: 'pi', executorId: 'primary' };
-function fixture(failedCheckpoint = 0, sourcePresent = true, ciConfigured = true, autoMerge = ciConfigured) {
+function fixture(failedCheckpoint = 0, sourcePresent = true, ciConfigured = true, autoMerge = ciConfigured, review = false, reviewUnknown = false, reviewFromBinding = false) {
   const routes: ModelRoute[] = ['decision', 'coding'].map(role => ({ id: role, name: role, role: role as ModelRoute['role'],
     provider: role === 'decision' ? 'typesafe' : 'openai', model: 'fixture', endpoint: 'https://model.invalid', credentialRef: null,
     revision: 1, probeStatus: 'ready', probeReason: null, probeDigest: null }));
-  let data: DeliveryData = { mode: 'live', routes, headSha: 'head', prNumber: 1,
+  let data: DeliveryData = { mode: 'live', routes, headSha: 'head', baseSha: 'base', prNumber: 1, prUrl: 'https://github.com/fixture/repo/pull/1',
     profile: { version: 1, adapter: 'general', repository: config.repository, baseBranch: 'main', visibility: 'private', language: 'go',
       snapshot: { include: ['**'], exclude: [], maxFiles: 10, maxFileBytes: 4096, maxTotalBytes: 32768 },
       context: { files: ['*.go'], maxBytes: 4096 }, scope: { editable: ['*.go'], maxFiles: 1, maxFileBytes: 4096 },
@@ -23,7 +24,9 @@ function fixture(failedCheckpoint = 0, sourcePresent = true, ciConfigured = true
         acceptance: { kind: 'go-test', mountPath: 'acceptance_test.go', packageDir: '.', testPrefix: 'TestAcceptance', argv: ['test', './...'] } },
       agent: { contextWindow: 8192, maxRequestBytes: 8192, maxOutputTokens: 1024 },
       ci: ciConfigured ? { workflowPath: '.github/workflows/checks.yml', jobs: ['test'] } : null,
-      integration: { merge: autoMerge ? 'auto' : 'disabled', method: 'squash' }, notify: { issueComment: true } } };
+      integration: { merge: autoMerge ? 'auto' : 'disabled', method: 'squash' }, notify: { issueComment: true, ...(review ? { pullRequestReview: true } : {}) } } };
+  const reviewResult = { summary: 'Reviewed the delivered change.', findings: [], model: 'fixture', usage: { input_tokens: 20, output_tokens: 3 },
+    headSha: 'head', baseSha: 'base', sourceDigest: 'c'.repeat(64), inputDigest: 'd'.repeat(64) };
   const log: string[] = [], saved: DeliveryData[] = [];
   const events: { kind: string; payload: Record<string, unknown> }[] = [];
   let checkpoints = 0;
@@ -37,6 +40,9 @@ function fixture(failedCheckpoint = 0, sourcePresent = true, ciConfigured = true
       data = structuredClone(next); saved.push(data); return true;
     },
     recordEvent: async (_claim: Claim, kind: string, payload: Record<string, unknown>) => { log.push(kind); events.push({ kind, payload }); },
+    stop: async (_claim: Claim, reason: string) => { log.push(`stop:${reason}`); },
+    confirmedPullRequestReview: async () => review && !reviewFromBinding ? { pullNumber: 1, url: 'https://github.com/fixture/repo/pull/1', result: reviewResult } : null,
+    beginPullRequestReview: async () => ({ status: 'confirmed', result: reviewResult }),
     advance: async (_claim: Claim, next: null, result: DeliveryData, evidence: Record<string, unknown>) => {
       assert.equal(next, null);
       log.push('complete'); data = result; completed = evidence; return true;
@@ -54,8 +60,18 @@ function fixture(failedCheckpoint = 0, sourcePresent = true, ciConfigured = true
       return { ...input, checks: ciConfigured ? [{ name: 'test', status: 'completed', conclusion: 'success', url: null }] : [] };
     },
     merge: async (_config: ExecutionConfig, input: DeliveryData) => {
-      assert.deepEqual(data.checks, input.checks); assert.equal(saved.length, 2);
+      assert.deepEqual(data.checks, input.checks); assert.equal(saved.length, review || reviewFromBinding ? 3 : 2);
       log.push('merge'); return { ...input, integration: { ...input.integration, merged: true, mergeSha: 'merged' } };
+    },
+    publishedPullRequestReviewInput: async (_config: ExecutionConfig, published: { pullNumber: number; prUrl: string; headSha: string; baseSha: string }) => {
+      assert.deepEqual(published, { pullNumber: 1, prUrl: 'https://github.com/fixture/repo/pull/1', headSha: 'head', baseSha: 'base' });
+      return { pullNumber: 1, url: 'https://github.com/fixture/repo/pull/1', sourceDigest: 'c'.repeat(64),
+        pullRequest: { headSha: 'head', baseSha: 'base' }, files: {}, checks: [] };
+    },
+    assertPullRequestReviewFresh: async () => undefined,
+    publishPullRequestReview: async () => {
+      log.push('review-publish');
+      return reviewUnknown ? { status: 'unknown' } : { status: 'confirmed', reviewUrl: 'https://github.com/fixture/repo/pull/1#pullrequestreview-7', reviewId: '7' };
     },
   } as unknown as GitHubAdapter;
   const process = createPipeline({ store, delivery, github: async () => github });
@@ -74,6 +90,43 @@ test('observation checkpoints CI and merge receipts before completing with the f
   assert.deepEqual(events.filter(event => event.kind === 'delivery.notified'), ['created', 'merged'].map(phase => ({
     kind: 'delivery.notified', payload: { prNumber: 1, commentUrl: 'https://github.com/fixture/repo/issues/2#issuecomment-1001', phase },
   })));
+});
+
+test('observation publishes the opted-in PR review receipt before merging', async () => {
+  const h = fixture(0, true, true, true, true);
+  await h.process(claim, new AbortController().signal);
+  assert.deepEqual(h.log, ['comment:created', 'checkpoint:1', 'delivery.notified', 'observe', 'checkpoint:2', 'review-publish',
+    'checkpoint:3', 'delivery.review_posted', 'merge', 'checkpoint:4', 'delivery.merged', 'comment:merged', 'delivery.notified', 'complete']);
+  assert.equal(h.data.prReview?.githubReviewUrl, 'https://github.com/fixture/repo/pull/1#pullrequestreview-7');
+});
+
+test('observation binds a fresh review to the published PR receipt when no saved review exists', async () => {
+  const h = fixture(0, true, true, true, true, false, true);
+  await h.process(claim, new AbortController().signal);
+  assert.deepEqual(h.log, ['comment:created', 'checkpoint:1', 'delivery.notified', 'observe', 'checkpoint:2', 'review-publish',
+    'checkpoint:3', 'delivery.review_posted', 'merge', 'checkpoint:4', 'delivery.merged', 'comment:merged', 'delivery.notified', 'complete']);
+  assert.equal(h.data.prReview?.githubReviewUrl, 'https://github.com/fixture/repo/pull/1#pullrequestreview-7');
+});
+
+test('unknown review write stops observation before any merge', async () => {
+  const h = fixture(0, true, true, true, true, true);
+  await h.process(claim, new AbortController().signal);
+  assert.deepEqual(h.log, ['comment:created', 'checkpoint:1', 'delivery.notified', 'observe', 'checkpoint:2', 'review-publish', 'stop:pr_review_write_unknown']);
+  assert.equal(h.log.includes('merge'), false);
+});
+
+test('control-only mode reconciles external receipts but rejects local sandbox entry points', async () => {
+  const previous = process.env.AUTOSHIP_LOCAL_EXECUTION;
+  process.env.AUTOSHIP_LOCAL_EXECUTION = 'false';
+  try {
+    const h = fixture();
+    await h.process(claim, new AbortController().signal);
+    assert.equal(h.log.at(-1), 'complete');
+    await assert.rejects(isolationProbe(h.data.profile!.verification.image), /executor_not_ready/);
+    await assert.rejects(verifyGeneralStep(claim, {}, h.data.profile!, new AbortController().signal, 'regression', 'regression'), /executor_not_ready/);
+  } finally {
+    if (previous === undefined) delete process.env.AUTOSHIP_LOCAL_EXECUTION; else process.env.AUTOSHIP_LOCAL_EXECUTION = previous;
+  }
 });
 
 test('PR review resumes from its confirmed model receipt and writes only with explicit opt-in', async () => {

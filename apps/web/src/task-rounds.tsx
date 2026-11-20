@@ -24,7 +24,7 @@ export function CodingRounds({ view }: { view: DeliveryView }) {
       <ol className="rounds-list">{repairs.map((repair, index) => <li key={`${repair.digest}-${index}`} className="abandoned">
         <div className="round-head"><strong>第 {index + 1} 次修复</strong></div>
         <p className="round-reason"><Icon name="arrow" size={11} />{stageNames[repair.stage as keyof typeof stageNames] ?? repair.stage}未通过：{reasonText(repair.reason)}</p>
-        {repair.excerpt && <details><summary>失败摘要（回传给下一次编码）</summary><pre className="log-excerpt">{repair.excerpt.slice(0, 600)}</pre></details>}
+        {repair.excerpt && <details><summary>失败摘要</summary><pre className="log-excerpt">{repair.excerpt.slice(0, 600)}</pre></details>}
       </li>)}</ol>
     </>}
     {attempts.length > 0 && <>
@@ -38,6 +38,6 @@ export function CodingRounds({ view }: { view: DeliveryView }) {
         </li>;
       })}</ol>
     </>}
-    <p className="fine-print">每次修复都会带着失败证据重新编码，并回到独立验证；达到上限仍未通过则停止并等待处理，不会无限重试。</p>
+    <p className="fine-print">修复带失败证据重编码 · 达上限则停止等待</p>
   </section>;
 }

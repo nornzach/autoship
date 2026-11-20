@@ -20,6 +20,7 @@ if (process.env.AUTOSHIP_REMOTE_TEST !== '1' || !/^autoship_test_ops_[a-z0-9_]+$
 
 const fixture = await startOperationsFixture();
 process.env.AUTOSHIP_FIXTURE_ORIGIN = fixture.origin;
+process.env.AUTOSHIP_LOCAL_EXECUTION = 'false';
 await import(new URL('./operations-preload.mjs', import.meta.url).href);
 const { createApp } = await import('../../apps/control/src/app.js');
 const { createDatabase, createMigrationDatabase, rows } = await import('../../packages/store/src/db.js');
@@ -85,7 +86,10 @@ try {
   const runtime = entries.find(entry => entry.key === 'runtime')!;
   const value = runtime.value as RuntimeConfiguration;
   await api('/settings/runtime', 'PUT', { revision: runtime.revision, globalRevision: runtime.globalRevision,
-    value: { ...value, images: { ...value.images, verification, pi: piImage, 'claude-code': claudeImage } }, reason: 'Configure isolated operations fixture images' });
+    value: { ...value, images: { ...value.images, verification, pi: piImage, 'claude-code': claudeImage }, agents: [
+      { id: 'agent-a', name: 'Agent A · pi runner', image: piImage, tools: ['read', 'edit', 'write'], maxCalls: 12 },
+      { id: 'agent-b', name: 'Agent B · Claude runner', image: claudeImage, tools: ['Read', 'Edit', 'Write'], maxCalls: 12 },
+    ] }, reason: 'Configure independent registered agents for isolated execution' });
   const register = async (kind: string) => (await api<{ credential: { id: string } }>('/connections', 'POST', {
     kind, name: `Fixture ${kind}`, secret: `fixture-${kind}-${randomUUID()}`,
   })).credential.id;
@@ -106,7 +110,7 @@ try {
   launch('./apps/control/src/scheduler.ts', process.env);
   launch('./apps/supervisor/src/worker.ts', { ...process.env, WORKSPACE_ROOT: supervisorRoot });
 
-  async function configure(repository: string, agentId: 'pi' | 'claude-code') {
+  async function configure(repository: string, agentId: 'agent-a' | 'agent-b') {
     const inspection = await api<RepositoryInspection>('/repositories/inspect', 'POST', { credentialId: githubCredentialId, repository });
     assert.equal(inspection.setup.status, 'available');
     assert.deepEqual(inspection.toolchains, [{ kind: 'go', manifests: ['go.mod'] }]);
@@ -129,7 +133,8 @@ try {
     console.log(`fixture: ${agentId} project imported and paused`);
     const harness = await checked((await api<{ checkId: string }>(`/models/${codingRoute}/agents/${agentId}/probe?executorId=${executor.id}`, 'POST')).checkId);
     assert.equal(harness.executorId, executor.id); assert.equal(harness.evidence?.agentId, agentId);
-    assert.equal(harness.evidence?.agentVersion, agentId === 'pi' ? '0.73.1' : '2.1.325');
+    assert.equal(harness.evidence?.agentVersion, agentId === 'agent-a' ? '0.73.1' : '2.1.325');
+    assert.equal((await api<{ executors: ExecutorView[] }>('/executors')).executors.find(item => item.id === 'primary')?.online, false);
     const baseline = await checked((await api<{ checkId: string }>(`${route}/check`, 'POST')).checkId);
     assert.equal(baseline.executorId, executor.id);
     assert.equal((await api<ProjectOnboarding>(`${route}/onboarding`)).ready, true);
@@ -199,7 +204,7 @@ try {
       issue: completed.issue.reason, pullRequest: completed.review.reason, executorJobs: jobs.length, checkedAttempts: issue.data?.verification?.runs,
       modelReceipts: [...(issue.calls ?? []), ...(review.calls ?? [])].length }));
   }
-  const results = await Promise.all([configure(fixtureRepository, 'pi'), configure(claudeRepository, 'claude-code')]);
+  const results = await Promise.all([configure(fixtureRepository, 'agent-a'), configure(claudeRepository, 'agent-b')]);
   await Promise.all(results.map(verifyProject));
   if (browser) {
     console.log('fixture: browser preview stays available for up to three minutes');

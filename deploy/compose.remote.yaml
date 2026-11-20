@@ -20,7 +20,10 @@ x-control: &control
     MYSQL_PASSWORD: ${MYSQL_PASSWORD:?required}
     REDIS_URL: redis://redis:6379
     QUEUE_PREFIX: autoship-remote
-    GITHUB_ALLOWED_REPOSITORIES: nornzach/autoship-sandbox-20261116,nornzach/autoship-live-sandbox-20261116,nornzach/llm-calculate
+    # Legacy Mock delivery only; empty denies it. Live repositories bind in the UI.
+    GITHUB_ALLOWED_REPOSITORIES: ${GITHUB_ALLOWED_REPOSITORIES:-}
+    # Preserve local execution for existing all-in-one installations.
+    AUTOSHIP_LOCAL_EXECUTION: ${AUTOSHIP_LOCAL_EXECUTION:-true}
     MODEL_ALLOWED_ORIGINS: http://mock:4200,https://api.typesafe.ai,https://api.openai.com,https://api.deepseek.com
     PI_SANDBOX_IMAGE: ${PI_SANDBOX_IMAGE:-}
     CODEX_SANDBOX_IMAGE: ${CODEX_SANDBOX_IMAGE:-}
@@ -74,7 +77,7 @@ services:
       API_TOKEN: ${API_TOKEN:?required}
       API_HOST: 0.0.0.0
       API_PORT: '4101'
-      EXECUTOR_NAME: zach-ubuntu · Tailscale
+      EXECUTOR_NAME: ${EXECUTOR_NAME:-AutoShip executor}
     volumes:
       - ${AUTOSHIP_ROOT:?required}/secrets/master_key:/run/secrets/master_key:ro
   scheduler:
@@ -91,7 +94,6 @@ services:
       SOURCE_ROOT: ${AUTOSHIP_ROOT}/source
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - /usr/bin/docker:/usr/local/bin/docker:ro
       - ${AUTOSHIP_ROOT}/workspaces:${AUTOSHIP_ROOT}/workspaces
       - ${AUTOSHIP_ROOT}/secrets/master_key:/run/secrets/master_key:ro
     stop_grace_period: 15s
@@ -102,7 +104,7 @@ services:
       dockerfile: deploy/Dockerfile
       target: web
     restart: unless-stopped
-    ports: ['100.90.162.47:4100:8080']
+    ports: ['${AUTOSHIP_BIND_ADDRESS:-127.0.0.1}:${AUTOSHIP_WEB_PORT:-4100}:8080']
     networks: [control]
     depends_on: [api]
     security_opt: [no-new-privileges:true]

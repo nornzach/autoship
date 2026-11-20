@@ -1,4 +1,9 @@
+import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { artifactRefSchema, isArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import type { ArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import { readArtifact, writeArtifact } from '../../../packages/store/src/artifact-store.js';
 import { DomainError } from '../../../packages/core/src/invariants.js';
 import { chat } from '../../../packages/delivery/src/live-models.js';
 import { DeliveryStore } from '../../../packages/store/src/delivery-store.js';
@@ -61,6 +66,103 @@ export function executorApi(app: FastifyInstance, store: Store): void {
   }, async request => {
     const result = await executors.renewJob(request.params.jobId, (request as FastifyRequest & { executorId: string }).executorId, request.body.owner);
     return { active: result.active };
+  });
+
+  app.post<{ Params: { jobId: string }; Body: { owner: string; artifact: ArtifactRef } }>(
+    '/api/executor/v1/jobs/:jobId/artifacts/read', {
+      onRequest: async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        await machineAuth(request);
+      },
+      schema: { params: { type: 'object', additionalProperties: false, required: ['jobId'], properties: { jobId: idSchema } },
+        body: { type: 'object', additionalProperties: false, required: ['owner', 'artifact'], properties: {
+          owner: ownerSchema, artifact: artifactRefSchema,
+        } } },
+    }, async (request, reply) => {
+      const executorId = (request as FastifyRequest & { executorId: string }).executorId;
+      const { owner, artifact } = request.body;
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      const cleanup = () => { request.raw.off('aborted', abort); reply.raw.off('close', abort); };
+      request.raw.once('aborted', abort);
+      reply.raw.once('close', abort);
+      if (request.raw.aborted || reply.raw.destroyed) abort();
+      const assertActive = async () => {
+        controller.signal.throwIfAborted();
+        const owned = await executors.getOwned(request.params.jobId, executorId, owner);
+        if (!owned) throw new DomainError('executor_job_lease_lost', 409);
+        const refs = [owned.job.payload.source, owned.job.payload.input];
+        if (!refs.some(ref => isArtifactRef(ref) && isDeepStrictEqual(ref, artifact))) {
+          throw new DomainError('executor_artifact_forbidden', 403);
+        }
+        controller.signal.throwIfAborted();
+      };
+      try {
+        await assertActive();
+        const chunks = async function* () {
+          try { yield* readArtifact(store.pool, artifact, { signal: controller.signal, assertActive }); }
+          finally { cleanup(); }
+        };
+        // Byte-mode buffering keeps backpressure bounded; readArtifact rechecks the
+        // exact job/source-or-input binding before every chunk, including its final digest.
+        const stream = Readable.from(chunks(), { objectMode: false, highWaterMark: 1, signal: controller.signal });
+        stream.once('close', cleanup);
+        return reply.type('application/octet-stream').send(stream);
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    });
+
+  // This parser is encapsulated: JSON/model/result routes keep their existing
+  // parsers and limits. No parseAs means Fastify hands us the unbuffered stream.
+  void app.register(async uploads => {
+    uploads.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
+    uploads.post<{ Params: { jobId: string }; Headers: { 'x-autoship-job-owner': string }; Body: Readable }>(
+      '/api/executor/v1/jobs/:jobId/artifacts', {
+        onRequest: async (request, reply) => {
+          reply.header('Cache-Control', 'no-store');
+          await machineAuth(request);
+          if (request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/octet-stream') {
+            throw new DomainError('executor_artifact_content_type_invalid', 415);
+          }
+        },
+        schema: { params: { type: 'object', additionalProperties: false, required: ['jobId'], properties: { jobId: idSchema } },
+          headers: { type: 'object', required: ['x-autoship-job-owner'], properties: { 'x-autoship-job-owner': ownerSchema } } },
+      }, async (request, reply) => {
+        const executorId = (request as FastifyRequest & { executorId: string }).executorId;
+        const owner = request.headers['x-autoship-job-owner'];
+        const controller = new AbortController();
+        const abort = () => { controller.abort(); request.body.destroy(); };
+        request.raw.once('aborted', abort);
+        reply.raw.once('close', abort);
+        if (request.raw.aborted || reply.raw.destroyed) abort();
+        const assertActive = async () => {
+          controller.signal.throwIfAborted();
+          const owned = await executors.getOwned(request.params.jobId, executorId, owner);
+          if (!owned) throw new DomainError('executor_job_lease_lost', 409);
+          controller.signal.throwIfAborted();
+          return owned;
+        };
+        try {
+          const owned = await assertActive();
+          const setupClaim = owned.job.payload.claim as { projectId?: unknown } | undefined;
+          const projectId = owned.claim?.projectId ?? setupClaim?.projectId ?? null;
+          if (projectId !== null && typeof projectId !== 'string') throw new DomainError('executor_payload_invalid', 409);
+          // Do not destroy the HTTP socket if storage fails mid-upload: the caller
+          // must receive an explicit error rather than an apparent empty success.
+          const artifact = await writeArtifact(store.pool, request.body.iterator({ destroyOnReturn: false }), {
+            projectId, executorJobId: owned.job.id, signal: controller.signal,
+            assertActive: async () => { await assertActive(); },
+          });
+          return reply.code(201).send(artifact);
+        } catch (error) {
+          reply.header('Connection', 'close');
+          throw error;
+        } finally {
+          request.raw.off('aborted', abort); reply.raw.off('close', abort);
+        }
+      });
   });
 
   app.post<{ Params: { jobId: string }; Body: { owner: string; routeId: string; routeRevision: number; request: Record<string, unknown> } }>(

@@ -46,6 +46,11 @@
 .pipeline-step.failed .pipeline-node-label, .pipeline-step.cancelled .pipeline-node-label { color: #b06a6f; }
 .pipeline-step.queued .pipeline-node-circle { border-color: #d4d7e0; color: #9aa0ae; }
 .pipeline-step.pending .pipeline-node-circle { background: #fafbfc; }
+.pipeline-step.skipped .pipeline-node-circle { background: #f4f5f9; border-style: dashed; border-color: #d8dce6; color: #a8b0c2; }
+.pipeline-step.skipped .pipeline-node-label { color: #8a93a5; }
+.pipeline-step.skipped .pipeline-node-state { color: #9aa3b5; }
+.pipeline-step.skipped > .pipeline-connector { background: #eceef4; }
+.pipeline-step.skipped > .pipeline-connector i { animation: none; background: none; }
 
 .pipeline-badge { position: absolute; right: -4px; bottom: -3px; display: flex; align-items: center; justify-content: center; width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid #fff; }
 .pipeline-badge.repair { background: #f3e8d3; color: var(--amber); }

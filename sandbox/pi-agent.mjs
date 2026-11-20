@@ -79,4 +79,4 @@ if (code !== 0 || failed) {
   // CLI errors can contain request content. Only print a stable reason.
   console.error('pi_execution_failed'); process.exit(1);
 }
-console.log(JSON.stringify({ agent: 'pi', version: '0.73.1', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));
+console.log(JSON.stringify({ agent: input.agentId, driver: 'pi', version: '0.73.1', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));

@@ -1,9 +1,10 @@
 import { mkdir, writeFile, readFile, lstat, rm, readdir } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, createReadStream, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Claim } from '../../store/src/store.js';
 import type { FileEdit } from '../../contracts/src/delivery.js';
 import { command } from './process.js';
+import { localExecutionEnabled } from '../../store/src/executor-store.js';
 import { digest } from './models.js';
 import type { ModelRoute } from '../../contracts/src/delivery.js';
 import type { AgentModelContext } from './model-broker.js';
@@ -11,9 +12,13 @@ import { modelBroker } from './model-broker.js';
 import { acceptance } from './live-models.js';
 import { resolveConfiguration } from '../../store/src/configuration-store.js';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
-import { isEditablePath, isRepositorySourcePath, matchesAny, usesRepositoryScope } from '../../contracts/src/profile.js';
-import { goTestFailureExcerpt, inspectGoTestOutput } from './go-test-events.js';
+import { isEditablePath, usesRepositoryScope } from '../../contracts/src/profile.js';
+import { extractArchive, validRepositoryPath } from './repository-archive.js';
+import { additiveUndefinedSymbols, goTestFailureExcerpt, inspectGoTestOutput } from './go-test-events.js';
 import type { GoTestReceipt } from './go-test-events.js';
+import { browserProbeSpec } from '../../contracts/src/browser.js';
+import type { BrowserReceipt } from '../../contracts/src/browser.js';
+import { assertBrowserReceipt, browserTests, parseBrowserSpec } from './browser-verification.js';
 
 const workspaceRoot = () => path.resolve(process.env.WORKSPACE_ROOT ?? '/workspaces');
 const sourceRoot = () => path.resolve(process.env.SOURCE_ROOT ?? '/app');
@@ -21,23 +26,48 @@ function requireImage(image: string | null | undefined): asserts image is string
   if (!image || !/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error('sandbox_image_must_be_pinned');
 }
 function snapshotPathAllowed(name: string, profile?: RepositoryProfile | null): boolean {
+  if (profile?.adapter === 'general') return validRepositoryPath(name);
   if (name.includes('..') || path.isAbsolute(name)) return false;
-  if (profile?.adapter !== 'general') return /^(src\/(sum|greet)\.mjs|tests\/[a-zA-Z0-9_-]+\.test\.mjs|package\.json)$/.test(name);
-  if (/(^|\/)(\.git|\.github|node_modules)(\/|$)/.test(name)) return false;
-  if (usesRepositoryScope(profile) && !isRepositorySourcePath(name)) return false;
-  return matchesAny(name, profile.snapshot.include) && !matchesAny(name, profile.snapshot.exclude);
+  return /^(src\/(sum|greet)\.mjs|tests\/[a-zA-Z0-9_-]+\.test\.mjs|package\.json)$/.test(name);
 }
-async function prepare(claim: Claim, files: Record<string, string>, suffix: string, profile?: RepositoryProfile | null) {
+function workspacePathAllowed(directory: string, file: string): boolean {
+  if (!validRepositoryPath(file)) return false;
+  try {
+    const root = realpathSync(path.join(directory, 'workspace'));
+    const resolved = realpathSync(path.join(root, file));
+    return validRepositoryPath(path.relative(root, resolved).split(path.sep).join('/'));
+  } catch { return false; }
+}
+async function prepare(claim: Claim, files: Record<string, string>, suffix: string, profile?: RepositoryProfile | null, sourceArchive?: string) {
+  if (!localExecutionEnabled()) throw new Error('executor_not_ready');
   if (!/^[a-f0-9-]{36}$/.test(claim.projectId) || !/^[a-f0-9-]{36}$/.test(claim.runId)
     || !/^[a-f0-9-]{36}$/.test(claim.attemptId) || !/^[a-z0-9-]{1,48}$/.test(suffix)) throw new Error('workspace_identity_invalid');
   const directory = path.join(workspaceRoot(), claim.projectId, claim.runId, `${claim.attemptId}-${suffix}`);
-  await mkdir(path.join(directory, 'workspace'), { recursive: true, mode: 0o700 });
-  for (const [name, content] of Object.entries(files)) {
-    if (!snapshotPathAllowed(name, profile)) throw new Error('snapshot_path_denied');
-    await mkdir(path.dirname(path.join(directory, 'workspace', name)), { recursive: true });
-    await writeFile(path.join(directory, 'workspace', name), content, { flag: 'wx', mode: 0o644 });
+  await mkdir(path.dirname(directory), { recursive: true, mode: 0o700 });
+  // Acquire the attempt exclusively before taking ownership of its cleanup.
+  await mkdir(directory, { mode: 0o700 });
+  try {
+    const workspace = path.join(directory, 'workspace');
+    await mkdir(workspace, { mode: 0o700 });
+    if (sourceArchive !== undefined) {
+      const source = createReadStream(sourceArchive);
+      // Extraction validates the destination before consuming the stream; keep early I/O errors catchable.
+      source.on('error', () => undefined);
+      try { await extractArchive(source, workspace); }
+      finally { source.destroy(); }
+    } else {
+      // Legacy probes use text fixtures; real archives are never overlaid or filtered by this view.
+      for (const [name, content] of Object.entries(files)) {
+        if (!snapshotPathAllowed(name, profile)) throw new Error('snapshot_path_denied');
+        await mkdir(path.dirname(path.join(workspace, name)), { recursive: true });
+        await writeFile(path.join(workspace, name), content, { flag: 'wx', mode: 0o644 });
+      }
+    }
+    return directory;
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
   }
-  return directory;
 }
 interface ContainerOptions {
   image?: string; memory?: string; cpus?: string; pids?: number; timeoutMs?: number;
@@ -89,22 +119,23 @@ export async function applyEdits(claim: Claim, files: Record<string, string>, ed
     return results;
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
-async function importAgentEdits(directory: string, files: Record<string, string>, profile: RepositoryProfile | null, approved: (file: string) => boolean, maxBytes: number): Promise<FileEdit[]> {
+async function importAgentEdits(directory: string, files: Record<string, string>, profile: RepositoryProfile | null, approved: (file: string) => boolean, maxBytes: number | null): Promise<FileEdit[]> {
   const edits: FileEdit[] = [];
   // Every imported source is checked without following links. Nothing from
   // the agent's sessions, settings, or modified tests reaches verification.
   for (const [file, before] of Object.entries(files)) {
+    if (!workspacePathAllowed(directory, file)) throw new Error('unsafe_artifact');
     const stat = await lstat(`${directory}/workspace/${file}`);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > Math.max(maxBytes, Buffer.byteLength(before))) throw new Error('unsafe_artifact');
+    if (!stat.isFile() || stat.isSymbolicLink() || maxBytes !== null && stat.size > Math.max(maxBytes, Buffer.byteLength(before))) throw new Error('unsafe_artifact');
     const buffer = await readFile(`${directory}/workspace/${file}`, { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
     const after = buffer.toString('utf8');
     if (!Buffer.from(after).equals(buffer)) throw new Error('unsafe_artifact');
     if (after !== before) {
-      if (!approved(file) || stat.size > maxBytes || buffer.includes(0)) throw new Error('unapproved_file_change');
+      if (!approved(file) || maxBytes !== null && stat.size > maxBytes || buffer.includes(0)) throw new Error('unapproved_file_change');
       edits.push({ path: file, content: after });
     }
   }
-  if (profile && edits.length > profile.scope.maxFiles) throw new Error('edit_scope_exceeded');
+  if (profile?.adapter === 'pilot' && profile.scope.maxFiles !== null && edits.length > profile.scope.maxFiles) throw new Error('edit_scope_exceeded');
   return edits;
 }
 export async function runPi(claim: Claim, files: Record<string, string>, fixture: 'sum' | 'greet', issue: { title: string; body: string }, plan: string,
@@ -118,7 +149,7 @@ export async function runPi(claim: Claim, files: Record<string, string>, fixture
   try {
     await mkdir(`${directory}/input`);
     const approvedPath = `src/${fixture}.mjs`;
-    await writeFile(`${directory}/input/task.json`, JSON.stringify({ issue, model: route.model, path: approvedPath, acceptance: acceptance[fixture], plan }), { mode: 0o444 });
+    await writeFile(`${directory}/input/task.json`, JSON.stringify({ agentId: 'pi', protocol: 'autoship-v1', issue, model: route.model, path: approvedPath, acceptance: acceptance[fixture], plan }), { mode: 0o444 });
     broker = await modelBroker(directory, route, context, signal);
     signal.throwIfAborted(); signal.addEventListener('abort', remove, { once: true });
     const output = await command('docker', ['run', '--rm', '--name', name, '--label', 'autoship.sandbox=true',
@@ -128,7 +159,7 @@ export async function runPi(claim: Claim, files: Record<string, string>, fixture
       '--init', '--log-driver', 'none', '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
       '--mount', `type=bind,src=${directory}/workspace,dst=/workspace`,
       '--mount', `type=bind,src=${directory}/input,dst=/input,readonly`,
-      '--mount', `type=bind,src=${directory}/broker,dst=/broker,readonly`,
+      '--mount', broker.mount,
       '--mount', `type=bind,src=${sourceRoot()}/sandbox,dst=/harness,readonly`, piSandboxImage], { signal, timeout: 240000 });
     broker.throwIfCapacityDenied();
     const metadata = JSON.parse(output.trim()) as Record<string, unknown>;
@@ -151,22 +182,23 @@ export async function runPi(claim: Claim, files: Record<string, string>, fixture
 }
 export async function runRepositoryAgent(claim: Claim, files: Record<string, string>, profile: RepositoryProfile, issue: { title: string; body: string },
   plan: string, contract: string, repairContext: DeliveryRepairContext[] | undefined, route: ModelRoute, context: AgentModelContext, signal: AbortSignal,
-  image: string, agentId: string, plannedPaths?: readonly string[]): Promise<{ edits: FileEdit[]; evidence: Record<string, unknown> }> {
+  image: string, agentId: string, plannedPaths?: readonly string[], sourceArchive?: string): Promise<{ edits: FileEdit[]; evidence: Record<string, unknown> }> {
   if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw new Error('agent_image_not_configured');
   const paths = (plannedPaths ?? Object.keys(files)).filter(file => Object.hasOwn(files, file) && isEditablePath(file, profile));
   if (plannedPaths && paths.length !== plannedPaths.length) throw new Error('plan_scope_not_declared');
   if (!paths.length) throw new Error('no_editable_source_in_context');
-  const directory = await prepare(claim, files, 'pi', profile);
+  const directory = await prepare(claim, files, 'pi', profile, sourceArchive);
   let broker: Awaited<ReturnType<typeof modelBroker>> | undefined;
   const name = `autoship-pi-${claim.attemptId}`;
   const remove = () => { void command('docker', ['rm', '-f', name]).catch(() => undefined); };
   try {
     await mkdir(`${directory}/input`);
-    await writeFile(`${directory}/input/task.json`, JSON.stringify({ issue, model: route.model, paths, acceptance: contract, plan,
+    await writeFile(`${directory}/input/task.json`, JSON.stringify({ agentId, protocol: 'autoship-v1', issue, model: route.model, paths, acceptance: contract, plan,
       contextWindow: profile.agent.contextWindow, maxOutputTokens: profile.agent.maxOutputTokens,
       instructions: ('proxy' in context ? context.prompt : context.configuration?.values['ai.nodes'].coding.prompt) ?? '',
       ...(repairContext?.length ? { repairContext } : {}) }), { mode: 0o444 });
-    broker = await modelBroker(directory, route, context, signal, file => Object.hasOwn(files, file));
+    broker = await modelBroker(directory, route, context, signal,
+      file => profile.adapter === 'general' ? workspacePathAllowed(directory, file) : Object.hasOwn(files, file));
     signal.throwIfAborted(); signal.addEventListener('abort', remove, { once: true });
     const output = await command('docker', ['run', '--rm', '--name', name, '--label', 'autoship.sandbox=true',
       '--label', `autoship.attempt=${claim.attemptId}`, '--label', `autoship.expires=${Date.now() + 300000}`,
@@ -175,12 +207,12 @@ export async function runRepositoryAgent(claim: Claim, files: Record<string, str
       '--init', '--log-driver', 'none', '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
       '--mount', `type=bind,src=${directory}/workspace,dst=/workspace`,
       '--mount', `type=bind,src=${directory}/input,dst=/input,readonly`,
-      '--mount', `type=bind,src=${directory}/broker,dst=/broker,readonly`,
+      '--mount', broker.mount,
       '--mount', `type=bind,src=${sourceRoot()}/sandbox,dst=/harness,readonly`, image], { signal, timeout: 300000 });
     broker.throwIfCapacityDenied();
     const metadata = JSON.parse(output.trim()) as Record<string, unknown>;
     if (metadata?.agent !== agentId || typeof metadata.version !== 'string') throw new Error('agent_image_mismatch');
-    const edits = await importAgentEdits(directory, files, profile, file => paths.includes(file), profile.scope.maxFileBytes);
+    const edits = await importAgentEdits(directory, files, profile, file => paths.includes(file), profile.adapter === 'general' ? null : profile.scope.maxFileBytes);
     return { edits, evidence: { ...metadata, image, workspacePath: path.join(directory, 'workspace'),
       modelCalls: broker.count(), network: 'none', credentials: false, tools: context.limits?.allowedTools ?? ['read', 'edit', 'write'] } };
   } catch (error) {
@@ -195,7 +227,8 @@ export async function runRepositoryAgent(claim: Claim, files: Record<string, str
   }
 }
 type DeliveryRepairContext = { reason: string; stage: string; excerpt: string; digest: string };
-export interface GeneralStepResult { passed: boolean; assertionFailure: boolean; buildFailed: boolean; digest: string; excerpt: string; tests?: GoTestReceipt }
+export interface GeneralStepResult { passed: boolean; assertionFailure: boolean; buildFailed: boolean; digest: string; excerpt: string; tests?: GoTestReceipt; browser?: BrowserReceipt; additive?: string[];
+  review?: import('../../contracts/src/browser.js').BrowserAcceptanceReview }
 function classifyFailure(error: unknown, signal: AbortSignal): GeneralStepResult {
   signal.throwIfAborted();
   const cause = error instanceof Error ? error.cause as { code?: unknown; output?: string } | undefined : undefined;
@@ -208,23 +241,41 @@ function classifyFailure(error: unknown, signal: AbortSignal): GeneralStepResult
     digest: digest(output), excerpt: output.slice(-2000) };
 }
 const goEnv = { HOME: '/tmp', GOENV: '/tmp/goenv', GOCACHE: '/tmp/gocache', GOTMPDIR: '/tmp', GOPATH: '/tmp/gopath', GOPROXY: 'off', GOTOOLCHAIN: 'local', CGO_ENABLED: '0', GOFLAGS: '-mod=mod' };
-// One bounded verification step in the pinned general image. `files` already
-// contains the frozen acceptance test for acceptance/regression steps.
+// One bounded verification step in the pinned general image. The archive is the
+// complete step workspace, including frozen acceptance tests; `files` is its text view.
 export async function verifyGeneralStep(claim: Claim, files: Record<string, string>, profile: RepositoryProfile, signal: AbortSignal, suffix: string,
-  step: 'policy' | 'acceptance' | 'regression', policyInput?: { module: string; allowedImports: string[]; edits: { path: string; before: string; after: string }[] }): Promise<GeneralStepResult> {
-  const directory = await prepare(claim, files, suffix, profile);
+  step: 'policy' | 'acceptance' | 'regression' | 'browser_probe', policyInput?: { module: string; allowedImports: string[]; edits: { path: string; before: string; after: string }[] },
+  browserBaseline?: BrowserReceipt, sourceArchive?: string): Promise<GeneralStepResult> {
+  const directory = await prepare(claim, files, suffix, profile, sourceArchive);
   const options: ContainerOptions = { image: profile.verification.image, memory: profile.verification.memory, cpus: profile.verification.cpus,
     pids: profile.verification.pids, timeoutMs: profile.verification.timeoutMs, tmpfsExec: profile.verification.tmpfsExec, tmpfsSize: '512m', env: goEnv };
   try {
     await mkdir(`${directory}/input`);
     const outputs: string[] = [];
+    if (step === 'browser_probe' || step === 'acceptance' && profile.verification.acceptance.kind === 'browser') {
+      const contract = profile.verification.acceptance;
+      if (!contract.server) throw new Error('browser_server_required');
+      const spec = step === 'browser_probe' ? browserProbeSpec : parseBrowserSpec(files[contract.mountPath] ?? '', contract.testPrefix);
+      if (browserBaseline) assertBrowserReceipt(browserBaseline, spec);
+      await writeFile(`${directory}/input/browser.json`, JSON.stringify({ server: contract.server, spec, ...(browserBaseline ? { baseline: browserBaseline } : {}) }), { mode: 0o444 });
+      const output = await container(claim, directory, ['/opt/autoship/browser-acceptance.mjs'], false, signal, options);
+      const result = JSON.parse(output) as GeneralStepResult;
+      if (result.passed || result.assertionFailure) {
+        assertBrowserReceipt(result.browser, spec);
+        const tests = browserTests(spec, result.browser, browserBaseline);
+        if (digest(tests) !== digest(result.tests) || result.passed !== (tests.failed.length === 0)
+          || result.assertionFailure !== (tests.failed.length > 0) || result.buildFailed) throw new Error('browser_receipt_invalid');
+        return result;
+      }
+      return { passed: false, assertionFailure: false, buildFailed: result.buildFailed, digest: result.digest, excerpt: result.excerpt };
+    }
     if (step === 'policy') {
       if (!policyInput?.edits.length) throw new Error('policy_input_missing');
       const goEdits = policyInput.edits.filter(edit => edit.path.endsWith('.go'));
       const otherEdits = policyInput.edits.filter(edit => !edit.path.endsWith('.go'));
       if (otherEdits.length) {
         if (!usesRepositoryScope(profile) || otherEdits.some(edit => !isEditablePath(edit.path, profile)
-          || Buffer.byteLength(edit.after) > profile.scope.maxFileBytes || files[edit.path] !== edit.after || edit.after.includes('\0'))) {
+          || files[edit.path] !== edit.after || edit.after.includes('\0'))) {
           throw new Error('go_verification_contract_denied');
         }
         outputs.push(JSON.stringify({ sourceFiles: otherEdits.map(edit => ({ path: edit.path, digest: digest(edit.after) })) }));
@@ -259,7 +310,7 @@ export async function verifyGeneralStep(claim: Claim, files: Record<string, stri
       if (acceptance.argv[0] !== 'test') throw new Error('go_verification_contract_denied');
       let output: string, stderr = '', exitCode = 0;
       try {
-        output = await container(claim, directory, ['test', '-json', '-count=1', ...acceptance.argv.slice(1)], false, signal, { ...options, entrypoint: 'go' });
+        output = await container(claim, directory, ['test', '-json', '-count=1', '-gcflags=-e', ...acceptance.argv.slice(1)], false, signal, { ...options, entrypoint: 'go' });
       } catch (error) {
         signal.throwIfAborted();
         const cause = error instanceof Error ? error.cause as { code?: unknown; stdout?: string; stderr?: string } | undefined : undefined;
@@ -268,9 +319,11 @@ export async function verifyGeneralStep(claim: Claim, files: Record<string, stri
       }
       const packageName = `${profile.sourcePolicy.module}${acceptance.packageDir === '.' ? '' : `/${acceptance.packageDir.replace(/^\.\//, '')}`}`;
       const receipt = inspectGoTestOutput(output, packageName, manifest.tests, exitCode);
+      const additive = receipt.buildFailed ? additiveUndefinedSymbols(output, stderr, files[acceptance.mountPath] ?? '',
+        Object.fromEntries(Object.entries(files).filter(([path]) => path !== acceptance.mountPath))) : null;
       const diagnosis = receipt.passed || receipt.assertionFailure ? '' : '\nAcceptance did not complete the expected tests without skips.';
       const failure = receipt.assertionFailure ? goTestFailureExcerpt(output, receipt.tests.failed) : '';
-      return { ...receipt, digest: digest([inspection, output, stderr]), excerpt: (failure || `${output}${stderr}`.slice(-1700)) + diagnosis };
+      return { ...receipt, ...(additive ? { additive } : {}), digest: digest([inspection, output, stderr]), excerpt: (failure || `${output}${stderr}`.slice(-1700)) + diagnosis };
     } else {
       for (const regression of profile.verification.regression) outputs.push(await container(claim, directory, regression.argv, false, signal, { ...options, entrypoint: 'go' }));
     }
@@ -320,11 +373,12 @@ export async function reapSandboxes(): Promise<void> {
   }
 }
 export async function isolationProbe(image: string | null, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  if (!localExecutionEnabled()) throw new Error('executor_not_ready');
   requireImage(image);
   const result = await command('docker', ['run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges', '--pids-limit', '32', '--memory', '128m', '--cpus', '0.5', '--user', '1000:1000',
     image, 'node', '-e', `const fs=require('fs'),os=require('os');
-      const forbidden=['/var/run/docker.sock','/run/secrets','/home/zach','/root/.ssh'];
+      const forbidden=['/var/run/docker.sock','/run/secrets','/root/.ssh'];
       if(forbidden.some(p=>fs.existsSync(p)) || Object.keys(process.env).some(k=>/TOKEN|MYSQL|REDIS|PASSWORD|KEY/.test(k))) process.exit(2);
       if(Object.values(os.networkInterfaces()).flat().some(n=>n&&!n.internal)) process.exit(3);
       try {fs.writeFileSync('/probe-write','x');process.exit(4)} catch(e) {if(e.code!=='EROFS'&&e.code!=='EACCES')throw e}

@@ -2,6 +2,8 @@ import type { Pool, PoolConnection } from 'mysql2/promise';
 import type { DeliveryData, ExecutionConfig, IssueResolution, IssueResolutionCandidate } from '../../contracts/src/delivery.js';
 import type { WorkflowConfiguration } from '../../contracts/src/configuration.js';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
+import { verificationPolicy } from '../../contracts/src/profile.js';
+import { browserVerificationValid } from '../../delivery/src/browser-verification.js';
 import { validClaim } from './claim.js';
 import { decisionDigest } from './decision-journal.js';
 import { execute, rows, transaction } from './db.js';
@@ -44,7 +46,7 @@ export class IssueResolutionStore {
         || saved.config.githubCredentialId !== config.githubCredentialId || saved.config.executorId !== config.executorId
         || saved.data.profile?.adapter !== 'general' || !saved.data.decision || saved.data.planRejection) return false;
       if (!historical && (!saved.data.baseline?.reproduced || !saved.data.acceptance?.tests?.length || !saved.data.verification?.passed
-        || saved.data.verification.policy !== 'go_test_events_v1' || !saved.data.plannedPaths?.length)) return false;
+        || saved.data.verification.policy !== verificationPolicy(saved.data.profile) || !browserVerificationValid(saved.data) || !saved.data.plannedPaths?.length)) return false;
       if (afterDelivery) {
         const decision = saved.data.requirementDecision;
         if (!saved.data.release || decision?.outcome !== 'compatible_subset' || decision.sourceDigest !== sourceDigest
@@ -78,8 +80,18 @@ export class IssueResolutionStore {
       const replayIndividualTests = previous?.authorizationEvidenceVersion === 2 && !!previous.evidence && !previous.evidence.testResults
         && !!(previous.historicalAcceptance ?? previous.coverageRepair?.acceptance ?? saved.data.acceptance)?.tests?.length;
       const upgradeHistoricalReplay = previous?.historical && !previous.historicalReplayVersion && !previous.evidence && run.reason === 'issue_resolution_not_verified';
+      let browserSatisfiedRetry = false;
+      if (previous?.historical && !previous.evidence && !previous.satisfied && !previous.verified
+        && run.reason === 'issue_resolution_not_verified' && saved.data.profile?.verification.acceptance.kind === 'browser'
+        && saved.data.browserReview?.allowed && saved.data.browserReview.decisionId) {
+        const [frozen] = await rows<{ n: number }>(connection, `SELECT COUNT(*) AS n FROM stage_evidence
+          WHERE project_id = ? AND run_id = ? AND stage = 'planning' AND evidence->>'$.reason' = 'issue_not_reproducible'
+            AND evidence->>'$.acceptanceDigest' = ? AND JSON_LENGTH(evidence, '$.tests.expected') > 0`,
+          [config.projectId, runId, saved.data.browserReview.acceptanceDigest]);
+        browserSatisfiedRetry = Number(frozen?.n) > 0;
+      }
       if (previous && (previous.verified || previous.issueNumber !== issueNumber || previous.sourceDigest !== sourceDigest
-        || (!upgradeHistoricalReplay && (run.reason !== 'issue_resolution_gate_denied' || !previous.evidence || (!repairCoverage && !upgradeEvidence && !replayIndividualTests))))) return false;
+        || (!upgradeHistoricalReplay && !browserSatisfiedRetry && (run.reason !== 'issue_resolution_gate_denied' || !previous.evidence || (!repairCoverage && !upgradeEvidence && !replayIndividualTests))))) return false;
       const delivered = awaitingPlan ? await rows<IssueResolutionCandidate>(connection, `SELECT a.pr_number AS prNumber, a.pr_url AS prUrl, a.head_sha AS headSha, m.ref AS mergeSha
         FROM external_actions a JOIN followup_actions m ON m.project_id = a.project_id AND m.run_id = a.run_id
         JOIN delivery_runs d ON d.project_id = a.project_id AND d.run_id = a.run_id
@@ -111,6 +123,7 @@ export class IssueResolutionStore {
       const { evidence: _previousEvidence, ...previousWithoutEvidence } = previous ?? {};
       const resolution: IssueResolution = replayIndividualTests
         ? { ...previousWithoutEvidence, ...authority, candidates: [previous.evidence!] }
+        : browserSatisfiedRetry ? { ...previous!, ...authority }
         : upgradeEvidence && !upgradeHistoricalReplay ? { ...previous, ...authority }
         : { ...authority, candidates, ...(afterDelivery ? { afterDelivery: true } : {}), ...(historical ? { historical: true, historicalReplayVersion: 2 } : {}),
           ...(repairCoverage && previous.evidence ? { coverageRepair: { previous: previous.evidence } } : {}) };
@@ -120,7 +133,7 @@ export class IssueResolutionStore {
       await execute(connection, "UPDATE work_items SET status = 'queued', reason = NULL, generation = ?, next_attempt_at = UTC_TIMESTAMP(6) WHERE id = ?", [generation, work.id]);
       await execute(connection, "UPDATE unit_runs SET status = 'queued', reason = NULL, updated_at = UTC_TIMESTAMP(6) WHERE id = ?", [runId]);
       await appendEvent(connection, config.projectId, runId, 'stage.requeued', { stage: work.stage,
-        reason: afterDelivery ? 'issue_post_delivery_recheck' : upgradeEvidence || upgradeHistoricalReplay || replayIndividualTests ? 'issue_resolution_evidence_upgraded' : repairCoverage ? 'issue_resolution_coverage_repair' : 'issue_resolution_scheduled', generation });
+        reason: afterDelivery ? 'issue_post_delivery_recheck' : browserSatisfiedRetry ? 'issue_resolution_satisfied_retry' : upgradeEvidence || upgradeHistoricalReplay || replayIndividualTests ? 'issue_resolution_evidence_upgraded' : repairCoverage ? 'issue_resolution_coverage_repair' : 'issue_resolution_scheduled', generation });
       await schedule(connection, { ...work, generation });
       return true;
     });
@@ -136,10 +149,11 @@ export class IssueResolutionStore {
     return transaction(this.pool, async connection => {
       if (!await validClaim(connection, claim) || claim.stage !== (resolution.afterDelivery ? 'observing' : resolution.historical ? 'planning' : 'verification')) throw new Error('lease_lost');
       const [saved] = await rows<{ data: DeliveryData }>(connection, 'SELECT data FROM delivery_runs WHERE project_id = ? AND run_id = ?', [claim.projectId, claim.runId]);
-      if (!resolution.verified || decisionDigest(saved?.data.issueResolution) !== decisionDigest(resolution)
+      const decisionId = resolution.verified?.decisionId ?? resolution.satisfied?.reviewDecisionId;
+      if (!decisionId || decisionDigest(saved?.data.issueResolution) !== decisionDigest(resolution)
         || !await currentAuthority(connection, config, resolution)) throw new Error('issue_resolution_authority_changed');
       const [decision] = await rows(connection, "SELECT id FROM decision_journal WHERE project_id = ? AND id = ? AND status = 'completed'",
-        [claim.projectId, resolution.verified.decisionId]);
+        [claim.projectId, decisionId]);
       if (!decision) throw new Error('issue_resolution_authority_changed');
       const [source] = await rows(connection, `SELECT s.run_id FROM github_sources s WHERE s.project_id = ? AND s.run_id = ? AND s.issue_number = ? AND s.source_digest = ?
         AND NOT EXISTS (SELECT 1 FROM github_issue_plan_comments c WHERE c.project_id = s.project_id AND c.issue_number = s.issue_number)`,

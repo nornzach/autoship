@@ -15,6 +15,7 @@ import { probeRoute, validateEndpoint } from '../../../packages/delivery/src/mod
 import { probeLive, validateLiveRoute } from '../../../packages/delivery/src/live-models.js';
 import { projectMonitor, taskObservability, taskArtifact } from '../../../packages/store/src/observability.js';
 import { ExecutorStore } from '../../../packages/store/src/executor-store.js';
+import { readModelResponse } from '../../../packages/store/src/model-budget.js';
 
 export function executionApi(app: FastifyInstance, store: Store) {
   const delivery = new DeliveryStore(store.pool);
@@ -76,8 +77,6 @@ export function executionApi(app: FastifyInstance, store: Store) {
   });
   app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/execution', { schema: { params: projectParams } }, async request => {
     await store.eventHead(request.params.projectId);
-    const active = await rows(store.pool, `SELECT instance_id FROM service_heartbeats WHERE service = 'supervisor'
-      AND queue_prefix = ? AND last_seen_at > DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 45 SECOND)`, [process.env.QUEUE_PREFIX ?? 'autoship-dev']);
     const config = await delivery.config(request.params.projectId);
     const profile = await delivery.profile(request.params.projectId);
     const [budget] = await rows(store.pool, "SELECT limit_microusd AS limitMicrousd, CAST(committed_microusd AS DOUBLE) AS committedMicrousd, CAST(calls AS DOUBLE) AS calls, max_calls AS maxCalls FROM model_budgets WHERE id = 'live-pilot'");
@@ -85,7 +84,7 @@ export function executionApi(app: FastifyInstance, store: Store) {
     const runtime = (await resolveConfiguration(store.pool)).values.runtime;
     const executorList = await executors.list();
     const selectedExecutor = executorList.find(item => item.id === config?.executorId);
-    return { config, agents, executors: executorList, budget: budget ?? null, executor: { online: selectedExecutor?.online ?? active.length > 0,
+    return { config, agents, executors: executorList, budget: budget ?? null, executor: { online: selectedExecutor?.online ?? false,
       name: selectedExecutor?.name ?? process.env.EXECUTOR_NAME ?? 'AutoShip 执行器',
       concurrency: Number(selectedExecutor?.capabilities?.concurrency ?? runtime.deliveryConcurrency),
       mode: config?.mode ?? 'mock', liveModels: profile?.adapter === 'general' ? 'profile_gates' : 'pilot_contracts_only',
@@ -117,6 +116,17 @@ export function executionApi(app: FastifyInstance, store: Store) {
     await store.run(request.params.projectId, request.params.runId);
     reply.header('Cache-Control', 'no-store');
     return taskArtifact(store.pool, request.params.projectId, request.params.runId);
+  });
+  app.get<{ Params: { projectId: string; runId: string; callId: string } }>('/api/projects/:projectId/runs/:runId/model-calls/:callId/receipt', {
+    schema: { params: { ...projectParams, required: ['projectId', 'runId', 'callId'],
+      properties: { projectId: uuidSchema, runId: uuidSchema, callId: uuidSchema } } },
+  }, async (request, reply) => {
+    const { projectId, runId, callId } = request.params;
+    await store.run(projectId, runId);
+    const [call] = await rows(store.pool, 'SELECT id FROM model_calls WHERE id = ? AND project_id = ? AND run_id = ?', [callId, projectId, runId]);
+    if (!call) throw new DomainError('model_call_not_found', 404);
+    reply.header('Cache-Control', 'no-store');
+    return { receipt: await readModelResponse(store.pool, callId) };
   });
   app.get<{ Params: { projectId: string; runId: string } }>('/api/projects/:projectId/runs/:runId/delivery', {
     schema: { params: { ...projectParams, required: ['projectId', 'runId'], properties: { projectId: uuidSchema, runId: uuidSchema } } },

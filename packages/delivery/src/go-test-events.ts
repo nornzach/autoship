@@ -51,3 +51,30 @@ export function inspectGoTestOutput(output: string, packageName: string, expecte
     passed: complete && !buildFailed && exitCode === 0 && packageResult === 'pass' && tests.failed.length === 0 && tests.skipped.length === 0,
     assertionFailure: complete && !buildFailed && exitCode === 1 && packageResult === 'fail' && tests.failed.length > 0 && tests.skipped.length === 0 };
 }
+
+// Additive feature requests cannot produce a baseline assertion failure: the
+// acceptance test references symbols the baseline does not declare. Accept a
+// build failure as reproduction only when every compiler diagnostic is an
+// undefined reference to such a symbol, never for syntax or other errors.
+export function additiveUndefinedSymbols(output: string, stderr: string, acceptance: string, baseline: Record<string, string>): string[] | null {
+  const lines: string[] = [];
+  for (const line of output.split('\n')) {
+    try { const event = JSON.parse(line) as { Output?: unknown }; if (event && typeof event.Output === 'string') lines.push(event.Output); } catch { /* non-JSON stdout is not compiler evidence */ }
+  }
+  lines.push(...stderr.split('\n'));
+  if (lines.some(line => line.includes('too many errors'))) return null;
+  const diagnostics = lines.filter(line => /\.go:\d+:\d+:/.test(line));
+  if (!diagnostics.length) return null;
+  const symbols = new Set<string>();
+  for (const line of diagnostics) {
+    const match = /undefined: (?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\b/.exec(line);
+    if (!match) return null;
+    symbols.add(match[1]!);
+  }
+  for (const symbol of symbols) {
+    if (!new RegExp(`\\b${symbol}\\b`).test(acceptance)) return null;
+    const declared = new RegExp(`\\b(?:func\\s+(?:\\([^)]*\\)\\s*)?|var\\s+|type\\s+|const\\s+)${symbol}\\b`);
+    for (const source of Object.values(baseline)) if (declared.test(source)) return null;
+  }
+  return [...symbols].sort();
+}

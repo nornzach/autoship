@@ -1,4 +1,6 @@
 import type { ExecutorView, ModelRoute } from './delivery.js';
+import type { AgentDefinition } from './agents.js';
+import { agentIdPattern } from './agents.js';
 import { repositoryProfileSchema } from './profile.js';
 import type { RepositoryProfile } from './profile.js';
 
@@ -16,7 +18,7 @@ export interface SetupCheck {
 }
 export interface OnboardingOptions {
   verificationImage: string | null;
-  agents: { id: string; image: string | null }[];
+  agents: AgentDefinition[];
   supportedLanguage: 'go';
 }
 export interface OnboardingStatus extends OnboardingOptions {
@@ -60,15 +62,15 @@ export interface RepositorySetupRequest {
 }
 export interface HarnessSetupRequest {
   kind: 'harness'; route: ModelRoute; agentId: string; executorId: string; agentImage: string; verificationImage: string;
+  agentDefinition?: AgentDefinition;
 }
 export type SetupCheckRequest = RepositorySetupRequest | HarnessSetupRequest;
 
-export const supportedOnboardingAgents = ['pi', 'codex', 'claude-code'] as const;
 export const pinnedImagePattern = /^sha256:[a-f0-9]{64}$/;
 export const repositoryNamePattern = /^(?!.*\/\.{1,2}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
 export const credentialIdSchema = { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' } as const;
 export const routeIdSchema = { type: 'string', pattern: '^[a-z0-9-]{1,64}$' } as const;
-export const agentIdSchema = { type: 'string', enum: supportedOnboardingAgents } as const;
+export const agentIdSchema = { type: 'string', pattern: agentIdPattern } as const;
 export const repositoryInspectionSchema = {
   type: 'object', additionalProperties: false, required: ['credentialId', 'repository'],
   properties: {

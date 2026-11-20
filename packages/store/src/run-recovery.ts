@@ -1,16 +1,25 @@
 import { Ajv } from 'ajv';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolConnection } from 'mysql2/promise';
+import { isArtifactRef } from '../../contracts/src/artifact.js';
+import { validRepositoryPath } from '../../delivery/src/repository-archive.js';
 import { configurationKeys } from '../../contracts/src/configuration.js';
+import { browserAcceptancePolicy, browserTestNames } from '../../contracts/src/browser.js';
+import { browserTests, parseBrowserSpec } from '../../delivery/src/browser-verification.js';
 import type { DeliveryData, ExecutionConfig } from '../../contracts/src/delivery.js';
 import { repositoryProfileSchema, validateProfile } from '../../contracts/src/profile.js';
-import { semanticExceptionInputSchema } from '../../contracts/src/recovery.js';
-import type { RecoveryView, SemanticExceptionInput, SemanticExceptionReceipt, SemanticExceptionStage } from '../../contracts/src/recovery.js';
+import type { RepositoryProfile } from '../../contracts/src/profile.js';
+import { restartClosedIssueSchema, semanticExceptionInputSchema } from '../../contracts/src/recovery.js';
+import type { RecoveryView, RestartClosedIssueInput, SemanticExceptionInput, SemanticExceptionReceipt, SemanticExceptionStage } from '../../contracts/src/recovery.js';
 import { DomainError } from '../../core/src/invariants.js';
+import { generalPlanEvidencePolicy } from '../../core/src/pilot-policy.js';
+import { digest } from '../../delivery/src/models.js';
 import { validClaim } from './claim.js';
 import { validateConfigurationValue } from './configuration-store.js';
 import { execute, rows, transaction } from './db.js';
 import { decisionDigest } from './decision-journal.js';
+import { assertProjectOnboarding } from './onboarding-store.js';
 import { appendEvent, lockProject, schedule } from './store.js';
 import type { Claim, WorkRow } from './store.js';
 
@@ -19,6 +28,7 @@ const sha256 = /^[a-f0-9]{64}$/, gitSha = /^[a-f0-9]{40}$/;
 const ajv = new Ajv({ coerceTypes: false, removeAdditional: false, ownProperties: true });
 ajv.addFormat('uuid', uuid);
 const validInput = ajv.compile<SemanticExceptionInput>(semanticExceptionInputSchema);
+const validBrowserUpgradeInput = ajv.compile<RestartClosedIssueInput>(restartClosedIssueSchema);
 const validProfile = ajv.compile(repositoryProfileSchema);
 const receiptColumns = `id, project_id AS projectId, run_id AS runId, work_item_id AS workItemId,
   generation, stage, actor_id AS actorId, reason, binding, decision,
@@ -53,6 +63,12 @@ async function lockedRun(connection: PoolConnection, projectId: string, runId: s
 }
 async function lockedWork(connection: PoolConnection, projectId: string, runId: string): Promise<RecoveryWork[]> {
   return rows(connection, 'SELECT * FROM work_items WHERE project_id = ? AND run_id = ? ORDER BY id FOR UPDATE', [projectId, runId]);
+}
+async function assertHeldScope(connection: PoolConnection, projectId: string, runId: string, scope: DeliveryData['scope']): Promise<string[]> {
+  const held = await rows<{ resource: string }>(connection, 'SELECT resource FROM scope_claims WHERE project_id = ? AND run_id = ?', [projectId, runId]);
+  // The project lock serializes ownership changes. Never recreate released claims.
+  if (!strings(scope) || scope.some(resource => !held.some(row => row.resource === resource))) return unavailable('recovery_scope_lost');
+  return scope;
 }
 
 // Only the original Jev judgment is exposed, not the stage's plan, source,
@@ -135,23 +151,54 @@ async function boundSubject(connection: PoolConnection, projectId: string, runId
     || profile?.adapter !== 'general' || profile.repository !== config.repository || profile.baseBranch !== config.baseBranch) return unavailable(missing);
   try { validateProfile(profile); } catch { return unavailable(missing); }
   if (!configurationComplete(data, stage)) return unavailable(missing);
-  const held = await rows<{ resource: string }>(connection, 'SELECT resource FROM scope_claims WHERE project_id = ? AND run_id = ?', [projectId, runId]);
-  if (!strings(data.scope) || data.scope.some(resource => !held.some(row => row.resource === resource))) return unavailable('recovery_scope_lost');
-  const snapshot = await rows<SnapshotRow>(connection, 'SELECT path, content, blob_sha FROM snapshot_files WHERE project_id = ? AND run_id = ? ORDER BY path', [projectId, runId]);
-  // JS lexical sorting also fixes order independently of the database collation.
-  snapshot.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  const scope = await assertHeldScope(connection, projectId, runId, data.scope);
+  const hasArtifact = Object.hasOwn(data, 'repositoryArtifact');
+  const sourcePathValid = hasArtifact ? validRepositoryPath : pathValid;
+  let snapshotBinding: unknown;
+  let snapshotPaths: Set<string>;
+  if (hasArtifact) {
+    const ref = data.repositoryArtifact, meta = data.snapshotMeta, fileModes = data.repositoryFileModes;
+    if (!isArtifactRef(ref) || !object(meta) || !object(fileModes)) return unavailable(missing);
+    // Recovery holds the project lock. Validate only immutable ready metadata on
+    // this connection, never load archive chunks or fall back to legacy rows.
+    const [artifact] = await rows<{ id: string; project_id: string | null; state: string; digest: string | null; byte_size: string | number }>(connection,
+      'SELECT id, project_id, state, digest, byte_size FROM source_artifacts WHERE id = ? FOR SHARE', [ref.id]);
+    if (!artifact || artifact.state !== 'ready' || artifact.project_id !== projectId
+      || !isDeepStrictEqual(ref, { id: artifact.id, digest: artifact.digest, bytes: Number(artifact.byte_size) })) return unavailable(missing);
+    const entries = Object.entries(fileModes);
+    if (!entries.length || entries.some(([path, mode]) => !validRepositoryPath(path) || !['100644', '100755', '120000'].includes(mode))
+      || !Number.isSafeInteger(meta.files) || meta.files !== entries.length
+      || !Number.isSafeInteger(meta.totalBytes) || meta.totalBytes < 0 || !text(meta.digest) || !sha256.test(meta.digest)) return unavailable(missing);
+    // files/totalBytes cover binary files and symlinks too, not the model text
+    // view. Only regular-file keys may establish planned/edit path existence.
+    snapshotPaths = new Set(entries.filter(([, mode]) => mode === '100644' || mode === '100755').map(([path]) => path));
+    snapshotBinding = { repositoryArtifact: ref, snapshotMeta: meta, repositoryFileModes: fileModes };
+  } else {
+    const snapshot = await rows<SnapshotRow>(connection, 'SELECT path, content, blob_sha FROM snapshot_files WHERE project_id = ? AND run_id = ? ORDER BY path', [projectId, runId]);
+    // Preserve the historical ordering, content/hash checks and binding exactly.
+    snapshot.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    if (!snapshot.length || snapshot.some(row => !pathValid(row.path) || typeof row.content !== 'string' || !gitSha.test(row.blob_sha))) return unavailable(missing);
+    if (data.snapshotMeta && (data.snapshotMeta.files !== snapshot.length
+      || data.snapshotMeta.totalBytes !== snapshot.reduce((sum, row) => sum + Buffer.byteLength(row.content), 0)
+      || data.snapshotMeta.digest !== jsonDigest(snapshot.map(row => [row.path, row.blob_sha])))) return unavailable(missing);
+    snapshotPaths = new Set(snapshot.map(row => row.path));
+    snapshotBinding = snapshot.map(row => ({ path: row.path, content: row.content, blobSha: row.blob_sha }));
+  }
   const acceptance = data.acceptance;
   if (!gitSha.test(data.baseSha ?? '') || !gitSha.test(data.baseTree ?? '') || !text(data.plan)
-    || !strings(data.plannedPaths) || !data.plannedPaths.every(pathValid)
-    || !snapshot.length || snapshot.some(row => !pathValid(row.path) || typeof row.content !== 'string' || !gitSha.test(row.blob_sha))
-    || data.plannedPaths.some(path => !snapshot.some(row => row.path === path))
+    || !strings(data.plannedPaths) || !data.plannedPaths.every(sourcePathValid)
+    || data.plannedPaths.some(path => !snapshotPaths.has(path))
     || !acceptance || !text(acceptance.content) || !sha256.test(acceptance.digest) || jsonDigest(acceptance.content) !== acceptance.digest
     || !text(acceptance.path) || !pathValid(acceptance.path) || acceptance.path !== profile.verification.acceptance.mountPath
     || acceptance.packageDir !== profile.verification.acceptance.packageDir || !text(acceptance.authorRoute) || !text(acceptance.authorModel)
-    || !strings(acceptance.tests) || !acceptance.tests.every(name => /^Test[A-Za-z0-9_]*$/.test(name))) return unavailable(missing);
-  if (data.snapshotMeta && (data.snapshotMeta.files !== snapshot.length
-    || data.snapshotMeta.totalBytes !== snapshot.reduce((sum, row) => sum + Buffer.byteLength(row.content), 0)
-    || data.snapshotMeta.digest !== jsonDigest(snapshot.map(row => [row.path, row.blob_sha])))) return unavailable(missing);
+    || !strings(acceptance.tests)) return unavailable(missing);
+  if (profile.verification.acceptance.kind === 'browser') {
+    try {
+      const spec = parseBrowserSpec(acceptance.content, profile.verification.acceptance.testPrefix);
+      if (decisionDigest(acceptance.tests) !== decisionDigest(browserTestNames(spec)) || !data.baseline?.browser
+        || !browserTests(spec, data.baseline.browser).failed.length) return unavailable(missing);
+    } catch { return unavailable(missing); }
+  } else if (!acceptance.tests.every(name => /^Test[A-Za-z0-9_]*$/.test(name))) return unavailable(missing);
   if (stage === 'planning' && (data.baseline?.reproduced !== true || data.baseline.acceptancePassed !== false
     || data.baseline.regressionPassed !== true || !sha256.test(data.baseline.outputDigest)
     || !object(data.isolation) || !Object.keys(data.isolation).length)) return unavailable(missing);
@@ -159,20 +206,20 @@ async function boundSubject(connection: PoolConnection, projectId: string, runId
   if (stage === 'verification') {
     if (!Array.isArray(data.edits) || !data.edits.length || !sha256.test(data.artifactDigest ?? '')
       || !object(data.harness) || !Object.keys(data.harness).length) return unavailable(missing);
-    if (data.edits.some(edit => !object(edit) || !text(edit.path) || !pathValid(edit.path) || typeof edit.content !== 'string'
-      || !data.plannedPaths!.includes(edit.path) || !snapshot.some(row => row.path === edit.path))) return unavailable(missing);
+    if (data.edits.some(edit => !object(edit) || !text(edit.path) || !sourcePathValid(edit.path) || typeof edit.content !== 'string'
+      || !data.plannedPaths!.includes(edit.path) || !snapshotPaths.has(edit.path))) return unavailable(missing);
     edits = data.edits.map(edit => ({ path: edit.path, content: edit.content }));
     // Historical artifact hashes use path/content insertion order, not MySQL's
     // JSON key order. Reconstruct that representation and bind the actual edits.
     if (new Set(edits.map(edit => edit.path)).size !== edits.length || jsonDigest(edits) !== data.artifactDigest) return unavailable(missing);
   }
   return { binding: decisionDigest({ projectId, runId, workItemId, stage, config,
-    configurationDigest: data.configuration?.digest ?? null, profile, scope: [...data.scope].sort(),
+    configurationDigest: data.configuration?.digest ?? null, profile, scope: [...scope].sort(),
     baseSha: data.baseSha, baseTree: data.baseTree, plan: data.plan, plannedPaths: data.plannedPaths, acceptance,
     ...(stage === 'planning' ? { baseline: { reproduced: data.baseline!.reproduced, acceptancePassed: data.baseline!.acceptancePassed,
       regressionPassed: data.baseline!.regressionPassed, outputDigest: data.baseline!.outputDigest }, isolation: stableHarness(data.isolation) }
       : { artifactDigest: data.artifactDigest, edits, harness: stableHarness(data.harness) }),
-    decision, snapshot: snapshot.map(row => ({ path: row.path, content: row.content, blobSha: row.blob_sha })) }),
+    decision, snapshot: snapshotBinding }),
     subject: { plan: data.plan, paths: stage === 'planning' ? data.plannedPaths : edits!.map(edit => edit.path),
       base: data.baseSha!, artifact: stage === 'verification' ? data.artifactDigest! : null } };
 }
@@ -196,6 +243,69 @@ async function eligible(connection: PoolConnection, projectId: string, runId: st
 export class RunRecoveryStore {
   constructor(readonly pool: Pool) {}
 
+  async retryObservation(projectId: string, runId: string, input: RestartClosedIssueInput, actorId: string): Promise<{ id: string; stage: string; generation: number }> {
+    return this.retryStageWait(projectId, runId, input, actorId, 'observing', 'failed', null, 'operator_observation_retry');
+  }
+  async retryPlanning(projectId: string, runId: string, input: RestartClosedIssueInput, actorId: string): Promise<{ id: string; stage: string; generation: number }> {
+    return this.retryStageWait(projectId, runId, input, actorId, 'planning', 'waiting_model_capacity', ['browser_acceptance_rejected', 'acceptance_invalid', 'browser_acceptance_invalid'], 'operator_planning_retry');
+  }
+  private async retryStageWait(projectId: string, runId: string, input: RestartClosedIssueInput, actorId: string,
+    stage: 'observing' | 'planning', status: string, reason: string | readonly string[] | null, interventionReason: string): Promise<{ id: string; stage: string; generation: number }> {
+    scopeIds(projectId, runId);
+    if (!validBrowserUpgradeInput(input) || !uuid.test(actorId)) throw new DomainError('invalid_observation_retry', 400);
+    return transaction(this.pool, async connection => {
+      const run = await lockedRun(connection, projectId, runId);
+      const allWork = await lockedWork(connection, projectId, runId);
+      const work = allWork.find(item => item.stage === stage);
+      const [existing] = await rows<{ id: string }>(connection, `SELECT id FROM run_interventions
+        WHERE project_id = ? AND run_id = ? AND stage = ? AND reason = ?
+          AND generation = ? AND actor_id = ? LIMIT 1`, [projectId, runId, stage, interventionReason, input.generation + 1, actorId]);
+      if (existing) return { id: existing.id, stage, generation: input.generation + 1 };
+      const reasonList = reason === null ? null : typeof reason === 'string' ? [reason] : reason;
+      if (run.stage !== stage || run.status !== status || (reasonList && !reasonList.includes(run.reason ?? '')) || !work || work.status !== status
+        || (reasonList && !reasonList.includes(work.reason ?? '')) || allWork.some(item => item.status === 'cancelled')) return unavailable('recovery_not_available');
+      if (stage === 'planning' && run.reason === 'acceptance_invalid') {
+        const [prof] = await rows<{ profile: { verification: { acceptance: { kind: string } } } }>(connection,
+          'SELECT profile FROM repository_profiles WHERE project_id = ? FOR SHARE', [projectId]);
+        if (prof?.profile.verification.acceptance.kind !== 'browser') return unavailable('recovery_not_available');
+      }
+      if (work.generation !== input.generation) return unavailable('recovery_stale_generation');
+      if (allWork.some(item => item.status === 'queued' || item.status === 'running' || item.lease_owner !== null
+        || item.active_attempt_id !== null || item.lease_expires_at !== null)) return unavailable('recovery_active_lease');
+      const [unknown] = await rows(connection, `SELECT 1 FROM external_actions WHERE project_id = ? AND run_id = ? AND status = 'unknown'
+        UNION ALL SELECT 1 FROM followup_actions WHERE project_id = ? AND run_id = ? AND status = 'unknown'
+        UNION ALL SELECT 1 FROM github_pr_review_actions WHERE project_id = ? AND run_id = ? AND status = 'unknown' LIMIT 1`,
+      [projectId, runId, projectId, runId, projectId, runId]);
+      if (unknown) return unavailable('external_action_reconciliation_required');
+      const [activeAttempt] = await rows(connection, `SELECT a.id FROM attempts a JOIN work_items w
+        ON w.project_id = a.project_id AND w.id = a.work_item_id
+        WHERE w.project_id = ? AND w.run_id = ? AND (a.status = 'running' OR a.ended_at IS NULL) LIMIT 1`, [projectId, runId]);
+      const [activeJob] = await rows(connection, `SELECT id FROM executor_jobs WHERE project_id = ? AND run_id = ?
+        AND (status IN ('queued', 'running', 'cancel_requested', 'unknown') OR lease_expires_at IS NOT NULL) LIMIT 1`, [projectId, runId]);
+      if (activeAttempt || activeJob) return unavailable('recovery_active_lease');
+      const [current] = await rows<{ enabled: number }>(connection, 'SELECT enabled FROM project_execution WHERE project_id = ? FOR UPDATE', [projectId]);
+      if (!current || Number(current.enabled) !== 1) return unavailable('recovery_project_paused');
+      const [saved] = await rows<SavedRun>(connection, 'SELECT config, data FROM delivery_runs WHERE project_id = ? AND run_id = ? FOR UPDATE', [projectId, runId]);
+      const binding = jsonDigest({ stage, generation: input.generation, reason: run.reason,
+        prNumber: saved?.data.prNumber ?? null, headSha: saved?.data.headSha ?? null, mergeSha: saved?.data.integration?.mergeSha ?? null });
+      const id = randomUUID(), generation = work.generation + 1;
+      await execute(connection, `INSERT INTO run_interventions
+        (id, request_id, project_id, run_id, work_item_id, generation, stage, actor_id, reason, binding, decision, request_digest)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, randomUUID(), projectId, runId, work.id, generation, stage, actorId, interventionReason, binding,
+        JSON.stringify({ outcome: 'retry', reason: run.reason }), jsonDigest(input)]);
+      const queued = await execute(connection, `UPDATE work_items SET status = 'queued', reason = NULL, generation = ?, next_attempt_at = UTC_TIMESTAMP(6)
+        WHERE project_id = ? AND run_id = ? AND id = ? AND generation = ? AND stage = ? AND status = ?
+          AND lease_owner IS NULL AND lease_expires_at IS NULL AND active_attempt_id IS NULL`,
+      [generation, projectId, runId, work.id, input.generation, stage, status]);
+      const resumed = await execute(connection, `UPDATE unit_runs SET status = 'queued', reason = NULL, updated_at = UTC_TIMESTAMP(6)
+        WHERE project_id = ? AND id = ? AND stage = ? AND status = ?`, [projectId, runId, stage, status]);
+      if (queued.affectedRows !== 1 || resumed.affectedRows !== 1) return unavailable('recovery_stale_generation');
+      await appendEvent(connection, projectId, runId, 'stage.requeued', { stage, reason: interventionReason, generation: input.generation, interventionId: id });
+      await schedule(connection, { ...work, generation });
+      return { id, stage, generation };
+    });
+  }
   async view(projectId: string, runId: string): Promise<RecoveryView> {
     scopeIds(projectId, runId);
     return transaction(this.pool, async connection => {
@@ -256,6 +366,138 @@ export class RunRecoveryStore {
       await schedule(connection, { ...work, generation });
       const [receipt] = await rows<SemanticExceptionReceipt>(connection, `SELECT ${receiptColumns} FROM run_interventions WHERE id = ?`, [id]);
       return receipt!;
+    });
+  }
+
+  async upgradeBrowserVerification(projectId: string, runId: string, input: RestartClosedIssueInput, actorId: string, observeBeforeReview = false): Promise<{ id: string }> {
+    scopeIds(projectId, runId);
+    if (!validBrowserUpgradeInput(input) || !uuid.test(actorId)) throw new DomainError('invalid_browser_upgrade', 400);
+    return transaction(this.pool, async connection => {
+      const run = await lockedRun(connection, projectId, runId);
+      const allWork = await lockedWork(connection, projectId, runId), work = allWork.find(item => item.stage === 'verification');
+      const [saved] = await rows<SavedRun>(connection,
+        'SELECT config, data FROM delivery_runs WHERE project_id = ? AND run_id = ? FOR UPDATE', [projectId, runId]);
+      if (!saved || !object(saved.config) || !object(saved.data) || run.status === 'cancelled'
+        || allWork.some(item => item.status === 'cancelled')) return unavailable('browser_upgrade_unavailable');
+      const { config, data } = saved;
+      // Unknown or revoked writes retain their authority and cannot be replaced.
+      const [action] = await rows(connection, `SELECT r.id FROM unit_runs r WHERE r.project_id = ? AND r.id = ? AND (
+        EXISTS (SELECT 1 FROM external_actions a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM followup_actions a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM github_pr_review_actions a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM github_issue_resolution_actions a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM github_issue_plan_comments a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM github_issue_plan_closures a WHERE a.project_id = r.project_id AND a.run_id = r.id)
+        OR EXISTS (SELECT 1 FROM github_declined_pull_actions a WHERE a.project_id = r.project_id AND a.run_id = r.id))`, [projectId, runId]);
+      if (action || ['grantDigest', 'headSha', 'prNumber', 'prUrl', 'integration', 'release', 'externalPull',
+        'issueResolution', 'planRejection', 'declinedPullCloseout', 'workflowMergeBinding', 'workflowReleaseBinding']
+        .some(key => Object.hasOwn(data, key))) return unavailable('browser_upgrade_external_action_exists');
+      const previous = data.browserUpgrade;
+      if (observeBeforeReview) {
+        await assertHeldScope(connection, projectId, runId, data.scope);
+        const recorded = data.browserObservationUpgrade;
+        if (recorded) {
+          if (recorded.actorId === actorId && recorded.generation === input.generation) return { id: recorded.id };
+          return unavailable('browser_upgrade_unavailable');
+        }
+        if (!previous || previous.policy !== 'browser_acceptance_v2' || previous.prepared || !previous.test || data.browserReview
+          || previous.test.digest !== digest(previous.test.content) || data.profile?.verification.acceptance.kind !== 'browser') return unavailable('browser_upgrade_unavailable');
+        try { parseBrowserSpec(previous.test.content, data.profile.verification.acceptance.testPrefix); } catch { return unavailable('browser_upgrade_evidence_missing'); }
+      } else if (previous !== undefined) {
+        await assertHeldScope(connection, projectId, runId, data.scope);
+        if (!object(previous) || !text(previous.id) || !uuid.test(previous.id)) return unavailable('browser_upgrade_unavailable');
+        if (previous.generation === input.generation && previous.actorId === actorId) return { id: previous.id };
+        if (previous.previous?.generation === input.generation && previous.previous.actorId === actorId) return { id: previous.previous.id };
+        if (previous.policy !== undefined || previous.previous || previous.prepared !== true || data.browserReview
+          || data.profile?.verification.acceptance.kind !== 'browser') return unavailable('browser_upgrade_unavailable');
+      }
+      const waitReason = observeBeforeReview ? 'decision_outcome_unknown' : 'acceptance_failed';
+      if (run.stage !== 'verification' || run.status !== 'waiting_model_capacity' || run.reason !== waitReason
+        || !work || work.status !== run.status || work.reason !== run.reason) return unavailable('browser_upgrade_unavailable');
+      if (work.generation !== input.generation) return unavailable('browser_upgrade_stale_generation');
+      if (!Number.isSafeInteger(work.generation) || work.generation < 1 || work.generation >= 4294967295
+        || !Number.isSafeInteger(work.dispatch_seq) || work.dispatch_seq < 0 || work.dispatch_seq >= 4294967295) {
+        return unavailable('browser_upgrade_generation_unavailable');
+      }
+      if (allWork.some(item => item.status === 'queued' || item.status === 'running' || item.lease_owner !== null
+        || item.active_attempt_id !== null || item.lease_expires_at !== null)) return unavailable('browser_upgrade_active_lease');
+      const [activeAttempt] = await rows(connection, `SELECT a.id FROM attempts a JOIN work_items w
+        ON w.project_id = a.project_id AND w.id = a.work_item_id
+        WHERE w.project_id = ? AND w.run_id = ? AND (a.status = 'running' OR a.ended_at IS NULL) LIMIT 1`, [projectId, runId]);
+      const [activeJob] = await rows(connection, `SELECT id FROM executor_jobs WHERE project_id = ? AND run_id = ?
+        AND (status IN ('queued', 'running', 'cancel_requested', 'unknown') OR lease_expires_at IS NOT NULL) LIMIT 1`, [projectId, runId]);
+      if (activeAttempt || activeJob) return unavailable('browser_upgrade_active_lease');
+      const unknownDecisions = observeBeforeReview ? await rows<{ id: string }>(connection, `SELECT d.id FROM decision_journal d
+        JOIN stage_evidence e ON e.project_id = d.project_id AND e.run_id = d.run_id AND e.generation = d.generation
+          AND e.stage = 'verification' AND e.evidence->>'$.decisionId' = d.id
+        JOIN model_calls c ON c.id = d.model_call_id
+        WHERE d.project_id = ? AND d.run_id = ? AND d.generation = ? AND d.policy = 'browser_acceptance_v2_coding'
+          AND d.status = 'unknown' AND d.response IS NULL AND d.reason = 'decision_response_unknown'
+          AND c.status = 'unknown' AND c.response_model IS NULL
+          AND NOT EXISTS (SELECT 1 FROM model_response_receipts r WHERE r.model_call_id = d.model_call_id) FOR UPDATE`,
+      [projectId, runId, work.generation - 1]) : [];
+      if (observeBeforeReview && unknownDecisions.length !== 1) return unavailable('browser_upgrade_evidence_missing');
+      const profile = data.profile, acceptance = data.acceptance, baseline = data.baseline, planDecision = data.planDecision;
+      if (!validProfile(profile) || profile?.adapter !== 'general'
+        || profile.verification.acceptance.kind !== (previous ? 'browser' : 'go-test')
+        || !text(data.profileDigest) || !sha256.test(data.profileDigest) || !acceptance
+        || !object(baseline) || baseline.reproduced !== true || baseline.acceptancePassed !== false
+        || baseline.regressionPassed !== true || !sha256.test(baseline.outputDigest) || typeof baseline.excerpt !== 'string'
+        || !object(planDecision) || !Object.keys(planDecision).length || !data.configuration || !configurationComplete(data, 'verification')
+        || !text(config.executorId) || !text(config.githubCredentialId) || !Array.isArray(data.routes)
+        || [config.decisionRoute, config.codingRoute, ...(config.fallbackRoute ? [config.fallbackRoute] : [])]
+          .some(id => !data.routes!.some(route => object(route) && route.id === id))) return unavailable('browser_upgrade_evidence_missing');
+      if (planDecision.policy !== generalPlanEvidencePolicy || data.reviewDecision
+        || data.configuration.values.workflow.audits.before_coding.length) return unavailable('browser_upgrade_unavailable');
+      const subject = await boundSubject(connection, projectId, runId, work.id, 'verification', planDecision);
+      const [current] = await rows<ExecutionConfig>(connection, `SELECT project_id AS projectId, revision, enabled, mode, repository,
+        base_branch AS baseBranch, decision_route AS decisionRoute, coding_route AS codingRoute, fallback_route AS fallbackRoute,
+        agent_id AS agentId, executor_id AS executorId, github_credential_id AS githubCredentialId
+        FROM project_execution WHERE project_id = ? FOR UPDATE`, [projectId]);
+      if (!current || Number(current.enabled) !== 1) return unavailable('browser_upgrade_project_paused');
+      const identity = ['projectId', 'mode', 'repository', 'baseBranch', 'executorId', 'agentId',
+        'githubCredentialId', 'decisionRoute', 'codingRoute', 'fallbackRoute'] as const;
+      if (identity.some(key => current[key] !== config[key])) return unavailable('browser_upgrade_execution_changed');
+      const currentConfig: ExecutionConfig = { ...current, enabled: true };
+      const [repository] = await rows<{ profile: RepositoryProfile }>(connection,
+        'SELECT profile FROM repository_profiles WHERE project_id = ? FOR UPDATE', [projectId]);
+      const currentProfile = repository?.profile;
+      if (!validProfile(currentProfile) || !currentProfile) return unavailable('browser_upgrade_profile_invalid');
+      try { validateProfile(currentProfile); } catch { return unavailable('browser_upgrade_profile_invalid'); }
+      // MySQL reorders JSON keys, so compare canonical values.
+      if (!previous && decisionDigest(currentProfile) === decisionDigest(profile)) return unavailable('browser_upgrade_profile_unchanged');
+      if (currentProfile.verification.acceptance.kind !== 'browser'
+        || decisionDigest(observeBeforeReview ? currentProfile : { ...currentProfile, verification: profile.verification }) !== decisionDigest(profile)) {
+        return unavailable('browser_upgrade_profile_changed');
+      }
+      await assertProjectOnboarding(connection, currentConfig);
+      const id = randomUUID(), generation = work.generation + 1, profileDigest = digest(currentProfile);
+      const browserUpgrade: NonNullable<DeliveryData['browserUpgrade']> = { id, actorId, generation: input.generation, policy: browserAcceptancePolicy,
+        ...(previous ? { previous: { id: previous.id, actorId: previous.actorId, generation: previous.generation, acceptance, baseline, planDecision,
+          ...(previous.authorAttempts !== undefined ? { authorAttempts: previous.authorAttempts } : {}) } } : {}),
+        prior: previous?.prior ?? { profile, profileDigest: data.profileDigest, acceptance, baseline, planDecision } };
+      const observationUpgrade: DeliveryData['browserObservationUpgrade'] = observeBeforeReview ? { id, actorId, generation: input.generation,
+        decisionId: unknownDecisions[0]!.id, acceptanceDigest: previous!.test!.digest } : undefined;
+      const updated = observationUpgrade
+        ? await execute(connection, `UPDATE delivery_runs SET data = JSON_SET(data, '$.browserObservationUpgrade', CAST(? AS JSON))
+          WHERE project_id = ? AND run_id = ?`, [JSON.stringify(observationUpgrade), projectId, runId])
+        : await execute(connection, `UPDATE delivery_runs SET data = JSON_SET(data,
+          '$.browserUpgrade', CAST(? AS JSON), '$.profile', CAST(? AS JSON), '$.profileDigest', ?)
+          WHERE project_id = ? AND run_id = ?`, [JSON.stringify(browserUpgrade), JSON.stringify(currentProfile), profileDigest, projectId, runId]);
+      const queued = await execute(connection, `UPDATE work_items SET status = 'queued', reason = NULL, generation = ?, next_attempt_at = UTC_TIMESTAMP(6)
+        WHERE project_id = ? AND run_id = ? AND id = ? AND generation = ? AND stage = 'verification' AND status = 'waiting_model_capacity'
+          AND reason = ? AND lease_owner IS NULL AND lease_expires_at IS NULL AND active_attempt_id IS NULL`,
+      [generation, projectId, runId, work.id, input.generation, waitReason]);
+      const resumed = await execute(connection, `UPDATE unit_runs SET status = 'queued', reason = NULL, updated_at = UTC_TIMESTAMP(6)
+        WHERE project_id = ? AND id = ? AND stage = 'verification' AND status = 'waiting_model_capacity' AND reason = ?`, [projectId, runId, waitReason]);
+      if (updated.affectedRows !== 1 || queued.affectedRows !== 1 || resumed.affectedRows !== 1) return unavailable('browser_upgrade_stale_generation');
+      await appendEvent(connection, projectId, runId, 'stage.requeued', { stage: 'verification',
+        reason: observeBeforeReview ? 'browser_observations_requested' : previous ? 'browser_specification_policy_upgraded' : 'browser_verification_policy_upgraded', actorId, generation, workItemId: work.id,
+        upgradeId: id, policy: browserAcceptancePolicy,
+        ...(observationUpgrade ? { decisionId: observationUpgrade.decisionId } : {}),
+        digest: profileDigest, acceptanceDigest: observationUpgrade?.acceptanceDigest ?? acceptance.digest, inputDigest: subject.binding });
+      await schedule(connection, { ...work, generation, status: 'queued', reason: null });
+      return { id };
     });
   }
 

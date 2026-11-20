@@ -1,4 +1,6 @@
+import { Readable } from 'node:stream';
 import { rows } from '../../../packages/store/src/db.js';
+import { writeArtifact } from '../../../packages/store/src/artifact-store.js';
 import { resolveConfiguration } from '../../../packages/store/src/configuration-store.js';
 import { RunRecoveryStore } from '../../../packages/store/src/run-recovery.js';
 import type { SemanticExceptionReceipt } from '../../../packages/contracts/src/recovery.js';
@@ -9,24 +11,36 @@ import type { DeliveryData, ExecutionConfig, ModelRoute } from '../../../package
 import type { AuditBoundary } from '../../../packages/contracts/src/configuration.js';
 import { submissionDigest } from '../../../packages/core/src/invariants.js';
 import type { RepositoryProfile } from '../../../packages/contracts/src/profile.js';
-import { isEditablePath, matchesAny, planScopeViolations, usesRepositoryScope } from '../../../packages/contracts/src/profile.js';
+import { isEditablePath, matchesAny, planScopeViolations, usesRepositoryScope, verificationPolicy } from '../../../packages/contracts/src/profile.js';
+import { browserAcceptancePolicy, type BrowserReceipt } from '../../../packages/contracts/src/browser.js';
+import { assertBrowserReceipt, browserTests, parseBrowserSpec } from '../../../packages/delivery/src/browser-verification.js';
 import { code, decide, digest, ModelUnavailable } from '../../../packages/delivery/src/models.js';
 import { applyEdits, isolationProbe, runPi, runRepositoryAgent, verify, verifyGeneralStep } from '../../../packages/delivery/src/sandbox.js';
 import type { GeneralStepResult } from '../../../packages/delivery/src/sandbox.js';
-import { analyzeRequirements, assessIssue, assessIssueGeneral, assessChange, assessRequirements, assessPullRequest, authorPlan, authorAcceptance, reviewPullRequest, validateAcceptanceSource } from '../../../packages/delivery/src/live-models.js';
+import { analyzeRequirements, assessIssue, assessIssueGeneral, assessChange, assessRequirements, assessPullRequest, authorPlan, authorAcceptance, assessBrowserAcceptance, reviewPullRequest, validateAcceptanceSource } from '../../../packages/delivery/src/live-models.js';
 import type { GitHubAdapter } from '../../../packages/delivery/src/github.js';
 import { workflowMergeBinding } from '../../../packages/delivery/src/github.js';
 import { decisionDigest } from '../../../packages/store/src/decision-journal.js';
 import { changeHunks } from '../../../packages/delivery/src/diff.js';
 import { SourcePolicyDenied, validatePilotEdits } from '../../../packages/delivery/src/source-policy.js';
-import { ExecutorStore } from '../../../packages/store/src/executor-store.js';
+import { ExecutorStore, localExecutionEnabled } from '../../../packages/store/src/executor-store.js';
+import { agentLimits, configuredAgents } from '../../../packages/contracts/src/agents.js';
+import { registeredAgentDigest, registeredAgentProbeMatches } from '../../../packages/store/src/execution-capabilities.js';
 import { runAuditGroups } from './workflow.js';
 import { resolveIssue } from './issue-resolution.js';
 import { concludePlanRejection } from './plan-rejection.js';
 import { concludeDeclinedPull } from './declined-pull.js';
 import { rejectionStage } from '../../../packages/store/src/plan-rejection-store.js';
+import type { ArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import { repositoryOverlay, withRepositoryArchive } from '../../../packages/delivery/src/repository-source.js';
 
-function mentionedEndpoints(value: string): Set<string> {
+function completeSnapshot(snapshot: Awaited<ReturnType<GitHubAdapter['snapshot']>>) {
+  if (!('artifact' in snapshot) || !('fileModes' in snapshot)) throw new Error('repository_artifact_missing');
+  return { baseSha: snapshot.baseSha, baseTree: snapshot.baseTree, snapshotMeta: snapshot.meta,
+    repositoryArtifact: snapshot.artifact, repositoryFileModes: snapshot.fileModes };
+}
+
+export function mentionedEndpoints(value: string): Set<string> {
   return new Set([...value.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[\w/-]+)/gi)].map(match => `${match[1]!.toUpperCase()} ${match[2]}`));
 }
 
@@ -57,7 +71,7 @@ async function relatedMergedWork(store: Store, claim: Claim, repository: string,
   return candidates.filter(candidate => [...mentionedEndpoints(candidate.title)].some(endpoint => endpoints.has(endpoint))).slice(0, 6);
 }
 
-function compatibilityContext(files: Record<string, string>, title: string): Record<string, string> {
+export function compatibilityContext(files: Record<string, string>, title: string): Record<string, string> {
   const endpoints = mentionedEndpoints(title);
   const paths = [...endpoints].map(endpoint => endpoint.slice(endpoint.indexOf(' ') + 1));
   const selected = Object.entries(files).filter(([, source]) => paths.some(path => source.includes(path)));
@@ -124,13 +138,16 @@ function exceptionDecision(receipt: SemanticExceptionReceipt): Record<string, un
 }
 
 function readVerificationResult(result: Record<string, unknown>, step: Parameters<typeof verifyGeneralStep>[5]): GeneralStepResult {
-  const { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt, tests } = result;
+  const { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt, tests, browser, additive } = result;
   if (typeof passed !== 'boolean' || typeof assertionFailure !== 'boolean' || typeof buildFailed !== 'boolean'
     || typeof outputDigest !== 'string' || !/^[a-f0-9]{64}$/.test(outputDigest) || typeof excerpt !== 'string'
     || passed && (assertionFailure || buildFailed) || assertionFailure && buildFailed) throw new Error('executor_result_invalid');
+  if (additive !== undefined && (!buildFailed || !Array.isArray(additive) || !additive.length
+    || additive.some(symbol => typeof symbol !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(symbol)))) throw new Error('executor_result_invalid');
+  const additiveSymbols = additive as string[] | undefined;
   if (tests === undefined) {
     if (step === 'acceptance' && (passed || assertionFailure)) throw new Error('executor_result_invalid');
-    return { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt };
+    return { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt, ...(additiveSymbols ? { additive: additiveSymbols } : {}) };
   }
   if (tests === null || typeof tests !== 'object' || Array.isArray(tests)) throw new Error('executor_result_invalid');
   const names = (key: string): string[] => {
@@ -142,14 +159,17 @@ function readVerificationResult(result: Record<string, unknown>, step: Parameter
   if ((passed || assertionFailure) && (!receipt.expected.length || receipt.skipped.length
       || receipt.expected.some(name => !(passed ? receipt.passed : [...receipt.passed, ...receipt.failed]).includes(name))
       || (passed ? receipt.failed.length > 0 : receipt.failed.length === 0))) throw new Error('executor_result_invalid');
-  return { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt, tests: receipt };
+  return { passed, assertionFailure, buildFailed, digest: outputDigest, excerpt, tests: receipt,
+    ...(additiveSymbols ? { additive: additiveSymbols } : {}),
+    ...(browser !== undefined ? { browser: browser as BrowserReceipt } : {}) };
 }
 
 export function createPipeline({ store, delivery, executors: configuredExecutors, github: githubFor }: PipelineDependencies) {
   const executors = configuredExecutors ?? new ExecutorStore(store.pool);
   const recovery = new RunRecoveryStore(store.pool);
   async function repairOrWait(claim: Claim, reason: string, result: GeneralStepResult, extra?: Record<string, unknown>) {
-    const evidence = { mode: 'live', reason, excerpt: result.excerpt, digest: result.digest, ...extra };
+    const evidence = { mode: 'live', reason, excerpt: result.excerpt, digest: result.digest,
+      ...(result.tests ? { tests: result.tests } : {}), ...(result.browser ? { browser: result.browser } : {}), ...extra };
     const saved = await delivery.view(claim.projectId, claim.runId);
     if (await delivery.repair(claim, reason, evidence, saved.data?.configuration?.values['ai.gates'].maxRepairs ?? 2)) return;
     await delivery.stop(claim, reason, false, true, evidence);
@@ -163,6 +183,9 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
     const view = await delivery.view(claim.projectId, claim.runId);
     const config = view.config ?? await delivery.config(claim.projectId);
     if (!config || !config.enabled) { await delivery.stop(claim, 'execution_disabled', false, true); return; }
+    if (config.executorId === 'primary' && !localExecutionEnabled() && !['publishing', 'observing'].includes(claim.stage)) {
+      await delivery.stop(claim, 'executor_not_ready', false, true); return;
+    }
     // Git resolves lazily: local verification must not depend on delivery credentials.
     let githubAdapter: GitHubAdapter | null = null;
     const github = async () => githubAdapter ??= await githubFor(config);
@@ -199,11 +222,11 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
     const sandboxImage = data.configuration?.values.runtime.images.pilot ?? '';
     const intakeRoute = () => routeFor(routes, gates?.intake.routeId ?? config.decisionRoute);
     const codingRouteFor = (phase: 'planning' | 'acceptance' | 'coding') => routeFor(routes, nodes?.[phase].routeId ?? config.codingRoute);
-    const agentTools = config.agentId === 'codex' ? { allowedTools: ['exec_command', 'write_stdin', 'apply_patch', 'view_image', 'shell'], maxTools: 8 }
-      : config.agentId === 'claude-code' ? { allowedTools: ['Read', 'Edit', 'Write'], maxTools: 3 }
-      : { allowedTools: ['read', 'edit', 'write'], maxTools: 3 };
+    const runtime = data.configuration?.values.runtime;
+    const agentDefinition = runtime ? configuredAgents(runtime).find(agent => agent.id === config.agentId) : undefined;
     const context = { pool: store.pool, claim, purpose: claim.stage, ...(data.configuration ? { configuration: data.configuration } : {}),
-      ...(general ? { limits: { maxRequestBytes: profile!.agent.maxRequestBytes, maxCalls: config.agentId === 'codex' ? 16 : 12, maxOutputTokens: profile!.agent.maxOutputTokens, maxRunCalls: 32, ...agentTools } } : {}) };
+      ...(general && agentDefinition ? { limits: { maxRequestBytes: profile!.agent.maxRequestBytes, maxOutputTokens: profile!.agent.maxOutputTokens,
+        maxRunCalls: runtime?.maxRunModelCalls === undefined ? 32 : runtime.maxRunModelCalls, ...agentLimits(agentDefinition) } } : {}) };
     const live = config.mode === 'live';
     const workflow = live ? data.configuration?.values.workflow : undefined;
     const internal = workflow?.delivery === 'internal';
@@ -235,17 +258,58 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
       const next = boundary === 'before_coding' ? 'coding' : internal ? null : 'publishing';
       await delivery.advance(claim, next, data, evidence);
     };
-    const verifyStep = (files: Record<string, string>, suffix: string, step: Parameters<typeof verifyGeneralStep>[5],
-      policyInput?: Parameters<typeof verifyGeneralStep>[6]): Promise<GeneralStepResult> => config.executorId === 'primary'
-      ? verifyGeneralStep(claim, files, profile!, signal, suffix, step, policyInput)
-      : executors.enqueueVerification(claim, config.executorId, { profile, files, suffix, step, ...(policyInput ? { policyInput } : {}) }, signal)
-        .then(result => readVerificationResult(result, step));
+    let verificationSource = data.repositoryArtifact;
+    const preparedSources = new Map<string, ArtifactRef>();
+    const verifyStep = async (files: Record<string, string>, suffix: string, step: Parameters<typeof verifyGeneralStep>[5],
+      policyInput?: Parameters<typeof verifyGeneralStep>[6], browserBaseline?: BrowserReceipt, source = verificationSource): Promise<GeneralStepResult> => {
+      if (!source) throw new Error('repository_artifact_missing');
+      const key = digest([source.digest, files]);
+      let prepared = preparedSources.get(key);
+      if (!prepared) {
+        prepared = await repositoryOverlay(store.pool, source, files, claim.projectId, signal);
+        preparedSources.set(key, prepared);
+      }
+      if (step === 'acceptance' && profile?.verification.acceptance.kind === 'browser' && browserBaseline
+        && (!data.browserReview?.allowed || data.browserReview.policy !== browserAcceptancePolicy
+          || data.browserReview.acceptanceDigest !== digest(files[profile.verification.acceptance.mountPath] ?? '')
+          || data.browserReview.baselineDigest !== digest(browserBaseline))) throw new Error('browser_acceptance_review_missing');
+      const input = policyInput && config.executorId !== 'primary'
+        ? await writeArtifact(store.pool, Readable.from([Buffer.from(JSON.stringify({ policyInput }))]), { projectId: claim.projectId, signal }) : undefined;
+      const result = config.executorId === 'primary'
+        ? await withRepositoryArchive(store.pool, prepared, signal, filename =>
+          verifyGeneralStep(claim, files, profile!, signal, suffix, step, policyInput, browserBaseline, filename))
+        : readVerificationResult(await executors.enqueueVerification(claim, config.executorId, { profile, source: prepared, suffix, step,
+          ...(input ? { input } : {}), ...(browserBaseline ? { browserBaseline } : {}) }, signal), step);
+      if (step === 'acceptance' && profile?.verification.acceptance.kind === 'browser' && (result.passed || result.assertionFailure)) {
+        const content = files[profile.verification.acceptance.mountPath] ?? '';
+        const spec = parseBrowserSpec(content, profile.verification.acceptance.testPrefix);
+        assertBrowserReceipt(result.browser, spec);
+        if (digest(browserTests(spec, result.browser, browserBaseline)) !== digest(result.tests)) throw new Error('browser_receipt_invalid');
+        if (!browserBaseline) {
+          if (data.browserObservationUpgrade && !data.browserUpgrade?.prepared) {
+            if (data.browserObservationUpgrade.acceptanceDigest !== digest(content)) throw new Error('browser_observation_spec_changed');
+            data = { ...data, browserObservationUpgrade: { ...data.browserObservationUpgrade, baselineDigest: digest(result.browser) } };
+            if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+            await delivery.recordEvent(claim, 'stage.progress', { outcome: 'browser_new_evidence_collected',
+              priorDecisionId: data.browserObservationUpgrade!.decisionId, browser: result.browser, tests: result.tests, digest: result.digest });
+          }
+          const review = await assessBrowserAcceptance(codingRouteFor('acceptance'), { issue: data.effectiveIssue ?? issue,
+            context: selectContext(files, profile, data.plannedPaths), spec, acceptanceDigest: digest(content), browser: result.browser }, context, signal);
+          data = { ...data, browserReview: review };
+          if (review.allowed) delete data.browserAuthorRejection;
+          if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+          await delivery.recordEvent(claim, 'stage.progress', { outcome: 'browser_acceptance_reviewed', review, acceptance: content });
+          if (!review.allowed) return { ...result, review };
+        }
+      }
+      return result;
+    };
     if (data.issueResolution && claim.stage === (data.issueResolution.afterDelivery ? 'observing' : data.issueResolution.historical ? 'planning' : 'verification')) {
       const contract = profile!.verification.acceptance;
       await resolveIssue({ github: await github(), delivery, config, data, claim, signal, context, route: () => codingRouteFor('acceptance'), issue, verify: verifyStep,
         rewriteAcceptance: async (files, feedback) => ({ path: contract.mountPath,
           ...await authorAcceptance(codingRouteFor('acceptance'), { issue, plan: data.plan ?? 'Independently reproduce the issue on the parent of an existing merge. Do not modify repository source.', context: selectContext(files, profile!),
-            module: profile!.sourcePolicy.module!, packageDir: contract.packageDir, testPrefix: contract.testPrefix,
+            contract, module: profile!.sourcePolicy.module!, packageDir: contract.packageDir, testPrefix: contract.testPrefix,
             allowedImports: profile!.sourcePolicy.allowedImports!, feedback }, context, signal) }) });
       return;
     }
@@ -407,7 +471,8 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
         const auditInput = { repository: config.repository, pullNumber: pull.number, sourceDigest: source.sourceDigest, pullRequest: source.pullRequest, files: source.files };
         if (!await auditBoundary('pull_request', auditInput)) return;
         const scope = profile.scope.editable.map(glob => `${config.repository}:${glob}`);
-        const [base, preview] = await Promise.all([gh.snapshot(config, profile, pull.baseSha), gh.snapshot(config, profile, pull.previewSha)]);
+        const [base, preview] = await Promise.all([gh.snapshot(config, profile, pull.baseSha, signal), gh.snapshot(config, profile, pull.previewSha, signal)]);
+        const baseSource = completeSnapshot(base).repositoryArtifact, previewSource = completeSnapshot(preview).repositoryArtifact;
         const { edits, previewTree } = await gh.externalPullEdits(config, pull, profile, base, preview, source.files.map(file => file.path));
         const candidate = { ...base.files, ...Object.fromEntries(edits.map(edit => [edit.path, edit.content])) };
         const externalPull = { ...pull, previewTree };
@@ -417,38 +482,47 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
         const paths = edits.map(edit => edit.path);
         const contextFiles = selectContext(base.files, profile, paths);
         const acceptanceState = { issue, plan: `Independently verify the behavior requested by the pull request. The candidate modifies these approved files: ${paths.join(', ')}.`,
-          context: contextFiles, module: profile.sourcePolicy.module!, packageDir: contract.packageDir,
+          contract, context: contextFiles, module: profile.sourcePolicy.module!, packageDir: contract.packageDir,
           testPrefix: contract.testPrefix, allowedImports: profile.sourcePolicy.allowedImports! };
         let authored = data.acceptance && data.externalPull?.previewTree === previewTree ? data.acceptance : undefined;
         let baseline: GeneralStepResult | undefined;
+        let previousSpec = '';
         for (let attempt = 1; attempt <= 2; attempt++) {
           if (!authored) authored = { path: contract.mountPath, ...await authorAcceptance(codingRouteFor('acceptance'),
-            { ...acceptanceState, ...(baseline ? { feedback: baseline.excerpt } : {}) }, context, signal) };
-          baseline = await verifyStep({ ...base.files, [contract.mountPath]: authored.content }, `pr-baseline-${attempt}`, 'acceptance');
-          if (baseline.assertionFailure && baseline.tests?.expected.length) break;
+            { ...acceptanceState, ...(baseline ? { feedback: baseline.review
+              ? `The independent browser acceptance review rejected the previous specification (coverage=${baseline.review.checks.coverage}, regions=${baseline.review.checks.regions}, outputs=${baseline.review.checks.outputs}). Assert every requested viewport, layout relation and preserved output. Previous specification:\n${previousSpec}`
+              : baseline.excerpt } : {}) }, context, signal) };
+          baseline = await verifyStep({ ...base.files, [contract.mountPath]: authored.content }, `pr-baseline-${attempt}`, 'acceptance', undefined, undefined, baseSource);
+          if (baseline.assertionFailure && baseline.tests?.expected.length && !baseline.review || contract.kind === 'browser' && baseline.passed && !baseline.review) break;
+          previousSpec = authored.content;
           authored = undefined;
         }
+        if (baseline?.review) throw new Error('browser_acceptance_rejected');
         if (!authored || !baseline?.tests || !baseline.assertionFailure) throw new Error('pr_acceptance_not_reproduced');
         const test = { ...authored, tests: baseline.tests.expected };
         const policy = await verifyStep(candidate, 'pr-policy', 'policy', { module: profile.sourcePolicy.module!,
-          allowedImports: profile.sourcePolicy.allowedImports!, edits: edits.map(edit => ({ path: edit.path, before: base.files[edit.path]!, after: edit.content })) });
+          allowedImports: profile.sourcePolicy.allowedImports!, edits: edits.map(edit => ({ path: edit.path, before: base.files[edit.path]!, after: edit.content })) }, undefined, previewSource);
         if (!policy.passed) throw new Error('go_source_policy_denied');
         const outputs: string[] = [];
-        const receipts: NonNullable<GeneralStepResult['tests']>[] = [];
+        const receipts: NonNullable<GeneralStepResult['tests']>[] = [], browserReceipts: BrowserReceipt[] = [];
         for (let attempt = 1; attempt <= workflow.acceptanceRuns; attempt++) {
-          const verified = await verifyStep({ ...candidate, [contract.mountPath]: test.content }, `pr-acceptance-${attempt}`, 'acceptance');
+          const verified = await verifyStep({ ...candidate, [contract.mountPath]: test.content }, `pr-acceptance-${attempt}`, 'acceptance', undefined, baseline.browser, previewSource);
           if (!verified.passed || !verified.tests || digest(verified.tests.expected) !== digest(test.tests)) throw new Error('pr_acceptance_failed');
           outputs.push(verified.digest);
           receipts.push(verified.tests);
+          if (verified.browser) browserReceipts.push(verified.browser);
         }
-        const regression = await verifyStep(candidate, 'pr-regression', 'regression');
+        const regression = await verifyStep(candidate, 'pr-regression', 'regression', undefined, undefined, previewSource);
         if (!regression.passed) throw new Error('regression_failed');
         const verification = { passed: true, baselineFailed: true, image: profile.verification.image, digest: artifactDigest,
-          runs: outputs.length, policy: 'go_test_events_v1' as const, policyDigest: policy.digest, outputDigests: outputs,
-          testReceipts: receipts, regressionDigest: regression.digest };
-        data = { ...data, scope, externalPull, baseSha: pull.baseSha, baseTree: base.baseTree, headSha: pull.headSha,
-          prNumber: pull.number, prUrl: pull.url, acceptance: test, edits, artifactDigest, verification };
-        if (!await delivery.checkpoint(claim, data, { files: base.files, blobShas: base.blobShas })) throw new Error('lease_lost');
+          runs: outputs.length, policy: verificationPolicy(profile), policyDigest: policy.digest, outputDigests: outputs,
+          testReceipts: receipts, regressionDigest: regression.digest,
+          ...(browserReceipts.length ? { browserReceipts, browserBaselineDigest: digest(baseline.browser) } : {}) };
+        data = { ...data, scope, externalPull, ...completeSnapshot(base), headSha: pull.headSha,
+          prNumber: pull.number, prUrl: pull.url, acceptance: test, edits, artifactDigest, verification,
+          ...(baseline.browser ? { baseline: { reproduced: true, acceptancePassed: false, regressionPassed: false,
+            outputDigest: baseline.digest, excerpt: baseline.excerpt, browser: baseline.browser } } : {}) };
+        if (!await delivery.checkpoint(claim, data, base)) throw new Error('lease_lost');
         if (!await auditBoundary('after_verification', { ...auditInput, baseSha: pull.baseSha, previewTree, acceptanceDigest: test.digest, verification })) return;
         if (!await delivery.start(claim, config, scope, data)) throw new Error('pr_merge_scope_waiting');
         data = await gh.registerExternalPull(config, data, claim, delivery);
@@ -469,16 +543,19 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
               acceptanceDigest: data.acceptance!.digest, baseline: data.baseline, isolation: data.isolation, decision: data.planDecision });
           return;
         }
-        const snapshot = await (await github()).snapshot(config, profile!);
+        const snapshot = await (await github()).snapshot(config, profile!, undefined, signal);
+        verificationSource = completeSnapshot(snapshot).repositoryArtifact;
         const contextFiles = selectContext(snapshot.files, profile!);
-        const repositoryFiles = usesRepositoryScope(profile!)
-          ? Object.keys(snapshot.files).filter(path => isEditablePath(path, profile!) && Buffer.byteLength(snapshot.files[path]!) <= profile!.scope.maxFileBytes)
-          : undefined;
+        const repositoryFiles = Object.keys(snapshot.files).filter(path => isEditablePath(path, profile!));
         const planScope = repositoryFiles ? { repositoryFiles } : {};
         const contractContext = compatibilityContext(contextFiles, run.title);
         const previousCompatibility = data.requirementDecision;
         let replayedAcceptance: { test: NonNullable<DeliveryData['acceptance']>; baseline: GeneralStepResult } | undefined;
-        if (live && mentionedEndpoints(run.title).size) {
+        // Compatibility adjudication preserves an EXISTING endpoint contract. A brand-new endpoint
+        // has no frozen source evidence (compatibilityContext is empty), so every clause adjudicates
+        // to "unknown" and the run dead-ends at issue_compatibility_uncertain. Additive requests are
+        // instead gated by normal planning, acceptance baseline replay and independent verification.
+        if (live && mentionedEndpoints(run.title).size && Object.keys(contractContext).length > 0) {
           const [source] = await rows<{ source_digest: string }>(store.pool,
             'SELECT source_digest FROM github_sources WHERE project_id = ? AND run_id = ?', [claim.projectId, claim.runId]);
           if (source) {
@@ -511,7 +588,7 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
                 const refinedTest = refinement?.baseSha === snapshot.baseSha ? refinement.test : { path: test.path,
                   ...await authorAcceptance(codingRouteFor('acceptance'), { issue, context: contextFiles,
                     plan: 'Independently verify every requested input case and the response contract on the named endpoint.',
-                    module: profile!.sourcePolicy.module!, packageDir: contract.packageDir, testPrefix: contract.testPrefix,
+                    contract, module: profile!.sourcePolicy.module!, packageDir: contract.packageDir, testPrefix: contract.testPrefix,
                     allowedImports: profile!.sourcePolicy.allowedImports!,
                     refinement: { priorTest: test.content, baseline: baseline.tests, decision: previousCompatibility?.answers } }, context, signal) };
                 const refined = await verifyStep({ ...snapshot.files, [test.path]: refinedTest.content }, 'compatibility-baseline-refined', 'acceptance');
@@ -603,7 +680,7 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
           const rejection = { matches: deniedPlan.evidence.matches, dangerous: deniedPlan.evidence.dangerous, thresholds: deniedPlan.evidence.thresholds,
             answers: deniedPlan.evidence.answers };
           const refined = await authorAcceptance(codingRouteFor('acceptance'), { issue: effectiveIssue, context: contextFiles, plan: previous,
-            module: profile!.sourcePolicy.module!, ...testContract,
+            contract: profile!.verification.acceptance, module: profile!.sourcePolicy.module!, ...testContract,
             refinement: { priorTest: test.content, baseline: baseline.tests, decision: undefined }, counterexample: rejection }, context, signal);
           const strengthened = await verifyStep({ ...snapshot.files, [test.path]: refined.content }, 'counterexample-expanded', 'acceptance');
           const tests = strengthened.tests;
@@ -616,17 +693,17 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
           if (!regression.passed) { await waitForEvidence(regression); return; }
           const revised = await authorPlan(codingRouteFor('planning'), { issue: effectiveIssue, context: contextFiles, editable: profile!.scope.editable, ...planScope,
             correction: { rejectedPlan: previous, rejection, tests, acceptanceDigest: refined.digest, acceptance: refined.content } }, context, signal);
-          data = { ...data, baseSha: snapshot.baseSha, baseTree: snapshot.baseTree, snapshotMeta: snapshot.meta,
+          data = { ...data, ...completeSnapshot(snapshot),
             plan: revised.plan, plannedPaths: revised.plannedPaths, planAuthor: revised.author,
             acceptance: { path: test.path, ...refined, tests: tests.expected },
             baseline: { reproduced: true, acceptancePassed: false, regressionPassed: true, outputDigest: strengthened.digest, excerpt: strengthened.excerpt },
             planCorrection: { previous, evidenceDigest: strengthened.digest, counterexample: { rejectionGeneration: deniedPlan.generation, baseSha: snapshot.baseSha,
               previousAcceptanceDigest: test.digest, acceptanceDigest: refined.digest, tests, regressionDigest: regression.digest } } };
-          if (!await delivery.checkpoint(claim, data, { files: snapshot.files, blobShas: snapshot.blobShas })) throw new Error('lease_lost');
+          if (!await delivery.checkpoint(claim, data, snapshot)) throw new Error('lease_lost');
           await delivery.recordEvent(claim, 'stage.progress', { outcome: 'plan_counterexample_verified', rejectionGeneration: deniedPlan.generation,
             previousPlanDigest: digest(previous), planDigest: revised.author.digest, testReceipt: tests });
         }
-        let priorPlan = Boolean(!data.planDecision && data.plan && data.plannedPaths?.length
+        let priorPlan = Boolean(data.repositoryArtifact && !data.planDecision && data.plan && data.plannedPaths?.length
           && data.planAuthor && data.acceptance?.tests?.length && data.baseline?.reproduced && data.isolation
           && (partial ? data.effectiveIssue && previousCompatibility?.inputDigest === data.requirementDecision?.inputDigest : !data.effectiveIssue));
         if (priorPlan && data.baseSha !== snapshot.baseSha) {
@@ -640,9 +717,9 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
             const regression = await verifyStep(snapshot.files, 'plan-refresh-regression', 'regression');
             priorPlan = baseline.assertionFailure && digest(baseline.tests?.expected) === digest(test.tests) && regression.passed;
             if (priorPlan) {
-              data = { ...data, baseSha: snapshot.baseSha, baseTree: snapshot.baseTree, snapshotMeta: snapshot.meta,
+              data = { ...data, ...completeSnapshot(snapshot),
                 baseline: { reproduced: true, acceptancePassed: false, regressionPassed: true, outputDigest: baseline.digest, excerpt: baseline.excerpt } };
-              if (!await delivery.checkpoint(claim, data, { files: snapshot.files, blobShas: snapshot.blobShas })) throw new Error('lease_lost');
+              if (!await delivery.checkpoint(claim, data, snapshot)) throw new Error('lease_lost');
             }
           }
         }
@@ -694,28 +771,48 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
           : await authorPlan(codingRouteFor('planning'), { issue: effectiveIssue, context: contextFiles, editable: profile!.scope.editable, ...planScope }, context, signal);
         const acceptancePath = profile!.verification.acceptance.mountPath;
         const authorState = { issue: effectiveIssue, plan: planned.plan, context: repositoryFiles ? selectContext(snapshot.files, profile!, planned.plannedPaths) : contextFiles,
-          module: profile!.sourcePolicy.module!, packageDir: profile!.verification.acceptance.packageDir,
+          contract: profile!.verification.acceptance, module: profile!.sourcePolicy.module!, packageDir: profile!.verification.acceptance.packageDir,
           testPrefix: profile!.verification.acceptance.testPrefix, allowedImports: profile!.sourcePolicy.allowedImports! };
         // Compiler/baseline feedback permits bounded repair without resampling a gate.
         const confirmedCases = data.requirementDecision?.clauses?.every(clause => clause.disposition !== 'unknown');
         const reuseAcceptance = !partial || data.requirementDecision?.policy === 'issue_compatibility_v7' && confirmedCases ? replayedAcceptance : undefined;
-        let authored = reuseAcceptance?.test ?? await authorAcceptance(codingRoute, authorState, context, signal);
+        const reviewGuidance = (checks: { coverage: boolean }) => checks.coverage
+          ? 'Do not invent stricter requirements beyond the issue. Assert every requested viewport and whole-panel layout relation, and capture the actual computed output nodes via real input actions at every stated width.'
+          : 'The specification misses requested behavior (coverage=false); a passing baseline only means the assertions are too weak. Assert every explicitly requested observable behavior — including any NEW element, text or layout the issue introduces — with stable selectors, and capture preserved calculation outputs via real input actions at every stated width. Include in captures every element whose exact text or value the issue specifies (including new elements), not only pre-existing outputs. Assert behavior the baseline already exhibits as-is; do not invent stricter requirements beyond the issue.';
+        const authorSeed = profile!.verification.acceptance.kind === 'browser' && data.browserAuthorRejection && !data.browserReview?.allowed
+          ? data.browserAuthorRejection : undefined;
+        let authored = reuseAcceptance?.test ?? await authorAcceptance(codingRoute, { ...authorState, ...(authorSeed ? { feedback: `The independent browser acceptance review rejected the previous specification (coverage=${authorSeed.review.checks.coverage}, regions=${authorSeed.review.checks.regions}, outputs=${authorSeed.review.checks.outputs}). ${reviewGuidance(authorSeed.review.checks)} Previous specification:\n${authorSeed.spec}` } : {}) }, context, signal);
         let baselineAcceptance = reuseAcceptance?.baseline ?? await verifyStep({ ...snapshot.files, [acceptancePath]: authored.content }, 'baseline', 'acceptance');
         let authorAttempts = 1;
-        while ((baselineAcceptance.passed || !baselineAcceptance.assertionFailure) && authorAttempts < 3) {
+        while ((baselineAcceptance.passed || !baselineAcceptance.assertionFailure || baselineAcceptance.review) && !baselineAcceptance.additive && authorAttempts < 3
+          && !(profile!.verification.acceptance.kind === 'browser' && baselineAcceptance.passed && !baselineAcceptance.review)) {
           await delivery.recordEvent(claim, 'stage.progress', { mode: 'live', outcome: 'author_retry', attempt: authorAttempts,
-            reason: baselineAcceptance.buildFailed ? 'acceptance_compile_failed' : 'acceptance_not_reproduced',
-            acceptanceDigest: authored.digest, excerpt: baselineAcceptance.excerpt, digest: baselineAcceptance.digest });
-          authored = await authorAcceptance(codingRoute, { ...authorState, feedback: baselineAcceptance.excerpt }, context, signal);
+            reason: baselineAcceptance.review ? 'browser_acceptance_review_rejected' : baselineAcceptance.buildFailed ? 'acceptance_compile_failed' : 'acceptance_not_reproduced',
+            acceptanceDigest: authored.digest, excerpt: baselineAcceptance.excerpt, digest: baselineAcceptance.digest,
+            ...(baselineAcceptance.review ? { review: baselineAcceptance.review } : {}) });
+          authored = await authorAcceptance(codingRoute, { ...authorState, feedback: baselineAcceptance.review
+            ? `The independent browser acceptance review rejected the previous specification (coverage=${baselineAcceptance.review.checks.coverage}, regions=${baselineAcceptance.review.checks.regions}, outputs=${baselineAcceptance.review.checks.outputs}). ${reviewGuidance(baselineAcceptance.review.checks)} Previous specification:\n${authored.content}`
+            : baselineAcceptance.excerpt }, context, signal);
           authorAttempts++;
           baselineAcceptance = await verifyStep({ ...snapshot.files, [acceptancePath]: authored.content }, `baseline-r${authorAttempts}`, 'acceptance');
         }
+        if (baselineAcceptance.review) {
+          data = { ...data, browserAuthorRejection: { review: baselineAcceptance.review, spec: authored.content, acceptanceDigest: authored.digest } };
+          if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+          await delivery.stop(claim, 'browser_acceptance_rejected', false, true, { mode: 'live', acceptanceDigest: authored.digest,
+            review: baselineAcceptance.review, authorAttempts, browser: baselineAcceptance.browser, tests: baselineAcceptance.tests, acceptance: authored.content }); return;
+        }
         // Reproduce the defect on the pristine baseline before spending coding tokens.
-        if (baselineAcceptance.passed || !baselineAcceptance.assertionFailure) {
+        // Additive requests reproduce via undefined-only build failures for symbols
+        // the acceptance references and the baseline does not declare.
+        if ((baselineAcceptance.passed || !baselineAcceptance.assertionFailure) && !baselineAcceptance.additive) {
           const reason = baselineAcceptance.passed ? 'issue_not_reproducible' : 'acceptance_invalid';
           await delivery.stop(claim, reason, false, true, { mode: 'live', acceptanceDigest: authored.digest,
-            excerpt: baselineAcceptance.excerpt, digest: baselineAcceptance.digest, authorAttempts }); return;
+            excerpt: baselineAcceptance.excerpt, digest: baselineAcceptance.digest, authorAttempts,
+            ...(baselineAcceptance.browser ? { browser: baselineAcceptance.browser, tests: baselineAcceptance.tests, acceptance: authored.content } : {}) }); return;
         }
+        if (baselineAcceptance.additive) await delivery.recordEvent(claim, 'stage.progress', { mode: 'live', outcome: 'additive_baseline_reproduced',
+          symbols: baselineAcceptance.additive, acceptanceDigest: authored.digest, digest: baselineAcceptance.digest });
         let regressionPassed = true; let regressionDigest = '';
         if (profile!.verification.baselineRegression) {
           // Keep frozen acceptance tests out of baseline and candidate regression runs.
@@ -732,12 +829,14 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
         if (generalIsolation.image !== image || generalIsolation.network !== 'none' || generalIsolation.user !== 1000
           || generalIsolation.readOnlyRoot !== true || generalIsolation.controlCredentials !== false
           || typeof generalIsolation.digest !== 'string' || !/^[a-f0-9]{64}$/.test(generalIsolation.digest)) throw new Error('executor_result_invalid');
-        data = { ...data, baseSha: snapshot.baseSha, baseTree: snapshot.baseTree, snapshotMeta: snapshot.meta,
+        data = { ...data, ...completeSnapshot(snapshot),
           plan: planned.plan, plannedPaths: planned.plannedPaths, planAuthor: planned.author, acceptance: { path: acceptancePath, ...authored, tests: baselineAcceptance.tests!.expected },
-          baseline: { reproduced: true, acceptancePassed: false, regressionPassed, outputDigest: baselineAcceptance.digest, excerpt: baselineAcceptance.excerpt },
+          baseline: { reproduced: true, acceptancePassed: false, regressionPassed, outputDigest: baselineAcceptance.digest, excerpt: baselineAcceptance.excerpt,
+            ...(baselineAcceptance.additive ? { additive: baselineAcceptance.additive } : {}),
+            ...(baselineAcceptance.browser ? { browser: baselineAcceptance.browser } : {}) },
           isolation: { ...generalIsolation, executorId: config.executorId } };
         // Preserve the generated acceptance, baseline and source even when the semantic gate denies the plan.
-        if (!await delivery.checkpoint(claim, data, { files: snapshot.files, blobShas: snapshot.blobShas })) throw new Error('lease_lost');
+        if (!await delivery.checkpoint(claim, data, snapshot)) throw new Error('lease_lost');
         const gate = await gatePlan();
         if (!gate.allowed) {
           await rejectPlan(gate.evidence); return;
@@ -767,27 +866,31 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
         try {
           const route = routeFor(routes, id);
           if (live) {
-            const images = data.configuration?.values.runtime.images;
-            const agentImage = images?.[config.agentId as 'pi' | 'codex' | 'claude-code'] ?? '';
-            const [probe] = await rows(store.pool, 'SELECT agent_id FROM harness_probes WHERE executor_id = ? AND agent_id = ? AND image = ? AND route_id = ? AND route_revision = ?', [config.executorId, config.agentId, agentImage, route.id, route.revision]);
-            if (!probe || (!general && config.agentId !== 'pi')) throw new Error('agent_not_probed');
+            const images = runtime?.images;
+            const agentImage = agentDefinition?.image ?? '';
+            const [probe] = runtime ? await rows<{ evidence: Record<string, unknown> }>(store.pool, 'SELECT evidence FROM harness_probes WHERE executor_id = ? AND agent_id = ? AND image = ? AND route_id = ? AND route_revision = ? AND agent_digest = ?',
+              [config.executorId, config.agentId, agentImage, route.id, route.revision, registeredAgentDigest(runtime, config.agentId)]) : [];
+            if (!probe || !runtime || !registeredAgentProbeMatches(runtime, config.agentId, probe.evidence)
+              || (general && probe.evidence.verificationImage !== profile!.verification.image)
+              || (!general && config.agentId !== 'pi')) throw new Error('agent_not_probed');
             if (general) {
               const files = await delivery.snapshotFiles(claim.runId);
-              const automatic = usesRepositoryScope(profile!);
-              const taskFiles = automatic ? files : selectContext(files, profile!);
-              const plannedPaths = automatic ? data.plannedPaths : undefined;
+              const source = data.repositoryArtifact;
+              if (!source) throw new Error('repository_artifact_missing');
+              const plannedPaths = data.plannedPaths;
               const codingIssue = data.effectiveIssue ?? issue;
               const contract = [`Expected behavior: ${data.effectiveIssue?.body ?? run.title}.`,
                 'Use this independent baseline evidence to identify the specific failing cases. Existing passing cases must stay unchanged.',
                 data.baseline?.excerpt ?? ''].join('\n');
               const result = config.executorId === 'primary'
-                ? await runRepositoryAgent(claim, taskFiles, profile!, codingIssue, data.plan!, contract,
-                  data.repairContext, route, context, signal, agentImage, config.agentId, plannedPaths)
+                ? await withRepositoryArchive(store.pool, source, signal, filename =>
+                  runRepositoryAgent(claim, files, profile!, codingIssue, data.plan!, contract,
+                    data.repairContext, route, context, signal, agentImage, config.agentId, plannedPaths, filename))
                 : await remoteCoding(claim, config.executorId, executors, {
                   routeId: route.id, routeRevision: route.revision, model: route.model, agentId: config.agentId, image: agentImage,
-                  profile: profile!, files: taskFiles, issue: codingIssue, plan: data.plan!, contract,
+                  profile: profile!, source, issue: codingIssue, plan: data.plan!, contract,
                   repairContext: data.repairContext, prompt: data.configuration?.values['ai.nodes'].coding.prompt ?? '', limits: context.limits, plannedPaths,
-                }, signal);
+                }, signal, files);
               edits = result.edits; data.harness = result.evidence;
             } else {
               const result = config.executorId === 'primary'
@@ -807,7 +910,7 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
           console.error(JSON.stringify({ runId: claim.runId, stage: 'coding', routeId: id, agent: config.agentId,
             detail: error instanceof Error ? error.message : String(error), output: cause?.output?.slice(-800) }));
           history.push({ routeId: id, outcome: error instanceof ModelUnavailable ? error.message : 'agent_or_response_failed' });
-          if (error instanceof Error && ['model_budget_exhausted', 'run_model_call_limit', 'executor_not_ready', 'executor_revoked',
+          if (error instanceof Error && ['model_budget_exhausted', 'run_model_call_limit', 'attempt_model_call_limit', 'executor_not_ready', 'executor_revoked',
             'executor_lease_expired', 'executor_outcome_unknown', 'executor_workspace_socket_path_too_long', 'agent_image_mismatch'].includes(error.message)) throw error;
         }
       }
@@ -837,6 +940,57 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
     } else if (claim.stage === 'verification') {
       if (general) {
         const files = await delivery.snapshotFiles(claim.runId);
+        if (data.browserUpgrade && !data.browserUpgrade.prepared) {
+          const upgrade = data.browserUpgrade, contract = profile!.verification.acceptance;
+          if (contract.kind !== 'browser' || (upgrade.policy !== browserAcceptancePolicy
+              && !(upgrade.policy === 'browser_acceptance_v2' && data.browserObservationUpgrade)) || upgrade.prior.planDecision.policy !== generalPlanEvidencePolicy
+            || workflow?.audits.before_coding.length || data.reviewDecision
+            || data.planAuthor?.digest !== digest({ plan: data.plan, plannedPaths: data.plannedPaths })) throw new Error('browser_upgrade_unavailable');
+          const state = { contract, issue, plan: data.plan!, context: selectContext(files, profile!, data.plannedPaths),
+            module: profile!.sourcePolicy.module!, packageDir: contract.packageDir, testPrefix: contract.testPrefix,
+            allowedImports: profile!.sourcePolicy.allowedImports! };
+          let authorAttempts = upgrade.authorAttempts ?? 0;
+          const author = async (feedback?: string) => {
+            const test = { path: contract.mountPath, ...await authorAcceptance(codingRouteFor('acceptance'),
+              { ...state, ...(feedback ? { feedback } : {}) }, context, signal) };
+            authorAttempts++;
+            data = { ...data, browserUpgrade: { ...upgrade, test, authorAttempts } };
+            if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+            return test;
+          };
+          if (data.browserObservationUpgrade && (!upgrade.test || upgrade.test.digest !== data.browserObservationUpgrade.acceptanceDigest)) throw new Error('browser_observation_spec_changed');
+          let test = upgrade.test ?? await author();
+          let baseline = await verifyStep({ ...files, [contract.mountPath]: test.content }, `browser-upgrade-base-${authorAttempts}`, 'acceptance');
+          while (!baseline.passed && !baseline.assertionFailure && authorAttempts < 3 && !data.browserObservationUpgrade) {
+            await delivery.recordEvent(claim, 'stage.progress', { outcome: 'author_retry', attempt: authorAttempts,
+              reason: 'browser_acceptance_not_reproduced', acceptanceDigest: test.digest, digest: baseline.digest, excerpt: baseline.excerpt });
+            test = await author(baseline.excerpt);
+            baseline = await verifyStep({ ...files, [contract.mountPath]: test.content }, `browser-upgrade-base-${authorAttempts}`, 'acceptance');
+          }
+          if (!baseline.assertionFailure || !baseline.tests || !baseline.browser) {
+            await delivery.stop(claim, baseline.passed ? 'issue_not_reproducible' : 'acceptance_invalid', false, true,
+              { acceptanceDigest: test.digest, digest: baseline.digest, excerpt: baseline.excerpt,
+                ...(baseline.browser ? { browser: baseline.browser, tests: baseline.tests, acceptance: test.content } : {}) }); return;
+          }
+          const regression = await verifyStep(files, 'browser-upgrade-regression', 'regression');
+          if (!regression.passed) throw new Error('baseline_regression_failed');
+          const image = profile!.verification.image;
+          const isolation = config.executorId === 'primary' ? await isolationProbe(image, signal)
+            : await executors.enqueueVerification(claim, config.executorId, { step: 'isolation', image }, signal);
+          if (isolation.image !== image || isolation.network !== 'none' || isolation.user !== 1000
+            || isolation.readOnlyRoot !== true || isolation.controlCredentials !== false) throw new Error('executor_result_invalid');
+          data = { ...data, acceptance: { ...test, tests: baseline.tests.expected },
+            baseline: { reproduced: true, acceptancePassed: false, regressionPassed: true,
+              outputDigest: baseline.digest, excerpt: baseline.excerpt, browser: baseline.browser },
+            isolation: { ...isolation, executorId: config.executorId },
+            planDecision: { policy: generalPlanEvidencePolicy, baseSha: data.baseSha, planDigest: data.planAuthor!.digest,
+              acceptanceDigest: test.digest, baselineDigest: baseline.digest },
+            browserUpgrade: { ...upgrade, test, authorAttempts, prepared: true } };
+          delete data.verification;
+          if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+          await delivery.recordEvent(claim, 'stage.progress', { outcome: 'browser_verification_prepared',
+            acceptanceDigest: test.digest, digest: baseline.digest, generation: claim.generation });
+        }
         if (!data.plannedPaths?.length) {
           await delivery.stop(claim, 'plan_scope_not_declared', false, true, { mode: 'live', artifactDigest: data.artifactDigest }); return;
         }
@@ -857,20 +1011,23 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
           await delivery.stop(claim, 'go_source_policy_denied', false, true,
             { mode: 'live', excerpt: policy.excerpt, digest: policy.digest, artifactDigest: data.artifactDigest }); return;
         }
-        const outputs = [], testReceipts = [];
+        const outputs = [], testReceipts = [], browserReceipts: BrowserReceipt[] = [];
         const passes = workflow?.acceptanceRuns ?? 2;
+        if (profile!.verification.acceptance.kind === 'browser' && !data.baseline?.browser) throw new Error('browser_baseline_missing');
         for (let i = 0; i < passes; i++) {
-          const result = await verifyStep(candidate, `verification-${i}`, 'acceptance');
+          const result = await verifyStep(candidate, `verification-${i}`, 'acceptance', undefined, data.baseline?.browser);
           if (digest(result.tests?.expected ?? null) !== digest(data.acceptance.tests)) throw new Error('acceptance_manifest_changed');
           if (!result.passed) { await repairOrWait(claim, 'acceptance_failed', result); return; }
           outputs.push(result.digest); testReceipts.push(result.tests!);
+          if (result.browser) browserReceipts.push(result.browser);
         }
         const regressionCandidate = { ...files };
         for (const edit of data.edits ?? []) regressionCandidate[edit.path] = edit.content;
         const regression = await verifyStep(regressionCandidate, 'regression', 'regression');
         if (!regression.passed) { await repairOrWait(claim, 'regression_failed', regression); return; }
         data = { ...data, verification: { passed: true, baselineFailed: true, image: profile!.verification.image, digest: data.artifactDigest!, runs: passes,
-          policy: 'go_test_events_v1', policyDigest: policy.digest, outputDigests: outputs, testReceipts, regressionDigest: regression.digest } };
+          policy: verificationPolicy(profile!), policyDigest: policy.digest, outputDigests: outputs, testReceipts, regressionDigest: regression.digest,
+          ...(browserReceipts.length ? { browserReceipts, browserBaselineDigest: digest(data.baseline!.browser) } : {}) } };
         let candidateChanges: { path: string; diff: string }[] | undefined;
         try {
           if (workflow?.audits.after_verification.length) {
@@ -944,6 +1101,46 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
       if (general && profile!.notify.issueComment && !notifyAfterChecks && !data.externalPull) await notifyIssue(true);
       data = await gh.observe(config, data, signal, claim, delivery);
       if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+      if (general && !data.externalPull && !data.integration?.merged && profile!.notify.pullRequestReview === true && !data.prReview?.githubReviewUrl) {
+        const savedReview = await delivery.confirmedPullRequestReview(claim);
+        let review = savedReview?.result;
+        if (!review) {
+          const route = routes.find(candidate => candidate.id === (nodes?.coding.routeId ?? config.codingRoute)
+            && candidate.role === 'coding' && candidate.provider === 'openai' && candidate.probeStatus === 'ready');
+          const source = route && data.prNumber && data.prUrl && data.headSha && data.baseSha
+            ? await gh.publishedPullRequestReviewInput(config, { pullNumber: data.prNumber, prUrl: data.prUrl, headSha: data.headSha, baseSha: data.baseSha }, profile!)
+            : null;
+          const input = source ? { pullRequest: source.pullRequest, files: source.files, checks: source.checks } : null;
+          if (!route || !source || !input || Buffer.byteLength(JSON.stringify(input)) + 2400 > (context.limits?.maxRequestBytes ?? 65536)) {
+            await delivery.recordEvent(claim, 'delivery.review_skipped', { prNumber: data.prNumber, reason: !route ? 'route_not_ready' : 'input_too_large' });
+          } else {
+            const { headSha, baseSha } = source.pullRequest;
+            const grantDigest = digest({ action: 'review_pull_request', projectId: claim.projectId, repository: config.repository,
+              pullNumber: source.pullNumber, sourceDigest: source.sourceDigest, headSha, baseSha, routeId: route.id, routeRevision: route.revision, policyVersion: 1 });
+            const binding = { pullNumber: source.pullNumber, sourceDigest: source.sourceDigest, grantDigest, bodyDigest: digest(input) };
+            const reviewState = await delivery.beginPullRequestReview(claim, { ...binding, headSha, baseSha, routeId: route.id, routeRevision: route.revision });
+            if (reviewState.status === 'unknown') {
+              await delivery.stop(claim, 'pr_review_result_unknown', false, true, { mode: 'live', pullNumber: source.pullNumber, headSha, inputDigest: binding.bodyDigest }); return;
+            }
+            if (reviewState.status === 'confirmed') review = reviewState.result;
+            else {
+              const reviewed = await reviewPullRequest(route, input, context, signal, () => delivery.markPullRequestReviewUnknown(claim, binding));
+              await gh.assertPullRequestReviewFresh(config, source.pullNumber, headSha, baseSha, source.sourceDigest, source.url);
+              review = { ...reviewed, headSha, baseSha, sourceDigest: source.sourceDigest, inputDigest: binding.bodyDigest };
+              if (!await delivery.completePullRequestReview(claim, { ...binding, result: review })) throw new Error('lease_lost');
+            }
+          }
+        }
+        if (review) {
+          const published = await gh.publishPullRequestReview(config, claim, delivery, profile!, review, signal);
+          if (published.status === 'unknown') {
+            await delivery.stop(claim, 'pr_review_write_unknown', false, true, { mode: 'live', pullNumber: data.prNumber, headSha: data.headSha }); return;
+          }
+          data = { ...data, prReview: { ...review, githubReviewUrl: published.reviewUrl } };
+          if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+          await delivery.recordEvent(claim, 'delivery.review_posted', { prNumber: data.prNumber, reviewUrl: published.reviewUrl });
+        }
+      }
       if (general && profile!.integration.merge === 'auto') {
         if (!data.integration?.merged && !data.workflowAudits?.before_merge && workflow?.audits.before_merge.length) {
           const files = await delivery.snapshotFiles(claim.runId);
@@ -981,19 +1178,20 @@ export function createPipeline({ store, delivery, executors: configuredExecutors
   return processClaim;
 }
 
-async function remoteCoding(claim: Claim, executorId: string, executors: ExecutorStore, payload: Record<string, unknown>, signal: AbortSignal) {
+async function remoteCoding(claim: Claim, executorId: string, executors: ExecutorStore, payload: Record<string, unknown>, signal: AbortSignal,
+  sourceFiles?: Record<string, string>) {
   const result = await executors.enqueueCoding(claim, executorId, payload, signal);
-  if (!Array.isArray(result.edits) || !result.edits.length || result.edits.length > 20
+  if (!Array.isArray(result.edits) || !result.edits.length
     || !result.evidence || typeof result.evidence !== 'object' || Array.isArray(result.evidence)) throw new Error('executor_result_invalid');
   const edits = result.edits as { path: string; content: string }[];
   const profile = payload.profile as RepositoryProfile | undefined;
-  const files = payload.files as Record<string, string>;
+  const files = sourceFiles ?? payload.files as Record<string, string>;
   const plannedPaths = payload.plannedPaths as string[] | undefined;
   const seen = new Set<string>();
   for (const edit of edits) {
     if (!edit || typeof edit.path !== 'string' || typeof edit.content !== 'string' || seen.has(edit.path)
       || !Object.hasOwn(files, edit.path) || (profile && !isEditablePath(edit.path, profile)) || (plannedPaths && !plannedPaths.includes(edit.path))
-      || Buffer.byteLength(edit.content) > (profile?.scope.maxFileBytes ?? 16384)) throw new Error('executor_result_invalid');
+      || (!profile && Buffer.byteLength(edit.content) > 16384) || edit.content.includes('\0')) throw new Error('executor_result_invalid');
     seen.add(edit.path);
   }
   const evidence = result.evidence as Record<string, unknown>;

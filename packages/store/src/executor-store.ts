@@ -3,10 +3,15 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import type { ExecutorView } from '../../contracts/src/delivery.js';
+import { isArtifactRef } from '../../contracts/src/artifact.js';
+import type { ArtifactRef } from '../../contracts/src/artifact.js';
+import { artifactScope, readArtifact } from './artifact-store.js';
 import { DomainError } from '../../core/src/invariants.js';
 import { execute, rows, transaction } from './db.js';
 import { validClaim } from './claim.js';
 import type { Claim } from './store.js';
+
+export const localExecutionEnabled = () => process.env.AUTOSHIP_LOCAL_EXECUTION !== 'false';
 
 export interface ExecutorJob {
   id: string;
@@ -41,6 +46,32 @@ function serializePayload(kind: ExecutorJob['kind'], payload: Record<string, unk
   return serialized;
 }
 
+function comparablePayload(payload: Record<string, unknown>): Record<string, unknown> {
+  // Re-staging identical bytes may allocate another artifact ID. Ignore only
+  // those IDs, never another payload field (including additional ref fields).
+  const comparable = { ...payload };
+  for (const key of ['source', 'input']) {
+    const ref = payload[key];
+    if (isArtifactRef(ref)) comparable[key] = { ...ref, id: null };
+  }
+  return comparable;
+}
+
+function resultArtifact(result: Record<string, unknown>): ArtifactRef | undefined {
+  if (!Object.hasOwn(result, 'resultArtifact')) return undefined;
+  if (Object.keys(result).length !== 1 || !isArtifactRef(result.resultArtifact)) {
+    throw new DomainError('executor_result_artifact_invalid', 400);
+  }
+  return result.resultArtifact;
+}
+
+function artifactProject(job: JobRow): string | null {
+  const setupClaim = job.payload.claim as { projectId?: unknown } | undefined;
+  const projectId = job.project_id ?? setupClaim?.projectId ?? null;
+  if (projectId !== null && typeof projectId !== 'string') throw new DomainError('executor_payload_invalid', 409);
+  return projectId;
+}
+
 function safeCapabilities(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DomainError('invalid_executor_capabilities', 400);
   const json = JSON.stringify(value);
@@ -64,16 +95,24 @@ function jobClaim(row: Pick<JobRow, 'project_id' | 'run_id' | 'work_item_id' | '
     attemptId: row.attempt_id, owner, stage: row.stage };
 }
 
-function verificationStepKey(stage: Claim['stage'], payload: Record<string, unknown>): string {
+export function verificationStepKey(stage: Claim['stage'], payload: Record<string, unknown>): string {
   const { step, suffix } = payload;
   if (stage === 'planning') {
     if (step === 'isolation' && suffix === undefined) return 'isolation';
     if (step === 'acceptance' && typeof suffix === 'string' && /^baseline(?:-r[23])?$/.test(suffix)) return `acceptance:${suffix}`;
   } else if (stage === 'verification') {
+    if (step === 'isolation' && suffix === undefined) return 'isolation';
+    if (step === 'acceptance' && typeof suffix === 'string' && /^browser-upgrade-base-[123]$/.test(suffix)) return `acceptance:${suffix}`;
+    if (step === 'regression' && suffix === 'browser-upgrade-regression') return `regression:${suffix}`;
     if (step === 'policy' && suffix === 'policy') return 'policy:policy';
     if (step === 'acceptance' && typeof suffix === 'string' && /^verification-[0-3]$/.test(suffix)) return `acceptance:${suffix}`;
   }
   if ((stage === 'planning' || stage === 'verification') && step === 'regression' && suffix === 'regression') return 'regression:regression';
+  if (stage === 'planning' || stage === 'verification' || stage === 'observing') {
+    if (step === 'acceptance' && typeof suffix === 'string'
+      && /^resolution-(?:history-[0-9]+-[12]|rewrite-[12]|parent-[0-9]+|main-[0-9]+|merged-[0-9]+|already-satisfied)$/.test(suffix)) return `acceptance:${suffix}`;
+    if (step === 'regression' && (suffix === 'resolution-regression' || suffix === 'resolution-merge-regression')) return `regression:${suffix}`;
+  }
   throw new DomainError('invalid_executor_job_step', 400);
 }
 
@@ -87,7 +126,11 @@ export class ExecutorStore {
           AND h.last_seen_at > DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 45 SECOND))
         ELSE e.last_seen_at > DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 20 SECOND) END AS online
        FROM executors e ORDER BY (e.id = 'primary') DESC, e.created_at, e.id`, [this.queuePrefix]);
-    return records.map(toView);
+    return records.map(record => {
+      const view = toView(record);
+      if (view.id === 'primary' && !localExecutionEnabled()) return { ...view, online: false };
+      return view;
+    });
   }
 
   async create(input: { name: string; workspaceRoot: string }): Promise<{ executor: ExecutorView; token: string }> {
@@ -223,12 +266,26 @@ export class ExecutorStore {
     });
   }
 
+  private async setupParentActive(connection: PoolConnection, job: JobRow): Promise<boolean> {
+    // Repository setup jobs carry a synthetic Claim whose workItemId/owner bind
+    // the real setup check, not a workflow work_item. Never trust an HTTP scope.
+    if (job.payload.claim === undefined) return true;
+    const claim = job.payload.claim as Partial<Claim> | null;
+    if (job.kind !== 'repository_check' || !claim || typeof claim.projectId !== 'string'
+      || typeof claim.workItemId !== 'string' || typeof claim.owner !== 'string') return false;
+    const [parent] = await rows(connection, `SELECT id FROM setup_checks
+      WHERE id = ? AND queue_prefix = ? AND project_id = ? AND owner = ? AND kind = 'repository'
+        AND request->>'$.executorId' = ? AND status = 'running' AND expires_at > UTC_TIMESTAMP(6) FOR SHARE`,
+    [claim.workItemId, this.queuePrefix, claim.projectId, claim.owner, job.executor_id]);
+    return Boolean(parent);
+  }
+
   async getOwned(id: string, executorId: string, owner: string): Promise<{ job: JobRow; claim: Claim | null } | null> {
     return transaction(this.pool, async connection => {
       const job = await this.ownedJob(connection, id, executorId, owner, true);
       if (!job || job.status !== 'running' || Number(job.leaseValid) !== 1) return null;
       const claim = jobClaim(job, '');
-      if (!claim) return { job, claim: null };
+      if (!claim) return await this.setupParentActive(connection, job) ? { job, claim: null } : null;
       const [work] = await rows<{ lease_owner: string | null }>(connection, 'SELECT lease_owner FROM work_items WHERE id = ?', [claim.workItemId]);
       const workflowClaim = jobClaim(job, work?.lease_owner ?? '');
       if (!workflowClaim || !await validClaim(connection, workflowClaim)) return null;
@@ -239,10 +296,20 @@ export class ExecutorStore {
   async complete(id: string, executorId: string, owner: string, result: Record<string, unknown>): Promise<boolean> {
     const json = JSON.stringify(result);
     if (Buffer.byteLength(json) > 1_048_576) throw new DomainError('executor_result_too_large', 413);
+    const ref = resultArtifact(JSON.parse(json) as Record<string, unknown>);
+    // Artifact metadata is immutable once ready. Read it before the transaction
+    // so concurrent completions cannot exhaust the pool with nested checkouts.
+    const scope = ref ? await artifactScope(this.pool, ref.id) : null;
     return transaction(this.pool, async connection => {
-      const job = await this.ownedJob(connection, id, executorId, owner);
-      if (!job || job.status !== 'running') return false;
+      const job = await this.ownedJob(connection, id, executorId, owner, ref !== undefined);
+      if (!job || job.status !== 'running' || Number(job.leaseValid) !== 1) return false;
+      if (ref && (!scope || scope.executorJobId !== id || scope.projectId !== artifactProject(job)
+        || scope.ref.id !== ref.id || scope.ref.digest !== ref.digest || scope.ref.bytes !== ref.bytes
+        || [job.payload.source, job.payload.input].some(input => isArtifactRef(input) && input.id === ref.id))) {
+        throw new DomainError('executor_result_artifact_forbidden', 403);
+      }
       const claim = jobClaim(job, '');
+      if (ref && !claim && !await this.setupParentActive(connection, job)) return false;
       if (claim) {
         const [work] = await rows<{ lease_owner: string | null }>(connection, 'SELECT lease_owner FROM work_items WHERE id = ?', [claim.workItemId]);
         const workflowClaim = jobClaim(job, work?.lease_owner ?? '');
@@ -290,7 +357,21 @@ export class ExecutorStore {
         if (expired.affectedRows) throw new Error('executor_lease_expired');
         continue;
       }
-      if (job.status === 'completed' && job.result) return job.result;
+      if (job.status === 'completed' && job.result) {
+        const ref = resultArtifact(job.result);
+        if (!ref) return job.result;
+        const chunks: Buffer[] = [];
+        // Completed jobs no longer have an active executor lease. The trusted
+        // waiter retains its workflow cancellation fence and verifies all bytes.
+        for await (const chunk of readArtifact(this.pool, ref, { signal })) chunks.push(chunk);
+        signal.throwIfAborted();
+        let result: unknown;
+        try { result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
+        catch { throw new Error('executor_result_artifact_invalid'); }
+        if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('executor_result_artifact_invalid');
+        signal.throwIfAborted();
+        return result as Record<string, unknown>;
+      }
       if (job.status === 'failed') throw new Error(job.reason ?? 'executor_operation_failed');
       if (['cancelled', 'unknown'].includes(job.status)) throw new Error(job.reason ?? 'executor_outcome_unknown');
       await new Promise<void>(resolve => {
@@ -326,7 +407,9 @@ export class ExecutorStore {
       if (existing) {
         if (existing.executor_id !== executorId || existing.project_id !== claim.projectId || existing.run_id !== claim.runId
           || existing.work_item_id !== claim.workItemId || existing.generation !== claim.generation || existing.kind !== kind
-          || !isDeepStrictEqual(existing.payload, JSON.parse(serialized))) throw new DomainError('executor_job_input_changed', 409);
+          || !isDeepStrictEqual(comparablePayload(existing.payload), comparablePayload(JSON.parse(serialized) as Record<string, unknown>))) {
+          throw new DomainError('executor_job_input_changed', 409);
+        }
         return existing.id;
       }
       const [executor] = await rows(connection, `SELECT id FROM executors WHERE id = ? AND status = 'active'

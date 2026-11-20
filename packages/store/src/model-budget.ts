@@ -1,12 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection } from 'mysql2/promise';
-import type { ModelRoute } from '../../contracts/src/delivery.js';
+import type { ModelResponseReceipt, ModelRoute } from '../../contracts/src/delivery.js';
 import type { Claim } from './store.js';
 import type { ConfigurationSnapshot } from '../../contracts/src/configuration.js';
 import { validClaim } from './claim.js';
 import { execute, rows, transaction } from './db.js';
 
-export interface ModelLimits { maxRequestBytes: number; maxCalls: number; maxOutputTokens: number; maxRunCalls?: number; allowedTools?: string[]; maxTools?: number }
+export interface ModelLimits { maxRequestBytes: number; maxCalls: number | null; maxOutputTokens: number; maxRunCalls?: number | null; allowedTools?: string[]; maxTools?: number }
 // 1 USD per million tokens is exactly 1 microUSD per token, so list prices apply directly.
 export type RoutePricing = Pick<ModelRoute, 'provider'> & Partial<Pick<ModelRoute, 'inputUsdPerMtok' | 'outputUsdPerMtok'>>;
 interface Rates { input: number; output: number }
@@ -21,8 +21,34 @@ export function reservationMicrousd(limits?: Pick<ModelLimits, 'maxRequestBytes'
 export function settlementRates(route: RoutePricing): Rates {
   return explicitRates(route) ?? (route.provider === 'typesafe' ? { input: 0.042, output: 0 } : { input: 0.3, output: 1.2 });
 }
-export interface ModelContext { pool: Pool; purpose: string; claim?: Claim; limits?: ModelLimits; configuration?: ConfigurationSnapshot }
+export interface ModelContext { pool: Pool; purpose: string; claim?: Claim; limits?: ModelLimits; configuration?: ConfigurationSnapshot; callId?: string }
 export interface ModelSettlement { input: number; output: number; model: string; digest: string; cost: number }
+export async function saveModelResponse(context: ModelContext, receipt: Omit<ModelResponseReceipt, 'bodyDigest' | 'receivedAt'>): Promise<void> {
+  if (!context.callId) throw new Error('model_receipt_call_missing');
+  const bodyDigest = createHash('sha256').update(receipt.body).digest('hex');
+  await transaction(context.pool, async connection => {
+    const [call] = await rows<{ project_id: string | null; run_id: string | null; attempt_id: string | null }>(connection,
+      'SELECT project_id, run_id, attempt_id FROM model_calls WHERE id = ? FOR UPDATE', [context.callId!]);
+    if (!call || call.project_id !== (context.claim?.projectId ?? null) || call.run_id !== (context.claim?.runId ?? null)
+      || call.attempt_id !== (context.claim?.attemptId ?? null)) throw new Error('model_receipt_call_mismatch');
+    const [saved] = await rows<{ body_digest: string; complete: number; http_status: number }>(connection,
+      'SELECT body_digest, complete, http_status FROM model_response_receipts WHERE model_call_id = ?', [context.callId!]);
+    if (saved) {
+      if (saved.body_digest !== bodyDigest || Boolean(saved.complete) !== receipt.complete || saved.http_status !== receipt.httpStatus) throw new Error('model_receipt_changed');
+      return;
+    }
+    await execute(connection, `INSERT INTO model_response_receipts(model_call_id, protocol, http_status, request_id, body, body_digest, complete)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, [context.callId!, receipt.protocol, receipt.httpStatus, receipt.requestId, receipt.body, bodyDigest, receipt.complete]);
+  });
+}
+export async function readModelResponse(pool: Pool, callId: string): Promise<ModelResponseReceipt | null> {
+  const [receipt] = await rows<ModelResponseReceipt>(pool, `SELECT protocol, http_status AS httpStatus, request_id AS requestId,
+    body, body_digest AS bodyDigest, complete, DATE_FORMAT(received_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS receivedAt
+    FROM model_response_receipts WHERE model_call_id = ?`, [callId]);
+  if (!receipt) return null;
+  if (createHash('sha256').update(receipt.body).digest('hex') !== receipt.bodyDigest) throw new Error('model_receipt_changed');
+  return { ...receipt, complete: Boolean(receipt.complete) };
+}
 export function reserveCall(context: ModelContext, route: ModelRoute, requestDigest: string): Promise<string> {
   return transaction(context.pool, connection => reserveCallInTransaction(connection, context, route, requestDigest));
 }
@@ -34,8 +60,12 @@ export async function reserveCallInTransaction(connection: PoolConnection, conte
   if (!budget || (budget.max_calls !== null && budget.calls >= budget.max_calls)
     || (budget.limit_microusd !== null && Number(budget.committed_microusd) + reservation > budget.limit_microusd)) throw new Error('model_budget_exhausted');
   if (context.claim && (budget.max_calls !== null || budget.limit_microusd !== null)) {
-    const [count] = await rows<{ n: number }>(connection, 'SELECT COUNT(*) AS n FROM model_calls WHERE run_id = ?', [context.claim.runId]);
-    if (Number(count?.n) >= (context.limits?.maxRunCalls ?? 24)) throw new Error('run_model_call_limit');
+    const configured = context.configuration?.values.runtime.maxRunModelCalls;
+    const runCap = configured === undefined ? context.limits?.maxRunCalls ?? 24 : configured;
+    if (runCap !== null) {
+      const [count] = await rows<{ n: number }>(connection, 'SELECT COUNT(*) AS n FROM model_calls WHERE run_id = ?', [context.claim.runId]);
+      if (Number(count?.n) >= runCap) throw new Error('run_model_call_limit');
+    }
   }
   const id = randomUUID();
   await execute(connection, "UPDATE model_budgets SET committed_microusd = committed_microusd + ?, calls = calls + 1 WHERE id = 'live-pilot'", [reservation]);

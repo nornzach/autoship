@@ -74,8 +74,10 @@ test('configuration API persists scoped CAS, inheritance and immutable history i
     await suite.test('migrations supply the defaults; GET never creates scoped rows', async () => {
       assert.deepEqual(initial.scope, { type: 'system', id: 'global' });
       assert.deepEqual(initial.entries.map(item => item.key), [...configurationKeys]);
-      assert.deepEqual(Object.fromEntries(initial.entries.map(item => [item.key, item.value])), { ...configurationDefaults,
-        'git.intake': { labels: ['autoship'], authors: 'owner', allowedAuthors: [], history: 'since_connection' } });
+      // Migration 016 broadened global git.intake (labels/authors/history) for the general
+      // adapter, so the seeded defaults equal configurationDefaults rather than the original
+      // owner-only/autoship-label intake.
+      assert.deepEqual(Object.fromEntries(initial.entries.map(item => [item.key, item.value])), configurationDefaults);
       assert.equal(globals.length, configurationKeys.length);
       const before = await view(projectId), again = await view(projectId);
       assert.deepEqual(again, before);

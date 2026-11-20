@@ -1,0 +1,56 @@
+# Run separately, on each trusted execution host, only after registration.
+# Never load a control-plane env file into this container.
+name: ${AUTOSHIP_EXECUTOR_PROJECT_NAME:-autoship-executor}
+services:
+  executor:
+    image: autoship-control:${AUTOSHIP_IMAGE_TAG:-executor}
+    build:
+      context: ${SOURCE_ROOT:?set SOURCE_ROOT to the absolute source directory on the Docker host}
+      dockerfile: deploy/Dockerfile
+      target: control
+    command: [node, dist/apps/executor/src/worker.js]
+    restart: unless-stopped
+    init: true
+    user: '1000:1000'
+    group_add: ['${DOCKER_GID:?set the numeric group owning the Docker socket}']
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=64m]
+    # bridge for a reachable remote API; host for same-host loopback on Linux.
+    # This applies to the TRUSTED worker, never the network-none Agent sandboxes.
+    network_mode: ${AUTOSHIP_EXECUTOR_NETWORK_MODE:-bridge}
+    environment:
+      AUTOSHIP_EXECUTOR_ID: ${AUTOSHIP_EXECUTOR_ID:?register an executor in the UI first}
+      AUTOSHIP_EXECUTOR_TOKEN: ${AUTOSHIP_EXECUTOR_TOKEN:?save the one-time executor token first}
+      AUTOSHIP_EXECUTOR_API_URL: ${AUTOSHIP_EXECUTOR_API_URL:?set the API origin reachable from this worker}
+      DOCKER_HOST: unix:///var/run/docker.sock
+      WORKSPACE_ROOT: ${WORKSPACE_ROOT:?set an absolute dedicated workspace directory on the Docker host}
+      SOURCE_ROOT: ${SOURCE_ROOT:?set an absolute source directory on the Docker host}
+      # Native volume: shared bind mounts ignore socket chmod and directory UID checks.
+      AUTOSHIP_BROKER_VOLUME: autoship-broker-sockets
+      AUTOSHIP_BROKER_ROOT: /var/lib/autoship/brokers
+    volumes:
+      - type: bind
+        source: ${DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind: {create_host_path: false}
+      # Sibling containers are created by the HOST daemon, not inside the worker.
+      # The paths must exist on that host and be identical inside the worker.
+      - type: bind
+        source: ${WORKSPACE_ROOT:?set WORKSPACE_ROOT}
+        target: ${WORKSPACE_ROOT:?set WORKSPACE_ROOT}
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SOURCE_ROOT:?set SOURCE_ROOT}/sandbox
+        target: ${SOURCE_ROOT:?set SOURCE_ROOT}/sandbox
+        read_only: true
+        bind: {create_host_path: false}
+      # First mount seeds the volume root from the image (node-owned 0700).
+      - type: volume
+        source: broker-sockets
+        target: /var/lib/autoship/brokers
+    stop_grace_period: 30s
+volumes:
+  broker-sockets:
+    name: autoship-broker-sockets

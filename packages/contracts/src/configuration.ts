@@ -1,3 +1,6 @@
+import type { AgentDefinition } from './agents.js';
+import { agentIdPattern } from './agents.js';
+
 export const configurationKeys = ['runtime', 'git.intake', 'ai.nodes', 'ai.gates', 'workflow'] as const;
 export type ConfigurationKey = typeof configurationKeys[number];
 export type ConfigurationScope = { type: 'system'; id: 'global' } | { type: 'project'; id: string };
@@ -7,6 +10,9 @@ export interface NodeConfiguration { routeId: string | null; prompt: string }
 export interface RuntimeConfiguration {
   intakeConcurrency: number; deliveryConcurrency: number; issueSyncSeconds: number; stageTimeoutSeconds: number;
   allowedModelOrigins: string[];
+  agents?: AgentDefinition[];
+  maxRunModelCalls?: number | null;
+  agentCallLimits?: Partial<Record<'pi' | 'codex' | 'claude-code', number | null>>;
   images: { pilot: string | null; verification: string | null; pi: string | null; codex: string | null; 'claude-code': string | null };
 }
 export interface GitIntakeConfiguration {
@@ -28,6 +34,31 @@ const originalAuditBoundaries = ['before_coding', 'after_verification', 'pull_re
 export const auditBoundaries = [...originalAuditBoundaries, 'before_release'] as const;
 export type AuditBoundary = typeof auditBoundaries[number];
 export const releaseTagPrefixPattern = '^[a-z0-9][a-z0-9-]{0,30}-$';
+
+// Plaintext HTTP never crosses the public internet: loopback, private, link-local,
+// CGNAT (Tailscale), mDNS and single-label container/host names stay on-machine or on-LAN.
+export function isPrivateModelHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.docker.internal')) return true;
+  if (host.includes(':')) return host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd');
+  if (!host.includes('.')) return true;
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
+  const [a, b] = [Number(parts[0]), Number(parts[1])];
+  return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+    || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+}
+export function modelOriginProblem(origin: string): string | null {
+  let url: URL;
+  try { url = new URL(origin); } catch { return 'Origin 无效'; }
+  // Exact origin comparison also rejects empty ?/#, backslashes, normalized dot paths,
+  // trailing slash, credentials and URL-parser whitespace repair.
+  if (origin !== url.origin || url.username || url.password || url.search || url.hash || url.pathname !== '/'
+    || origin.length > 512 || origin.length < 8) return 'Origin 不含路径、凭据、查询或结尾斜线';
+  if (url.protocol === 'https:') return null;
+  if (url.protocol === 'http:' && isPrivateModelHost(url.hostname)) return null;
+  return '公网 Origin 需 HTTPS；本机、私网与容器网络可用 HTTP';
+}
 export interface WorkflowAudit {
   name: string; question: string; routeId: string | null; riskMax: number; repeats: number;
 }
@@ -96,6 +127,19 @@ export const configurationSchemas = {
       intakeConcurrency: { type: 'integer', minimum: 1, maximum: 32 }, deliveryConcurrency: { type: 'integer', minimum: 1, maximum: 8 },
       issueSyncSeconds: { type: 'integer', minimum: 15, maximum: 3600 }, stageTimeoutSeconds: { type: 'integer', minimum: 60, maximum: 1800 },
       allowedModelOrigins: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: { type: 'string', minLength: 8, maxLength: 512 } },
+      maxRunModelCalls: { anyOf: [{ type: 'integer', minimum: 1, maximum: 1024 }, { type: 'null' }] },
+      agentCallLimits: { type: 'object', additionalProperties: false, properties: {
+        pi: { anyOf: [{ type: 'integer', minimum: 1, maximum: 128 }, { type: 'null' }] },
+        codex: { anyOf: [{ type: 'integer', minimum: 1, maximum: 128 }, { type: 'null' }] },
+        'claude-code': { anyOf: [{ type: 'integer', minimum: 1, maximum: 128 }, { type: 'null' }] },
+      } },
+      agents: { type: 'array', maxItems: 20, items: {
+        type: 'object', additionalProperties: false, required: ['id', 'name', 'image', 'tools', 'maxCalls'], properties: {
+          id: { type: 'string', pattern: agentIdPattern }, name: { type: 'string', minLength: 1, maxLength: 80, pattern: '\\S' },
+          image: imageSchema, maxCalls: { anyOf: [{ type: 'integer', minimum: 1, maximum: 128 }, { type: 'null' }] },
+          tools: { type: 'array', minItems: 1, maxItems: 16, uniqueItems: true, items: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' } },
+        },
+      } },
       images: { type: 'object', additionalProperties: false, required: ['pilot', 'verification', 'pi', 'codex', 'claude-code'],
         properties: { pilot: imageSchema, verification: imageSchema, pi: imageSchema, codex: imageSchema, 'claude-code': imageSchema } },
     },

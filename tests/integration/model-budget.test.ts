@@ -5,6 +5,8 @@ import { createDatabase, createMigrationDatabase, execute, rows } from '../../pa
 import { migrate } from '../../packages/store/src/migrate.js';
 import { reserveCall, finishCall } from '../../packages/store/src/model-budget.js';
 import type { ModelRoute } from '../../packages/contracts/src/delivery.js';
+import { configurationDefaults, configurationKeys } from '../../packages/contracts/src/configuration.js';
+import type { ConfigurationSnapshot } from '../../packages/contracts/src/configuration.js';
 import { Store } from '../../packages/store/src/store.js';
 import { DeliveryStore } from '../../packages/store/src/delivery-store.js';
 import type { WorkMessage } from '../../packages/contracts/src/index.js';
@@ -66,6 +68,10 @@ test('paid model reservations serialize, settle once, retain unknown cost and fe
     const unlimitedCall = await reserveCall(cappedRun, route, 'f'.repeat(64));
     await finishCall(cappedRun, unlimitedCall, settled, null);
     await execute(pool, "UPDATE model_budgets SET max_calls = 10, limit_microusd = 150000 WHERE id = 'live-pilot'");
+    const snapshot: ConfigurationSnapshot = { values: { ...configurationDefaults, runtime: { ...configurationDefaults.runtime, maxRunModelCalls: null } },
+      revisions: Object.fromEntries(configurationKeys.map(key => [key, { source: 'system', revision: 1 }])) as ConfigurationSnapshot['revisions'], digest: 'test' };
+    const uncapped = await reserveCall({ ...cappedRun, configuration: snapshot }, route, '9'.repeat(64));
+    await finishCall({ ...cappedRun, configuration: snapshot }, uncapped, settled, null);
     await delivery.stop(retry, 'run_model_call_limit', false, true);
     await execute(pool, 'UPDATE work_items SET next_attempt_at = UTC_TIMESTAMP(6) WHERE id = ?', [retry.workItemId]);
     await delivery.awaken(projectId);

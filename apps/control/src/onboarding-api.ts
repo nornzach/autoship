@@ -25,11 +25,9 @@ export function onboardingApi(app: FastifyInstance, store: Store): void {
   const projectParams = { type: 'object', additionalProperties: false, required: ['projectId'], properties: { projectId: uuidSchema } } as const;
   app.get('/api/onboarding', async () => {
     const options = await onboardingOptions(store.pool);
-    const active = await rows(store.pool, `SELECT instance_id FROM service_heartbeats WHERE service = 'supervisor'
-      AND queue_prefix = ? AND last_seen_at > DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 45 SECOND) LIMIT 1`, [process.env.QUEUE_PREFIX ?? 'autoship-dev']);
     const executorList = await executors.list();
     return { ...options, executors: executorList,
-      executor: { online: active.length > 0, name: process.env.EXECUTOR_NAME ?? 'AutoShip 执行服务器' } };
+      executor: { online: executorList.some(item => item.id === 'primary' && item.online), name: process.env.EXECUTOR_NAME ?? 'AutoShip 内置执行器' } };
   });
   app.post<{ Body: RepositoryInspectionInput }>('/api/repositories/inspect', { schema: { body: repositoryInspectionSchema } },
     async request => inspectRepository(store.pool, request.body));

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { Pool } from 'mysql2/promise';
 import type { ModelRoute } from '../packages/contracts/src/delivery.js';
 import { modelBroker } from '../packages/delivery/src/model-broker.js';
@@ -38,6 +39,44 @@ test('closing the broker aborts upstream work and waits for settlement', { timeo
     assert.equal(settled, true);
     await finished;
   } finally { settle(); controller.abort(); await broker.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('volume mode enforces socket permissions, per-attempt isolation and cleanup', { timeout: 5000 }, async () => {
+  const root = await mkdtemp('/tmp/autoship-br-');
+  const directory = await mkdtemp(`${tmpdir()}/autoship-broker-job-`);
+  process.env.AUTOSHIP_BROKER_VOLUME = 'test-broker-volume';
+  process.env.AUTOSHIP_BROKER_ROOT = root;
+  try {
+    const broker = await modelBroker(directory, route, { pool: {} as Pool, purpose: 'test' }, new AbortController().signal);
+    const entries = await readdir(root);
+    assert.equal(entries.length, 1);
+    const sessionId = entries[0]!;
+    assert.equal(broker.mount, `type=volume,src=test-broker-volume,dst=/broker,volume-subpath=${sessionId},readonly`);
+    const socket = await lstat(path.join(root, sessionId, 'model.sock'));
+    assert.equal(socket.mode & 0o777, 0o600);
+    await broker.close();
+    assert.deepEqual(await readdir(root), []);
+  } finally {
+    delete process.env.AUTOSHIP_BROKER_VOLUME; delete process.env.AUTOSHIP_BROKER_ROOT;
+    await rm(root, { recursive: true, force: true }); await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('broker storage configuration fails closed', { timeout: 5000 }, async () => {
+  const directory = await mkdtemp(`${tmpdir()}/autoship-broker-invalid-`);
+  const root = await mkdtemp(`${tmpdir()}/autoship-broker-unsafe-`);
+  const context = { pool: {} as Pool, purpose: 'test' };
+  try {
+    process.env.AUTOSHIP_BROKER_VOLUME = 'test-broker-volume';
+    await assert.rejects(modelBroker(directory, route, context, new AbortController().signal), /model_broker_storage_invalid/);
+    process.env.AUTOSHIP_BROKER_ROOT = root;
+    await chmod(root, 0o755);
+    await assert.rejects(modelBroker(directory, route, context, new AbortController().signal), /model_broker_directory_unsafe/);
+    assert.deepEqual(await readdir(root), []);
+  } finally {
+    delete process.env.AUTOSHIP_BROKER_VOLUME; delete process.env.AUTOSHIP_BROKER_ROOT;
+    await rm(root, { recursive: true, force: true }); await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('client disconnect cancels upstream work without closing the broker', { timeout: 5000 }, async () => {

@@ -7,7 +7,8 @@ import type { ClosedPullRequest, DeliveryData, ExecutionConfig, FollowupKind, Wo
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
 import type { AuditBoundary } from '../../contracts/src/configuration.js';
 import { releaseTagPrefixPattern } from '../../contracts/src/configuration.js';
-import { isEditablePath, isRepositorySourcePath, matchesAny, usesRepositoryScope } from '../../contracts/src/profile.js';
+import { isEditablePath, verificationPolicy } from '../../contracts/src/profile.js';
+import { browserVerificationValid } from './browser-verification.js';
 import type { Claim } from '../../store/src/store.js';
 import type { DeliveryStore } from '../../store/src/delivery-store.js';
 import { rows } from '../../store/src/db.js';
@@ -17,6 +18,7 @@ import { digest } from './models.js';
 import { validatePilotEdits } from './source-policy.js';
 import { generalPlanEvidencePolicy } from '../../core/src/pilot-policy.js';
 import { treeWithReplacements } from './git-tree.js';
+import { checkoutRepositorySnapshot } from './repository-source.js';
 type CheckRun = Awaited<ReturnType<Octokit['checks']['listForRef']>>['data']['check_runs'][number];
 type PullRequest = Awaited<ReturnType<Octokit['pulls']['get']>>['data'];
 type Comment = Awaited<ReturnType<Octokit['issues']['listComments']>>['data'][number];
@@ -75,7 +77,7 @@ function assertWorkflowAudits(data: DeliveryData, boundary: AuditBoundary) {
 }
 
 export type GitHubDeliveryStore = Pick<DeliveryStore, 'pool' | 'action' | 'confirmAction' | 'followupAction' | 'confirmFollowup'
-  | 'beginPullRequestReviewAction' | 'markPullRequestReviewActionUnknown' | 'confirmPullRequestReviewAction'>;
+  | 'beginPullRequestReviewAction' | 'markPullRequestReviewActionUnknown' | 'confirmPullRequestReviewAction' | 'registerPullSource'>;
 
 async function readOrMissing<Receipt>(request: Promise<{ data: Receipt }>): Promise<Receipt | null> {
   try { return (await request).data; }
@@ -103,14 +105,14 @@ function pullRequestReviewBody(review: NonNullable<DeliveryData['prReview']>, ma
 
 export class GitHubAdapter {
   private actorId: Promise<number> | undefined;
-  constructor(readonly api: Octokit, private readonly binding?: { repository: string; credentialId: string }) {}
+  constructor(readonly api: Octokit, private readonly binding?: { repository: string; credentialId: string }, private readonly pool?: Pool) {}
   static async create(pool: Pool, config?: Pick<ExecutionConfig, 'repository' | 'githubCredentialId'>) {
     // Historical grants predate project credentials and retain their migrated binding.
     const credentialId = config?.githubCredentialId ?? 'LEGACY_GITHUB_TOKEN';
     const token = (await readCredential(pool, credentialId, 'github')).trim();
     if (!token) throw new Error('github_credential_missing');
     return new GitHubAdapter(new Octokit({ auth: token, request: { timeout: 20000 }, log: { debug() {}, info() {}, warn() {}, error() {} } }),
-      config?.githubCredentialId ? { repository: config.repository, credentialId } : undefined);
+      config?.githubCredentialId ? { repository: config.repository, credentialId } : undefined, pool);
   }
   target(config: ExecutionConfig) {
     const allowed = this.binding ? this.binding.repository === config.repository && this.binding.credentialId === config.githubCredentialId
@@ -132,7 +134,7 @@ export class GitHubAdapter {
     if (profile.visibility === 'private' ? !repo.data.private : repo.data.private) throw new Error('repository_visibility_changed');
     if (repo.data.full_name !== config.repository) throw new Error('repository_profile_changed');
   }
-  async snapshot(config: ExecutionConfig, profile?: RepositoryProfile | null, revision?: string) {
+  async snapshot(config: ExecutionConfig, profile?: RepositoryProfile | null, revision?: string, signal = AbortSignal.timeout(300000)) {
     if (profile?.adapter !== 'general') {
       if (revision) throw new Error('repository_profile_changed');
       await this.assertPrivate(config);
@@ -155,32 +157,8 @@ export class GitHubAdapter {
     const target = this.target(config);
     if (revision !== undefined && !/^[a-f0-9]{40}$/.test(revision)) throw new Error('repository_revision_invalid');
     const baseSha = revision ?? (await this.api.git.getRef({ ...target, ref: `heads/${config.baseBranch}` })).data.object.sha;
-    const commit = await this.api.git.getCommit({ ...target, commit_sha: baseSha });
-    const tree = await this.api.git.getTree({ ...target, tree_sha: commit.data.tree.sha, recursive: '1' });
-    if (tree.data.truncated) throw new Error('repository_tree_truncated');
-    const automatic = usesRepositoryScope(profile);
-    const files: Record<string, string> = Object.create(null), blobShas: Record<string, string> = Object.create(null);
-    let selectedCount = 0;
-    let totalBytes = 0;
-    for (const item of tree.data.tree) {
-      if (!item.path || item.type !== 'blob') continue;
-      if (!matchesAny(item.path, profile.snapshot.include) || matchesAny(item.path, profile.snapshot.exclude)) continue;
-      if (automatic && (!isRepositorySourcePath(item.path) || item.mode !== '100644')) continue;
-      if (item.mode !== '100644' || !item.sha) throw new Error('unsafe_repository_file');
-      if ((item.size ?? Infinity) > profile.snapshot.maxFileBytes) throw new Error('repository_file_too_large');
-      if (++selectedCount > profile.snapshot.maxFiles) throw new Error('repository_too_many_files');
-      const blob = await this.api.git.getBlob({ ...target, file_sha: item.sha });
-      const raw = Buffer.from(blob.data.content, 'base64');
-      const content = raw.toString('utf8');
-      if (automatic && (blob.data.encoding !== 'base64' || raw.length !== item.size)) throw new Error('unsafe_repository_file');
-      if (automatic && (raw.includes(0) || !Buffer.from(content).equals(raw))) continue;
-      const bytes = Buffer.byteLength(content);
-      if (bytes > profile.snapshot.maxFileBytes || totalBytes + bytes > profile.snapshot.maxTotalBytes) throw new Error('repository_snapshot_too_large');
-      files[item.path] = content; blobShas[item.path] = item.sha; totalBytes += bytes;
-    }
-    if (!Object.keys(files).length) throw new Error('repository_snapshot_empty');
-    return { baseSha, baseTree: commit.data.tree.sha, files, blobShas,
-      meta: { files: Object.keys(files).length, totalBytes, digest: digest(Object.keys(files).sort().map(path => [path, blobShas[path]])) } };
+    if (!this.pool) throw new Error('repository_store_not_configured');
+    return checkoutRepositorySnapshot(this.pool, this.binding?.credentialId ?? 'LEGACY_GITHUB_TOKEN', config.repository, baseSha, config.projectId, signal);
   }
   async assertSourceFresh(config: ExecutionConfig, claim: Claim, store: GitHubDeliveryStore, allowClosed = false): Promise<void> {
     const [source] = await rows<{ issue_number: number; source_digest: string }>(store.pool,
@@ -216,10 +194,31 @@ export class GitHubAdapter {
   async pullRequestReviewInput(config: ExecutionConfig, claim: Claim, store: Pick<GitHubDeliveryStore, 'pool'>,
     profile?: RepositoryProfile | null): Promise<PullRequestReviewInput> {
     const source = await this.pullRequestIntakeInput(config, claim, store, profile);
+    const { headSha, baseSha } = source.pullRequest;
+    const { files, checks } = await this.reviewDiffAndChecks(config, source.pullNumber, headSha);
+    await this.assertPullRequestReviewFresh(config, source.pullNumber, headSha, baseSha, source.sourceDigest, source.url);
+    return { ...source, files, checks };
+  }
+  async publishedPullRequestReviewInput(config: ExecutionConfig,
+    published: { pullNumber: number; prUrl: string; headSha: string; baseSha: string }, profile: RepositoryProfile): Promise<PullRequestReviewInput> {
+    await this.assertProfile(config, profile);
+    const { data: pull } = await this.api.pulls.get({ ...this.target(config), pull_number: published.pullNumber });
+    if (pull.number !== published.pullNumber || pull.html_url !== published.prUrl || pull.state !== 'open'
+      || pull.base.repo?.full_name !== config.repository || pull.base.ref !== config.baseBranch
+      || pull.head.sha !== published.headSha || pull.base.sha !== published.baseSha) throw new Error('pr_review_revision_changed');
+    if (Buffer.byteLength(pull.title) > 512 || Buffer.byteLength(pull.body ?? '') > 8192) throw new Error('pr_review_input_too_large');
+    const source = { pullNumber: pull.number, url: pull.html_url,
+      sourceDigest: pullRequestDigest({ title: pull.title, body: pull.body, headSha: pull.head.sha, baseSha: pull.base.sha }),
+      draft: pull.draft === true,
+      pullRequest: { title: pull.title, body: pull.body?.trim() || '', baseBranch: pull.base.ref, baseSha: pull.base.sha, headSha: pull.head.sha } };
+    const { files, checks } = await this.reviewDiffAndChecks(config, source.pullNumber, source.pullRequest.headSha);
+    await this.assertPullRequestReviewFresh(config, source.pullNumber, source.pullRequest.headSha, source.pullRequest.baseSha, source.sourceDigest, source.url);
+    return { ...source, files, checks };
+  }
+  private async reviewDiffAndChecks(config: ExecutionConfig, pullNumber: number, headSha: string) {
     const listed: Awaited<ReturnType<Octokit['pulls']['listFiles']>>['data'] = [];
     const target = this.target(config);
-    for await (const page of this.api.paginate.iterator(this.api.pulls.listFiles, { ...target, pull_number: source.pullNumber, per_page: 100 })) {
-      if (listed.length + page.data.length > 100) throw new Error('pr_review_diff_too_large');
+    for await (const page of this.api.paginate.iterator(this.api.pulls.listFiles, { ...target, pull_number: pullNumber, per_page: 100 })) {
       listed.push(...page.data);
     }
     if (!listed.length) throw new Error('pr_review_diff_too_large');
@@ -232,13 +231,11 @@ export class GitHubAdapter {
       return { path: file.filename, patch: file.patch };
     });
     if (diffBytes > 32768) throw new Error('pr_review_diff_too_large');
-    const { headSha, baseSha } = source.pullRequest;
     const checkRuns = await this.api.paginate(this.api.checks.listForRef, { ...target, ref: headSha, per_page: 100 });
     const checks = checkRuns.filter(check => check.head_sha === headSha).slice(0, 100).map(check => ({
       name: check.name, status: check.status, conclusion: check.conclusion,
     }));
-    await this.assertPullRequestReviewFresh(config, source.pullNumber, headSha, baseSha, source.sourceDigest, source.url);
-    return { ...source, files, checks };
+    return { files, checks };
   }
   async assertPullRequestReviewFresh(config: ExecutionConfig, pullNumber: number, headSha: string, baseSha: string, sourceDigest: string,
     url?: string): Promise<void> {
@@ -321,6 +318,7 @@ export class GitHubAdapter {
   }
   private assertFrozen(config: ExecutionConfig, data: DeliveryData, claim: Pick<Claim, 'projectId'>): void {
     if (config.projectId !== claim.projectId) throw new Error('project_changed');
+    if (!browserVerificationValid(data)) throw new Error('browser_verification_missing');
     if (data.profile?.adapter === 'general' && (!data.profileDigest || digest(data.profile) !== data.profileDigest
       || data.profile.repository !== config.repository || data.profile.baseBranch !== config.baseBranch)) throw new Error('profile_changed');
   }
@@ -332,6 +330,7 @@ export class GitHubAdapter {
     // Keep the existing digest format: historical grants are immutable.
     return digest({ config, profileDigest: data.profileDigest ?? null, baseSha: data.baseSha, artifactDigest: data.artifactDigest,
       acceptanceDigest: data.acceptance?.digest ?? null, verification: data.verification,
+      ...(data.repositoryArtifact ? { repositoryArtifact: data.repositoryArtifact, repositoryFileModes: data.repositoryFileModes } : {}),
       ...(config.mode === 'live' && data.configuration?.values.workflow ? { workflow: data.configuration.digest,
         audits: decisionDigest([data.workflowAudits?.before_coding ?? [], data.workflowAudits?.after_verification ?? []]) } : {}),
       ...(config.mode === 'live' ? { decisions: [data.decision, data.planDecision, data.reviewDecision], harness: data.harness } : {}),
@@ -420,6 +419,23 @@ export class GitHubAdapter {
     await store.registerExternalPull(claim, { ...data, grantDigest });
     return { ...data, grantDigest };
   }
+  private async completeTree(target: { owner: string; repo: string }, sha: string) {
+    const { data } = await this.api.git.getTree({ ...target, tree_sha: sha, recursive: '1' });
+    if (!data.truncated) return data.tree;
+    const entries: typeof data.tree = [], pending = [{ sha, prefix: '' }];
+    while (pending.length) {
+      const next = pending.pop()!;
+      const { data: subtree } = await this.api.git.getTree({ ...target, tree_sha: next.sha });
+      if (subtree.truncated) throw new Error('repository_tree_truncated');
+      for (const entry of subtree.tree) {
+        if (!entry.path || !entry.sha || entry.path.includes('/')) throw new Error('repository_tree_invalid');
+        const name = next.prefix + entry.path;
+        entries.push({ ...entry, path: name });
+        if (entry.type === 'tree') pending.push({ sha: entry.sha, prefix: `${name}/` });
+      }
+    }
+    return entries;
+  }
   async externalPullEdits(config: ExecutionConfig, data: NonNullable<DeliveryData['externalPull']> & { previewBaseSha?: string }, profile: RepositoryProfile,
     base: { baseTree: string; files: Record<string, string>; blobShas: Record<string, string> },
     candidate: { baseTree: string; files: Record<string, string>; blobShas: Record<string, string> }, reviewedPaths: string[]) {
@@ -434,28 +450,25 @@ export class GitHubAdapter {
       if (ancestor.data.status !== 'ahead' || ancestor.data.merge_base_commit.sha !== data.previewBaseSha) throw new Error('pr_merge_conflict');
       beforeTree = oldBase.data.tree.sha;
     }
-    const [before, after] = await Promise.all([beforeTree, candidate.baseTree].map(tree_sha => this.api.git.getTree({ ...target, tree_sha, recursive: '1' })));
-    if (!before || !after || before.data.truncated || after.data.truncated) throw new Error('repository_tree_truncated');
-    const entries = (tree: typeof before.data.tree) => new Map(tree.filter(entry => entry.type !== 'tree').map(entry => [entry.path, entry]));
-    const oldEntries = entries(before.data.tree), newEntries = entries(after.data.tree);
+    const before = await this.completeTree(target, beforeTree), after = await this.completeTree(target, candidate.baseTree);
+    const entries = (tree: typeof before) => new Map(tree.filter(entry => entry.type !== 'tree').map(entry => [entry.path, entry]));
+    const oldEntries = entries(before), newEntries = entries(after);
     const paths = [...new Set([...oldEntries.keys(), ...newEntries.keys()])].sort();
     const edits = paths.flatMap(path => {
       const oldEntry = oldEntries.get(path), newEntry = newEntries.get(path);
       if (oldEntry?.sha === newEntry?.sha && oldEntry?.mode === newEntry?.mode && oldEntry?.type === newEntry?.type) return [];
-      if (!path || !isEditablePath(path, profile) || oldEntry?.mode !== '100644' || newEntry?.mode !== '100644'
-        || oldEntry.type !== 'blob' || newEntry.type !== 'blob' || !Object.hasOwn(base.files, path) || !Object.hasOwn(candidate.files, path)
-        || Buffer.byteLength(candidate.files[path]!) > profile.scope.maxFileBytes) throw new Error('pr_merge_scope_denied');
+      if (!path || !isEditablePath(path, profile) || !['100644', '100755'].includes(oldEntry?.mode ?? '') || newEntry?.mode !== oldEntry?.mode
+        || oldEntry?.type !== 'blob' || newEntry?.type !== 'blob' || !Object.hasOwn(base.files, path) || !Object.hasOwn(candidate.files, path)) throw new Error('pr_merge_scope_denied');
       if (base.blobShas[path] !== oldEntry.sha) throw new Error('pr_merge_conflict');
       if (candidate.blobShas[path] !== newEntry.sha) throw new Error('pr_merge_tree_changed');
       return [{ path, content: candidate.files[path]! }];
     });
-    if (!edits.length || edits.length > profile.scope.maxFiles) throw new Error('pr_merge_scope_denied');
+    if (!edits.length) throw new Error('pr_merge_scope_denied');
     if (JSON.stringify(edits.map(edit => edit.path)) !== JSON.stringify([...reviewedPaths].sort())) throw new Error('pr_review_revision_changed');
     if (!data.previewBaseSha) return { edits, previewTree: candidate.baseTree };
-    const { data: current } = await this.api.git.getTree({ ...target, tree_sha: base.baseTree, recursive: '1' });
-    if (current.truncated || current.tree.length > 10000) throw new Error('repository_tree_truncated');
+    const current = await this.completeTree(target, base.baseTree);
     const replacements = new Map(edits.map(edit => [edit.path, candidate.blobShas[edit.path]!]));
-    return { edits, previewTree: treeWithReplacements(current.tree, base.baseTree, replacements) };
+    return { edits, previewTree: treeWithReplacements(current, base.baseTree, replacements) };
   }
   private async assertWriteProfile(config: ExecutionConfig, data: DeliveryData): Promise<void> {
     if (data.profile?.adapter === 'general') await this.assertProfile(config, data.profile); else await this.assertPrivate(config);
@@ -519,15 +532,15 @@ export class GitHubAdapter {
     if (general) {
       if (!data.profileDigest || digest(profile) !== data.profileDigest) throw new Error('profile_changed');
       if (!data.acceptance || digest(data.acceptance.content) !== data.acceptance.digest) throw new Error('acceptance_changed');
-      if (data.edits.length > profile!.scope.maxFiles) throw new Error('edit_scope_exceeded');
-      for (const edit of data.edits) if (!isEditablePath(edit.path, profile!) || edit.content.length > profile!.scope.maxFileBytes) throw new Error('edit_outside_approved_scope');
+      for (const edit of data.edits) if (!isEditablePath(edit.path, profile!)
+        || data.repositoryArtifact && !['100644', '100755'].includes(data.repositoryFileModes?.[edit.path] ?? '')) throw new Error('edit_outside_approved_scope');
     } else validatePilotEdits(data.edits, data.fixture!);
     if (digest(data.edits) !== data.artifactDigest) throw new Error('artifact_changed');
     if (config.mode === 'live' && (!data.decision || !data.planDecision || data.harness?.agent !== config.agentId)) throw new Error('live_gates_missing');
     if (config.mode === 'live' && !data.reviewDecision) {
       const verification = data.verification;
       if (!general || !data.plannedPaths?.length || data.edits.some(edit => !data.plannedPaths!.includes(edit.path))
-        || !data.acceptance?.tests?.length || verification.policy !== 'go_test_events_v1' || !verification.baselineFailed
+        || !data.acceptance?.tests?.length || verification.policy !== verificationPolicy(profile!) || !verification.baselineFailed
         || verification.image !== profile.verification.image || !verification.policyDigest || !verification.regressionDigest
         || verification.outputDigests?.length !== verification.runs || verification.testReceipts?.length !== verification.runs) throw new Error('verification_gate_denied');
       if (data.planDecision?.policy === generalPlanEvidencePolicy && (data.planDecision.baseSha !== data.baseSha
@@ -570,6 +583,9 @@ export class GitHubAdapter {
       else if (pr.state !== 'open') throw new Error('pr_head_or_state_changed');
       signal.throwIfAborted();
       await store.confirmAction(claim, pr.number, pr.html_url);
+      await store.registerPullSource(claim, { repository: config.repository, pullNumber: pr.number,
+        sourceDigest: pullRequestDigest({ title: pr.title, body: pr.body, headSha: pr.head.sha, baseSha: pr.base.sha }),
+        headSha: pr.head.sha, baseSha: pr.base.sha, prUrl: pr.html_url });
       return result;
     };
     // Reconcile completed external work before mutable source/base/profile
@@ -586,7 +602,7 @@ export class GitHubAdapter {
       await this.assertWriteProfile(config, data);
       await this.assertBaseFresh(config, data);
       await this.assertSourceFresh(config, claim, store);
-      if (general && (data.verification?.policy !== 'go_test_events_v1' || !data.acceptance?.tests?.length)) throw new Error('verification_contract_changed');
+      if (general && (data.verification?.policy !== verificationPolicy(profile!) || !data.acceptance?.tests?.length)) throw new Error('verification_contract_changed');
       signal.throwIfAborted();
       await store.action(claim, grantDigest, branch, headSha ?? undefined);
       signal.throwIfAborted();
@@ -594,7 +610,7 @@ export class GitHubAdapter {
     if (!headSha) {
       await authorize();
       const tree = await this.api.git.createTree({ ...target, base_tree: data.baseTree,
-        tree: data.edits.map(edit => ({ path: edit.path, mode: '100644' as const, type: 'blob' as const, content: edit.content })) });
+        tree: data.edits.map(edit => ({ path: edit.path, mode: data.repositoryFileModes?.[edit.path] ?? '100644', type: 'blob' as const, content: edit.content })) });
       const subject = general ? (data.prTitle ?? 'Automated fix').slice(0, 120) : `fix: ${data.fixture} acceptance case`;
       await authorize();
       const commit = await this.api.git.createCommit({ ...target, tree: tree.data.sha, parents: [data.baseSha],
@@ -613,7 +629,7 @@ export class GitHubAdapter {
     {
       const [source] = await rows<{ issue_number: number }>(store.pool, 'SELECT issue_number FROM github_sources WHERE project_id = ? AND run_id = ?', [claim.projectId, claim.runId]);
       const title = general ? `[autoship] ${(data.prTitle ?? 'Automated fix').slice(0, 120)}` : `[autoship ${config.mode}] Fix ${data.fixture} acceptance case`;
-      const agentLabel = config.agentId === 'codex' ? 'Codex CLI' : config.agentId === 'claude-code' ? 'Claude Code' : 'pi CLI';
+      const agentLabel = config.agentId === 'codex' ? 'Codex CLI' : config.agentId === 'claude-code' ? 'Claude Code' : config.agentId === 'pi' ? 'pi CLI' : config.agentId;
       const semanticExceptions = [data.planDecision?.operatorException ? 'plan' : null, data.reviewDecision?.operatorException ? 'review' : null].filter(Boolean);
       const exceptionNotice = semanticExceptions.length ? `\n- Human-authorized semantic exceptions: ${semanticExceptions.join(', ')}. Original model judgments were retained; hard checks were not bypassed.` : '';
       const partial = data.requirementDecision?.outcome === 'compatible_subset';

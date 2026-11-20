@@ -2,16 +2,15 @@ import { posix } from 'node:path';
 import type { Pool } from 'mysql2/promise';
 import { Octokit } from '@octokit/rest';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
-import { isEditablePath, isRepositorySourcePath, matchesAny, usesRepositoryScope, validateProfile, withRepositoryScope } from '../../contracts/src/profile.js';
+import { isEditablePath, isRepositorySourcePath, usesRepositoryScope, validateProfile, withRepositoryScope } from '../../contracts/src/profile.js';
 import { repositoryNamePattern } from '../../contracts/src/onboarding.js';
 import type { RepositoryInspection, RepositoryInspectionInput, RepositoryToolchain } from '../../contracts/src/onboarding.js';
 import { DomainError } from '../../core/src/invariants.js';
 import { readCredential } from '../../store/src/credentials.js';
-import { onboardingDigest, onboardingOptions } from '../../store/src/onboarding-store.js';
+import { onboardingOptions } from '../../store/src/onboarding-store.js';
+import { checkoutRepositorySnapshot } from './repository-source.js';
 
-const limits = { maxFiles: 2000, maxFileBytes: 8388608, maxTotalBytes: 33554432 };
-const includes = ['**/*.go', 'go.mod', 'go.sum', '**/README*', '**/web/**', '**/data/**', '**/assets/**', '**/testdata/**'];
-const excludes = ['.git/**', '.github/**', '**/node_modules/**', '**/vendor/**'];
+const modelContextMaxBytes = 262144;
 const manifests: Record<RepositoryToolchain, RegExp> = {
   go: /^(go\.mod|go\.work)$/,
   node: /^package\.json$/,
@@ -23,30 +22,34 @@ const manifests: Record<RepositoryToolchain, RegExp> = {
   php: /^composer\.json$/,
 };
 const githubFetch: typeof fetch = (url, init) => fetch(url, { ...init, redirect: 'error' });
-interface TreeFile { path: string; bytes: number; sha: string; mode: string }
+interface TreeFile { path: string; bytes: number; sha: string; mode: '100644' | '100755' | '120000' | '160000' }
 interface RepositoryTree {
   api: Octokit; target: { owner: string; repo: string }; repository: string; baseBranch: string;
   visibility: 'private' | 'public'; baseSha: string; baseTree: string; files: TreeFile[]; account: { login: string };
 }
 const safePath = (path: string) => path.length <= 200 && /^[A-Za-z0-9_./-]+$/.test(path)
   && !path.startsWith('/') && !path.includes('..') && !path.split('/').some(part => !part || part === '.');
-const excluded = (path: string) => /(^|\/)(\.git|\.github|node_modules|vendor)(\/|$)/.test(path);
-function editable(path: string): boolean {
-  return safePath(path) && !excluded(path) && path.endsWith('.go')
+const regularFile = (file: TreeFile) => file.mode === '100644' || file.mode === '100755';
+// These heuristics only identify the supported toolchain and suggest model
+// context/acceptance packages. They never select the files in the checkout.
+const summaryPath = (path: string) => safePath(path) && isRepositorySourcePath(path)
+  && !/(^|\/)(\.github|node_modules|vendor)(\/|$)/.test(path);
+function goSource(path: string): boolean {
+  return summaryPath(path) && path.endsWith('.go')
     && !/(^|\/)(tests?|testdata)(\/|$)/.test(path) && !path.endsWith('_test.go');
 }
 function repositoryToolchains(files: readonly TreeFile[]) {
   const evidence = new Map<RepositoryToolchain, string[]>();
   let goModules = 0, rootGoModule = false, goWorkspace = false;
   for (const { path, mode } of files) {
-    if (!safePath(path) || excluded(path)) continue;
+    if (!summaryPath(path) || mode === '160000') continue;
     const name = posix.basename(path);
     for (const kind of Object.keys(manifests) as RepositoryToolchain[]) {
       if (!manifests[kind].test(name)) continue;
       const paths = evidence.get(kind) ?? [];
       paths.push(path);
       evidence.set(kind, paths);
-      if (name === 'go.mod') { goModules++; if (path === 'go.mod' && mode === '100644') rootGoModule = true; }
+      if (name === 'go.mod') { goModules++; if (path === 'go.mod' && (mode === '100644' || mode === '100755')) rootGoModule = true; }
       if (name === 'go.work') goWorkspace = true;
     }
   }
@@ -95,49 +98,70 @@ async function repositoryTree(pool: Pool, input: RepositoryInspectionInput, sign
   const ref = await readGitHub(() => api.git.getRef({ ...target, ref: `heads/${baseBranch}`, request }), 'repository_branch_not_found');
   if (ref.data.object.type !== 'commit' || !/^[a-f0-9]{40}$/.test(ref.data.object.sha)) throw new DomainError('repository_profile_changed', 409);
   const commit = await readGitHub(() => api.git.getCommit({ ...target, commit_sha: ref.data.object.sha, request }));
+  if (!/^[a-f0-9]{40}$/.test(commit.data.tree.sha)) throw new DomainError('repository_profile_changed', 409);
   const tree = await readGitHub(() => api.git.getTree({ ...target, tree_sha: commit.data.tree.sha, recursive: '1', request }));
-  if (tree.data.truncated) throw new DomainError('repository_tree_truncated', 422);
-  if (tree.data.tree.length > 4000) throw new DomainError('repository_too_large', 422);
   const files: TreeFile[] = [];
-  for (const item of tree.data.tree) {
-    if (item.type === 'tree') continue;
-    if (!item.path || !item.sha || !item.mode || item.type !== 'blob') throw new DomainError('unsafe_repository_file', 422);
-    const bytes = item.size;
-    if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0) throw new DomainError('unsafe_repository_file', 422);
-    files.push({ path: item.path, bytes, sha: item.sha, mode: item.mode });
+  const pending: { sha: string; prefix: string }[] = [];
+  const collect = (items: typeof tree.data.tree, prefix: string, descend: boolean) => {
+    for (const item of items) {
+      if (!item.path || !item.sha || !/^[a-f0-9]{40}$/.test(item.sha)
+        || !isRepositorySourcePath(item.path) || (descend && item.path.includes('/'))) throw new DomainError('unsafe_repository_file', 422);
+      const path = prefix + item.path;
+      if (!isRepositorySourcePath(path)) throw new DomainError('unsafe_repository_file', 422);
+      if (item.type === 'tree') {
+        if (item.mode !== '040000') throw new DomainError('unsafe_repository_file', 422);
+        if (descend) pending.push({ sha: item.sha, prefix: `${path}/` });
+      } else if (item.type === 'commit' && item.mode === '160000') {
+        // A gitlink is metadata for the exact submodule checkout, not a blob.
+        files.push({ path, bytes: 0, sha: item.sha, mode: item.mode });
+      } else {
+        if (item.type !== 'blob' || (item.mode !== '100644' && item.mode !== '100755' && item.mode !== '120000')) {
+          throw new DomainError('unsafe_repository_file', 422);
+        }
+        const bytes = item.size;
+        if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0) throw new DomainError('unsafe_repository_file', 422);
+        files.push({ path, bytes, sha: item.sha, mode: item.mode });
+      }
+    }
+  };
+  if (!tree.data.truncated) collect(tree.data.tree, '', false);
+  else {
+    // Discard the partial recursive response and enumerate every subtree at the
+    // frozen commit. The queue has no repository/file-count cutoff.
+    pending.push({ sha: commit.data.tree.sha, prefix: '' });
+    while (pending.length) {
+      signal.throwIfAborted();
+      const { sha, prefix } = pending.pop()!;
+      const subtree = await readGitHub(() => api.git.getTree({ ...target, tree_sha: sha, request }));
+      // A non-recursive read must be complete; never use a partial API response
+      // as evidence of a complete tree or classify it as a repository size limit.
+      if (subtree.data.truncated) throw new DomainError('github_read_unavailable', 503);
+      collect(subtree.data.tree, prefix, true);
+    }
   }
-  if (files.length > limits.maxFiles) throw new DomainError('repository_too_many_files', 422);
   return { api, target, repository: repository.data.full_name, baseBranch, visibility: repository.data.private ? 'private' : 'public',
     baseSha: ref.data.object.sha, baseTree: commit.data.tree.sha, files: files.sort((a, b) => a.path.localeCompare(b.path)), account: { login: account.data.login } };
 }
-function snapshotSelection(tree: RepositoryTree, profile: RepositoryProfile): TreeFile[] {
-  const automatic = usesRepositoryScope(profile);
-  const selected = tree.files.filter(file => matchesAny(file.path, profile.snapshot.include) && !matchesAny(file.path, profile.snapshot.exclude)
-    && (!automatic || isRepositorySourcePath(file.path) && file.mode === '100644'));
-  if (selected.length > Math.min(limits.maxFiles, profile.snapshot.maxFiles)) throw new DomainError('repository_too_many_files', 422);
-  let total = 0;
-  for (const file of selected) {
-    if (!safePath(file.path) || excluded(file.path) || file.mode !== '100644' || !/^[a-f0-9]{40}$/.test(file.sha)) throw new DomainError('unsafe_repository_file', 422);
-    if (file.bytes > Math.min(limits.maxFileBytes, profile.snapshot.maxFileBytes)) throw new DomainError('repository_file_too_large', 422);
-    total += file.bytes;
+function snapshotSelection(tree: RepositoryTree): TreeFile[] {
+  // Profile patterns and model-context budgets do not define the workspace.
+  for (const file of tree.files) {
+    if (!isRepositorySourcePath(file.path) || !['100644', '100755', '120000', '160000'].includes(file.mode)
+      || !/^[a-f0-9]{40}$/.test(file.sha)) throw new DomainError('unsafe_repository_file', 422);
   }
-  if (total > Math.min(limits.maxTotalBytes, profile.snapshot.maxTotalBytes)) throw new DomainError('repository_snapshot_too_large', 422);
-  // A full baseline cannot silently omit original Go tests, module files, or
-  // the common embedded-resource directories from the default snapshot.
-  for (const file of tree.files.filter(file => !excluded(file.path) && matchesAny(file.path, includes))) {
-    if (!selected.some(item => item.path === file.path)) throw new DomainError('repository_snapshot_incomplete', 422);
-  }
-  return selected;
+  return tree.files;
 }
 async function readBlob(tree: RepositoryTree, file: TreeFile, signal: AbortSignal): Promise<string> {
+  // Only module metadata/model summaries use this UTF-8 view. Workspace bytes,
+  // modes, submodules and LFS content are prepared by the Git checkout adapter.
+  if (!regularFile(file)) throw new DomainError('repository_context_file_not_text', 422);
+  if (file.bytes > modelContextMaxBytes) throw new DomainError('repository_context_limit', 422);
   const blob = await readGitHub(() => tree.api.git.getBlob({ ...tree.target, file_sha: file.sha, request: { signal } }));
-  if (blob.data.encoding !== 'base64') throw new DomainError('unsafe_repository_file', 422);
+  if (blob.data.encoding !== 'base64') throw new DomainError('repository_context_blob_invalid', 422);
   const buffer = Buffer.from(blob.data.content, 'base64');
-  if (buffer.length !== file.bytes || buffer.length > limits.maxFileBytes) throw new DomainError('repository_file_too_large', 422);
+  if (buffer.length > modelContextMaxBytes) throw new DomainError('repository_context_limit', 422);
+  if (buffer.length !== file.bytes) throw new DomainError('repository_context_blob_invalid', 422);
   const text = buffer.toString('utf8');
-  // The existing sandbox snapshot is UTF-8 text. Never corrupt binary embed
-  // resources by silently converting them and then claiming a valid baseline.
-  if (buffer.includes(0) || !Buffer.from(text).equals(buffer)) throw new DomainError('repository_binary_file_not_supported', 422);
+  if (buffer.includes(0) || !Buffer.from(text).equals(buffer)) throw new DomainError('repository_context_file_not_text', 422);
   return text;
 }
 function moduleName(source: string): string {
@@ -214,44 +238,41 @@ async function validateOnboardingProfile(pool: Pool, profile: RepositoryProfile)
   const packageDir = acceptance.packageDir;
   if (packageDir !== '.' && !safePath(packageDir)) throw new DomainError('invalid_acceptance_package', 400);
   const packageArg = packageDir === '.' ? '.' : `./${packageDir}`;
-  if (!safePath(acceptance.mountPath) || !acceptance.mountPath.endsWith('_test.go') || posix.dirname(acceptance.mountPath) !== packageDir
+  const browser = acceptance.kind === 'browser';
+  const expectedArgv = browser ? ['browser'] : ['test', '-run', `^${acceptance.testPrefix}`, '-count=1', packageArg];
+  if (!safePath(acceptance.mountPath) || !acceptance.mountPath.endsWith(browser ? '.browser.json' : '_test.go') || posix.dirname(acceptance.mountPath) !== packageDir
     || !/^[A-Za-z][A-Za-z0-9_]{0,60}$/.test(acceptance.testPrefix)
-    || JSON.stringify(acceptance.argv) !== JSON.stringify(['test', '-run', `^${acceptance.testPrefix}`, '-count=1', packageArg])) {
+    || JSON.stringify(acceptance.argv) !== JSON.stringify(expectedArgv)) {
     throw new DomainError('invalid_acceptance_contract', 400);
   }
   if (!profile.verification.baselineRegression || profile.verification.regression.length !== 1
     || JSON.stringify(profile.verification.regression[0]!.argv) !== JSON.stringify(['test', '-count=1', './...'])) throw new DomainError('full_regression_required', 400);
-  if (!profile.context.files.length || profile.context.files.length > 20 || profile.context.maxBytes > 262144
-    || !profile.scope.editable.length || profile.scope.editable.length > 20 || profile.scope.maxFiles > 20
-    || profile.scope.maxFileBytes > 1048576 || profile.snapshot.maxFiles > limits.maxFiles
-    || profile.snapshot.maxFileBytes > limits.maxFileBytes || profile.snapshot.maxTotalBytes > limits.maxTotalBytes
+  if (profile.context.files.length > 20 || profile.context.maxBytes > modelContextMaxBytes
+    || !profile.scope.editable.length || profile.scope.editable.length > 20
     || profile.sourcePolicy.allowedImports!.some(path => !importAllowed(path))) throw new DomainError('invalid_repository_profile', 400);
-  if ((!usesRepositoryScope(profile) && profile.scope.editable.some(path => !editable(path) || !isEditablePath(path, profile) || !profile.context.files.includes(path)))
-    || profile.context.files.some(path => !safePath(path) || excluded(path))) throw new DomainError('invalid_repository_selected_path', 400);
+  if ((!usesRepositoryScope(profile) && profile.scope.editable.some(path => !goSource(path) || !isEditablePath(path, profile)))
+    || profile.context.files.some(path => !safePath(path) || !isRepositorySourcePath(path))) throw new DomainError('invalid_repository_selected_path', 400);
 }
 
 function assertSelected(tree: RepositoryTree, profile: RepositoryProfile): TreeFile[] {
   if (tree.repository !== profile.repository || tree.baseBranch !== profile.baseBranch || tree.visibility !== profile.visibility) throw new DomainError('repository_profile_changed', 409);
   const { reason } = repositoryToolchains(tree.files);
   if (reason) throw new DomainError(reason, 422);
-  const automatic = usesRepositoryScope(profile);
-  const selected = snapshotSelection(tree, profile), context = new Set([...profile.context.files, ...(automatic ? [] : profile.scope.editable)]);
-  if (!context.has('go.mod') || context.size > 20) throw new DomainError('repository_context_limit', 422);
+  const selected = snapshotSelection(tree), context = new Set(profile.context.files);
+  if (context.size > 20) throw new DomainError('repository_context_limit', 422);
   let bytes = 0;
   for (const path of context) {
     const file = selected.find(item => item.path === path);
-    if (!file) throw new DomainError('repository_selected_file_missing', 422);
+    if (!file) throw new DomainError('repository_context_file_missing', 422);
+    if (!regularFile(file)) throw new DomainError('repository_context_file_not_text', 422);
     bytes += file.bytes;
-    if (profile.scope.editable.includes(path) && file.bytes > profile.scope.maxFileBytes) throw new DomainError('repository_file_too_large', 422);
   }
-  if (bytes > Math.min(262144, profile.context.maxBytes)) throw new DomainError('repository_context_limit', 422);
+  if (bytes > Math.min(modelContextMaxBytes, profile.context.maxBytes)) throw new DomainError('repository_context_limit', 422);
   const dir = profile.verification.acceptance.packageDir;
-  if (!selected.some(({ path }) => path.endsWith('.go') && posix.dirname(path) === dir && isEditablePath(path, profile))) {
+  if (!selected.some(file => regularFile(file) && file.path.endsWith('.go') && posix.dirname(file.path) === dir && isEditablePath(file.path, profile))) {
     throw new DomainError('repository_acceptance_package_missing', 422);
   }
   if (tree.files.some(file => file.path === profile.verification.acceptance.mountPath)) throw new DomainError('acceptance_mount_already_exists', 422);
-  if (!matchesAny(profile.verification.acceptance.mountPath, profile.snapshot.include)
-    || matchesAny(profile.verification.acceptance.mountPath, profile.snapshot.exclude)) throw new DomainError('acceptance_mount_not_in_snapshot', 422);
   return selected;
 }
 
@@ -264,8 +285,8 @@ export async function inspectRepository(pool: Pool, input: RepositoryInspectionI
   if (!image) return { ...info, paths: [], setup: { status: 'blocked', reason: 'verification_image_not_ready' } };
   const profile: RepositoryProfile = {
     version: 1, adapter: 'general', repository: tree.repository, baseBranch: tree.baseBranch, visibility: tree.visibility, language: 'go',
-    snapshot: { include: includes, exclude: excludes, ...limits },
-    context: { files: [], maxBytes: 262144 }, scope: { editable: [], maxFiles: 20, maxFileBytes: 262144 },
+    snapshot: { include: ['**'], exclude: [], maxFiles: null, maxFileBytes: null, maxTotalBytes: null },
+    context: { files: [], maxBytes: modelContextMaxBytes }, scope: { editable: ['**'], maxFiles: null, maxFileBytes: null },
     sourcePolicy: { kind: 'go-ast', module: '', allowedImports: ['testing'] },
     verification: { image, memory: '1g', cpus: '2', pids: 128, timeoutMs: 180000, tmpfsExec: true,
       regression: [{ name: 'go-test', argv: ['test', '-count=1', './...'] }],
@@ -274,43 +295,57 @@ export async function inspectRepository(pool: Pool, input: RepositoryInspectionI
     agent: { contextWindow: 131072, maxRequestBytes: 1048576, maxOutputTokens: 4096 },
     ci: null, integration: { merge: 'disabled', method: 'squash' }, notify: { issueComment: false, pullRequestReview: false },
   };
-  const selected = snapshotSelection(tree, profile), context: TreeFile[] = [];
+  const selected = snapshotSelection(tree), context: TreeFile[] = [];
   let contextBytes = 0;
   const add = (file: TreeFile | undefined) => {
-    if (!file || context.some(item => item.path === file.path) || context.length >= 20 || contextBytes + file.bytes > 262144) return false;
+    if (!file || !regularFile(file) || !safePath(file.path) || context.some(item => item.path === file.path)
+      || context.length >= 20 || contextBytes + file.bytes > modelContextMaxBytes) return false;
     context.push(file); contextBytes += file.bytes; return true;
   };
   if (!add(selected.find(file => file.path === 'go.mod'))) throw new DomainError('repository_context_limit', 422);
-  const sources = selected.filter(file => editable(file.path) && file.bytes <= profile.scope.maxFileBytes)
+  const sources = selected.filter(file => regularFile(file) && goSource(file.path))
     .sort((left, right) => left.path.split('/').length - right.path.split('/').length || left.path.localeCompare(right.path));
-  // Always reserve room for at least one editable source; then related tests and
-  // README, rather than letting a large README consume the whole context budget.
+  // These are optional model summaries, not an editable-file allowlist. Even
+  // when no source fits the model budget, the checkout still contains it all.
+  let summarizedSource = false;
   for (const source of sources) {
     if (!add(source)) continue;
-    profile.scope.editable.push(source.path);
     add(selected.find(file => file.path === source.path.replace(/\.go$/, '_test.go')));
-    if (profile.scope.editable.length === 1) add(selected.find(file => /^README(?:\.[A-Za-z0-9_-]+)?$/i.test(file.path)));
+    if (!summarizedSource) add(selected.find(file => /^README(?:\.[A-Za-z0-9_-]+)?$/i.test(file.path)));
+    summarizedSource = true;
   }
-  if (!profile.scope.editable.length) throw new DomainError('repository_no_editable_source', 422);
+  if (!sources.length) throw new DomainError('repository_acceptance_package_missing', 422);
   const occupied = new Set(tree.files.map(file => file.path));
-  for (const path of profile.scope.editable) {
+  let acceptancePackageFound = false;
+  // Select the acceptance package from the full tree, independently of context.
+  for (const { path } of sources) {
     const packageDir = posix.dirname(path);
     const mountPath = posix.join(packageDir, 'zz_autoship_acceptance_test.go');
     if (occupied.has(mountPath)) continue;
     profile.verification.acceptance = { ...profile.verification.acceptance, mountPath, packageDir,
       argv: ['test', '-run', '^TestAutoshipAcceptance', '-count=1', packageDir === '.' ? '.' : `./${packageDir}`] };
+    acceptancePackageFound = true;
     break;
   }
-  profile.context.files = context.map(file => file.path);
-  profile.scope.maxFiles = profile.scope.editable.length;
-  const contents = await Promise.all(context.filter(file => file.path === 'go.mod' || file.path.endsWith('.go')).map(async file => [file.path, await readBlob(tree, file, signal)] as const));
+  if (!acceptancePackageFound) throw new DomainError('acceptance_mount_already_exists', 422);
+  const summaries = await Promise.all(context.map(async file => {
+    try { return [file.path, await readBlob(tree, file, signal)] as const; }
+    catch (error) {
+      // Optional non-text summaries are absent only from the model view, never
+      // from the full tree or the checkout artifact. go.mod remains required metadata.
+      if (file.path === 'go.mod' || !(error instanceof DomainError) || error.code !== 'repository_context_file_not_text') throw error;
+      return null;
+    }
+  }));
+  const contents = summaries.filter(summary => summary !== null);
+  profile.context.files = contents.map(([path]) => path);
   profile.sourcePolicy.module = moduleName(contents.find(([path]) => path === 'go.mod')![1]);
   profile.sourcePolicy.allowedImports = [...new Set(['testing', ...contents.filter(([path]) => path.endsWith('.go')).flatMap(([, content]) => goImports(content))])].slice(0, 80);
   const automaticProfile = withRepositoryScope(profile);
   await validateOnboardingProfile(pool, automaticProfile);
   const available = assertSelected(tree, automaticProfile);
   return { ...info, paths: available.map(file => ({ path: file.path, bytes: file.bytes,
-    editable: isEditablePath(file.path, automaticProfile) && file.bytes <= automaticProfile.scope.maxFileBytes })),
+    editable: regularFile(file) && isEditablePath(file.path, automaticProfile) })),
     setup: { status: 'available', profile: automaticProfile } };
 }
 
@@ -323,18 +358,15 @@ export async function validateRepositoryForOnboarding(pool: Pool, credentialId: 
   if (moduleName(module) !== profile.sourcePolicy.module) throw new DomainError('repository_go_module_changed', 409);
 }
 
-export async function snapshotRepository(pool: Pool, credentialId: string, profile: RepositoryProfile, signal: AbortSignal) {
+export async function snapshotRepository(pool: Pool, credentialId: string, profile: RepositoryProfile, signal: AbortSignal,
+  projectId: string | null = null) {
   await validateOnboardingProfile(pool, profile);
   const tree = await repositoryTree(pool, { credentialId, repository: profile.repository, branch: profile.baseBranch }, signal);
-  const selected = assertSelected(tree, profile), files: Record<string, string> = Object.create(null) as Record<string, string>;
-  for (const file of selected) {
-    try { files[file.path] = await readBlob(tree, file, signal); }
-    catch (error) {
-      if (!usesRepositoryScope(profile) || !(error instanceof DomainError) || error.code !== 'repository_binary_file_not_supported') throw error;
-    }
-  }
-  if (moduleName(files['go.mod']!) !== profile.sourcePolicy.module) throw new DomainError('repository_go_module_changed', 409);
-  return { files, baseSha: tree.baseSha, baseTree: tree.baseTree,
-    meta: { files: Object.keys(files).length, totalBytes: Object.values(files).reduce((sum, content) => sum + Buffer.byteLength(content), 0),
-      digest: onboardingDigest(selected.filter(file => Object.hasOwn(files, file.path)).map(file => [file.path, file.sha])) } };
+  const selected = assertSelected(tree, profile);
+  const module = await readBlob(tree, selected.find(file => file.path === 'go.mod')!, signal);
+  if (moduleName(module) !== profile.sourcePolicy.module) throw new DomainError('repository_go_module_changed', 409);
+  const snapshot = await checkoutRepositorySnapshot(pool, credentialId, tree.repository, tree.baseSha, projectId, signal);
+  if (snapshot.baseSha !== tree.baseSha || snapshot.baseTree !== tree.baseTree) throw new DomainError('repository_profile_changed', 409);
+  // The artifact is the complete workspace; files is only its UTF-8 model view.
+  return snapshot;
 }

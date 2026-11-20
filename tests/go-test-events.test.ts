@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { goTestFailureExcerpt, inspectGoTestOutput } from '../packages/delivery/src/go-test-events.js';
+import { additiveUndefinedSymbols, goTestFailureExcerpt, inspectGoTestOutput } from '../packages/delivery/src/go-test-events.js';
 
 test('repair evidence includes the failed assertion even after verbose passing tests', () => {
   const failed = 'TestAcceptance/range';
@@ -49,4 +49,17 @@ test('compiler failure and unrelated test failure cannot reproduce the requested
   assert.equal(build.buildFailed, true); assert.equal(build.assertionFailure, false);
   const unrelated = [event('start'), event('run', 'TestUnrelated'), event('fail', 'TestUnrelated'), event('fail')];
   assert.equal(inspectGoTestOutput(output(unrelated), pkg, [name], 1).assertionFailure, false);
+});
+
+test('additive reproduction requires undefined-only compiler errors for new symbols', () => {
+  const acceptance = 'package main\nimport "llmcalc/calc"\nfunc TestAcceptancePercentile(t *testing.T) { _, err := calc.Percentile([]float64{1}, 50); _ = err }\n';
+  const baseline = { 'calc/calc.go': 'package calc\nfunc Sum(a, b int) int { return a + b }\n', 'main.go': 'package main\nfunc main() {}\n' };
+  const diag = './zz_autoship_acceptance_test.go:4:2: undefined: calc.Percentile';
+  const output = JSON.stringify({ Action: 'build-output', Output: diag + '\n' });
+  assert.deepEqual(additiveUndefinedSymbols(output, diag, acceptance, baseline), ['Percentile']);
+  assert.equal(additiveUndefinedSymbols(output, diag + '\n./zz_autoship_acceptance_test.go:5:1: syntax error: unexpected x', acceptance, baseline), null);
+  assert.equal(additiveUndefinedSymbols(output, diag, acceptance, { ...baseline, 'calc/calc.go': baseline['calc/calc.go'] + 'func Percentile() {}\n' }), null);
+  assert.equal(additiveUndefinedSymbols(output, diag + '\ntoo many errors', acceptance, baseline), null);
+  assert.equal(additiveUndefinedSymbols('', '', acceptance, baseline), null);
+  assert.equal(additiveUndefinedSymbols(output, diag, 'package main\nfunc TestAcceptanceOther(t *testing.T) {}\n', baseline), null);
 });

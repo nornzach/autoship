@@ -6,7 +6,7 @@ import { migrate } from '../../packages/store/src/migrate.js';
 import { Store } from '../../packages/store/src/store.js';
 import { DeliveryStore } from '../../packages/store/src/delivery-store.js';
 import { ConfigurationStore, resolveConfiguration } from '../../packages/store/src/configuration-store.js';
-import { executionCapabilities } from '../../packages/store/src/execution-capabilities.js';
+import { executionCapabilities, registeredAgentDigest } from '../../packages/store/src/execution-capabilities.js';
 import { configurationDefaults } from '../../packages/contracts/src/configuration.js';
 import type { ConfigurationKey, ConfigurationValues } from '../../packages/contracts/src/configuration.js';
 import type { WorkMessage } from '../../packages/contracts/src/index.js';
@@ -179,6 +179,24 @@ test('capability readiness follows effective configuration in real MySQL databas
       // Retain model-readiness checks on original defaults as well as overrides.
       await execute(connection, "UPDATE model_routes SET probe_status='not_probed' WHERE id=?", [ids.coding]);
       await assertReadiness(false, []);
+    });
+
+    await suite.test('registered agents bind readiness to their definition, image, route and executor independently', async () => {
+      const agent = { id: 'agent-a', name: 'Agent A', image: agentImage, tools: ['read_source', 'edit_source'], maxCalls: 12 };
+      await setFixtureConfiguration('runtime', { ...runtime, agents: [agent] }, null);
+      const custom = { ...config, agentId: agent.id };
+      await assertReadiness(true, ['pi'], custom);
+      await execute(connection, `INSERT INTO harness_probes(agent_id,image,route_id,route_revision,evidence,agent_digest) VALUES (?,?,?,?,?,?)`,
+        [agent.id, agentImage, ids.coding, 2, JSON.stringify({ databaseFixture: true, verificationImage, agentDefinition: agent }),
+          registeredAgentDigest({ ...runtime, agents: [agent] }, agent.id)]);
+      await assertReadiness(true, ['pi', agent.id], custom);
+      await assertReadiness(true, [], { ...custom, executorId: randomUUID() });
+      await setFixtureConfiguration('runtime', { ...runtime, agents: [{ ...agent, tools: ['different_tool'] }] }, null);
+      await assertReadiness(true, ['pi'], custom);
+      await setFixtureConfiguration('runtime', { ...runtime, agents: [{ ...agent, image: otherImage }] }, null);
+      await assertReadiness(true, ['pi'], custom);
+      await setFixtureConfiguration('runtime', runtime, null);
+      assert.ok(!(await executionCapabilities(connection, custom)).agents.some(item => item.id === agent.id));
     });
 
     await suite.test('changing system/project sources recomputes readiness without changing execution selection', async () => {

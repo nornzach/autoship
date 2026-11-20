@@ -1,5 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
+import { isArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import type { ArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import { archiveTextFiles } from '../../../packages/delivery/src/repository-archive.js';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Claim } from '../../../packages/store/src/store.js';
@@ -11,6 +16,7 @@ import type { AgentModelContext } from '../../../packages/delivery/src/model-bro
 import type { ModelResponse } from '../../../packages/delivery/src/live-models.js';
 import { isolationProbe, reapSandboxes, runPi, runRepositoryAgent, verifyGeneralStep } from '../../../packages/delivery/src/sandbox.js';
 import { runHarnessProbe } from '../../../packages/delivery/src/harness-probe.js';
+import { agentIdPattern } from '../../../packages/contracts/src/agents.js';
 
 const executorId = process.env.AUTOSHIP_EXECUTOR_ID ?? '';
 const token = process.env.AUTOSHIP_EXECUTOR_TOKEN ?? '';
@@ -24,19 +30,23 @@ process.env.WORKSPACE_ROOT = workspaceRoot;
 process.env.SOURCE_ROOT = sourceRoot;
 
 interface CodingPayload {
-  routeId: string; routeRevision: number; model: string; agentId: 'pi' | 'codex' | 'claude-code'; image: string;
-  files: Record<string, string>; issue: { title: string; body: string }; plan: string; limits?: AgentModelContext['limits'];
+  routeId: string; routeRevision: number; model: string; agentId: string; image: string;
+  source?: ArtifactRef; files?: Record<string, string>; issue: { title: string; body: string }; plan: string; limits?: AgentModelContext['limits'];
   profile?: RepositoryProfile; contract?: string; fixture?: 'sum' | 'greet'; repairContext?: { reason: string; stage: string; excerpt: string; digest: string }[];
   plannedPaths?: string[];
   prompt?: string;
 }
+type PolicyInput = { module: string; allowedImports: string[]; edits: { path: string; before: string; after: string }[] };
 type VerificationPayload = { step: 'isolation'; image: string } | {
   profile: RepositoryProfile;
-  files: Record<string, string>;
+  source?: ArtifactRef;
+  input?: ArtifactRef;
+  files?: Record<string, string>;
   claim?: Claim;
   suffix: string;
-  step: 'policy' | 'acceptance' | 'regression';
-  policyInput?: { module: string; allowedImports: string[]; edits: { path: string; before: string; after: string }[] };
+  step: 'policy' | 'acceptance' | 'regression' | 'browser_probe';
+  browserBaseline?: import('../../../packages/contracts/src/browser.js').BrowserReceipt;
+  policyInput?: PolicyInput;
 };
 
 function route(payload: CodingPayload): ModelRoute {
@@ -51,10 +61,107 @@ async function api<T>(pathName: string, body?: unknown, signal?: AbortSignal): P
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: signal ?? AbortSignal.timeout(70000),
   });
+  return apiResponse<T>(response);
+}
+
+async function apiResponse<T>(response: Response): Promise<T> {
   const text = await response.text();
   const data = text ? JSON.parse(text) as T & { error?: string } : undefined;
-  if (!response.ok) throw new Error(data && 'error' in data && typeof data.error === 'string' ? data.error : 'executor_api_failed');
+  if (!response.ok) throw new Error(data && typeof data.error === 'string' && /^[a-z0-9_]{1,64}$/.test(data.error) ? data.error : 'executor_api_failed');
   return data as T;
+}
+
+async function downloadSource(job: ExecutorJob, ref: ArtifactRef, destination: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const response = await fetch(`${apiBase}/api/executor/v1/jobs/${job.id}/artifacts/read`, {
+    method: 'POST', redirect: 'error', signal,
+    headers: { Authorization: `Bearer ${token}`, 'X-Autoship-Executor-Id': executorId, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner: job.owner, artifact: ref }),
+  });
+  if (!response.ok) { await apiResponse(response); throw new Error('executor_artifact_download_failed'); }
+  if (!response.body) throw new Error('executor_artifact_body_missing');
+  const reader = response.body.getReader(), hash = createHash('sha256');
+  let bytes = 0;
+  const chunks = async function* () {
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) break;
+      if (chunk.value.byteLength > ref.bytes - bytes) throw new Error('artifact_size_mismatch');
+      bytes += chunk.value.byteLength;
+      hash.update(chunk.value);
+      yield chunk.value;
+    }
+    if (bytes !== ref.bytes) throw new Error('artifact_size_mismatch');
+    if (hash.digest('hex') !== ref.digest) throw new Error('artifact_digest_mismatch');
+  };
+  const output = createWriteStream(destination, { flags: 'wx', mode: 0o600 });
+  const cancelRead = () => { void reader.cancel().catch(() => undefined); };
+  // A disk error must also release a pending network read, not wait for another
+  // source chunk before pipeline can unwind and the private directory is removed.
+  output.once('error', cancelRead);
+  try {
+    await pipeline(chunks(), output, { signal });
+  } finally {
+    output.off('error', cancelRead);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function uploadResult(job: ExecutorJob, json: string, signal: AbortSignal): Promise<ArtifactRef> {
+  signal.throwIfAborted();
+  const response = await fetch(`${apiBase}/api/executor/v1/jobs/${job.id}/artifacts`, {
+    method: 'POST', redirect: 'error', signal,
+    headers: { Authorization: `Bearer ${token}`, 'X-Autoship-Executor-Id': executorId,
+      'X-Autoship-Job-Owner': job.owner, 'Content-Type': 'application/octet-stream' },
+    body: json,
+  });
+  const ref = await apiResponse<unknown>(response);
+  if (!isArtifactRef(ref) || ref.bytes !== Buffer.byteLength(json) || ref.digest !== createHash('sha256').update(json).digest('hex')) {
+    throw new Error('executor_result_artifact_invalid');
+  }
+  signal.throwIfAborted();
+  return ref;
+}
+
+async function jobFiles(payload: { source?: ArtifactRef; files?: Record<string, string> }, sourceArchive: string | undefined,
+  signal: AbortSignal): Promise<Record<string, string>> {
+  signal.throwIfAborted();
+  if (payload.source !== undefined) {
+    if (!isArtifactRef(payload.source) || !sourceArchive) throw new Error('executor_payload_invalid');
+    const archive = createReadStream(sourceArchive, { signal });
+    try {
+      const files = await archiveTextFiles(archive);
+      signal.throwIfAborted();
+      return files;
+    } finally { archive.destroy(); }
+  }
+  if (!payload.files || typeof payload.files !== 'object' || Array.isArray(payload.files)
+    || Object.values(payload.files).some(content => typeof content !== 'string')) throw new Error('executor_payload_invalid');
+  return payload.files;
+}
+
+function hasExactKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function parsePolicyInput(bytes: Uint8Array): PolicyInput {
+  let input: unknown;
+  try { input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+  catch { throw new Error('executor_input_artifact_invalid'); }
+  if (!hasExactKeys(input, ['policyInput'])) throw new Error('executor_input_artifact_invalid');
+  const policyInput = input.policyInput;
+  if (!hasExactKeys(policyInput, ['module', 'allowedImports', 'edits'])
+    || typeof policyInput.module !== 'string' || !Array.isArray(policyInput.allowedImports)
+    || policyInput.allowedImports.some(item => typeof item !== 'string') || !Array.isArray(policyInput.edits)
+    || policyInput.edits.some(edit => !hasExactKeys(edit, ['path', 'before', 'after'])
+      || typeof edit.path !== 'string' || typeof edit.before !== 'string' || typeof edit.after !== 'string')) {
+    throw new Error('executor_input_artifact_invalid');
+  }
+  return policyInput as PolicyInput;
 }
 
 function workflowClaim(job: ExecutorJob): Claim {
@@ -62,13 +169,13 @@ function workflowClaim(job: ExecutorJob): Claim {
   return job.claim;
 }
 
-async function runCoding(job: ExecutorJob, signal: AbortSignal): Promise<Record<string, unknown>> {
+async function runCoding(job: ExecutorJob, signal: AbortSignal, sourceArchive?: string): Promise<Record<string, unknown>> {
   const payload = job.payload as unknown as CodingPayload;
   if (!payload || !/^[a-z0-9-]{1,64}$/.test(payload.routeId) || !Number.isSafeInteger(payload.routeRevision)
-    || !['pi', 'codex', 'claude-code'].includes(payload.agentId) || !/^sha256:[a-f0-9]{64}$/.test(payload.image)
-    || (!payload.profile && payload.agentId !== 'pi')
-    || !payload.files || typeof payload.files !== 'object' || Array.isArray(payload.files)) throw new Error('executor_payload_invalid');
+    || !new RegExp(agentIdPattern).test(payload.agentId) || !/^sha256:[a-f0-9]{64}$/.test(payload.image)
+    || (!payload.profile && (payload.agentId !== 'pi' || payload.source !== undefined))) throw new Error('executor_payload_invalid');
   const claim = workflowClaim(job);
+  const files = await jobFiles(payload, sourceArchive, signal);
   const modelContext: AgentModelContext = {
     purpose: claim.stage,
     ...(payload.limits ? { limits: payload.limits } : {}),
@@ -85,14 +192,14 @@ async function runCoding(job: ExecutorJob, signal: AbortSignal): Promise<Record<
   };
   const modelRoute = route(payload);
   const result = payload.profile
-    ? await runRepositoryAgent(claim, payload.files, payload.profile, payload.issue, payload.plan, payload.contract ?? '',
-      payload.repairContext, modelRoute, modelContext, signal, payload.image, payload.agentId, payload.plannedPaths)
-    : await runPi(claim, payload.files, payload.fixture!, payload.issue, payload.plan, modelRoute, modelContext, signal, payload.image);
+    ? await runRepositoryAgent(claim, files, payload.profile, payload.issue, payload.plan, payload.contract ?? '',
+      payload.repairContext, modelRoute, modelContext, signal, payload.image, payload.agentId, payload.plannedPaths, sourceArchive)
+    : await runPi(claim, files, payload.fixture!, payload.issue, payload.plan, modelRoute, modelContext, signal, payload.image);
   return { edits: result.edits, evidence: { ...result.evidence, executorId, workspaceRoot } };
 }
 
-async function runJob(job: ExecutorJob, signal: AbortSignal): Promise<Record<string, unknown>> {
-  if (job.kind === 'coding') return runCoding(job, signal);
+async function runJob(job: ExecutorJob, signal: AbortSignal, sourceArchive?: string, policyInput?: PolicyInput): Promise<Record<string, unknown>> {
+  if (job.kind === 'coding') return runCoding(job, signal, sourceArchive);
   if (job.kind === 'harness_probe') {
     const request = job.payload.request as HarnessSetupRequest | undefined;
     if (!request || request.executorId !== executorId) throw new Error('executor_payload_invalid');
@@ -118,11 +225,13 @@ async function runJob(job: ExecutorJob, signal: AbortSignal): Promise<Record<str
       workflowClaim(job);
       return isolationProbe(payload.image, signal);
     }
-    const profile = payload.profile, files = payload.files;
-    if (!profile || !files || !payload.suffix || !['policy', 'acceptance', 'regression'].includes(payload.step)) throw new Error('executor_payload_invalid');
+    const profile = payload.profile;
+    if (!profile || !payload.suffix || !['policy', 'acceptance', 'regression', 'browser_probe'].includes(payload.step)) throw new Error('executor_payload_invalid');
+    const files = await jobFiles(payload, sourceArchive, signal);
     const claim = job.claim ?? payload.claim ?? { projectId: randomUUID(), runId: randomUUID(), workItemId: randomUUID(), generation: 1,
       attemptId: randomUUID(), owner: job.owner, stage: 'verification' as const };
-    const result = await verifyGeneralStep(claim, files, profile, signal, payload.suffix, payload.step, payload.policyInput);
+    const result = await verifyGeneralStep(claim, files, profile, signal, payload.suffix, payload.step,
+      policyInput ?? payload.policyInput, payload.browserBaseline, sourceArchive);
     return result as unknown as Record<string, unknown>;
   }
   throw new Error('executor_job_kind_unsupported');
@@ -130,13 +239,15 @@ async function runJob(job: ExecutorJob, signal: AbortSignal): Promise<Record<str
 
 async function heartbeat(): Promise<void> {
   await api('/heartbeat', { workspaceRoot, capabilities: { node: process.versions.node, platform: process.platform,
-    concurrency: 1, agents: ['pi', 'codex', 'claude-code'], isolation: 'docker-network-none' } }, AbortSignal.timeout(10000));
+    concurrency: 1, agentProtocol: 'autoship-v1', isolation: 'docker-network-none' } }, AbortSignal.timeout(10000));
 }
 
 async function execute(job: ExecutorJob, shutdownSignal: AbortSignal): Promise<void> {
   const controller = new AbortController();
   const stop = () => controller.abort();
   shutdownSignal.addEventListener('abort', stop, { once: true });
+  if (shutdownSignal.aborted) stop();
+  let jobDirectory: string | undefined;
   let renewing = false;
   const timer = setInterval(() => {
     if (renewing) return;
@@ -147,8 +258,43 @@ async function execute(job: ExecutorJob, shutdownSignal: AbortSignal): Promise<v
       .finally(() => { renewing = false; });
   }, 5000);
   try {
-    const result = await runJob(job, controller.signal);
-    if (!controller.signal.aborted) await api(`/jobs/${job.id}/result`, { owner: job.owner, result });
+    controller.signal.throwIfAborted();
+    let sourceArchive: string | undefined;
+    let policyInput: PolicyInput | undefined;
+    const hasSource = Object.hasOwn(job.payload, 'source'), hasInput = Object.hasOwn(job.payload, 'input');
+    if (hasSource || hasInput) {
+      const { source, input } = job.payload;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(job.id)
+        || hasSource && !isArtifactRef(source)
+        || hasInput && (!isArtifactRef(input) || job.kind !== 'repository_check' || job.payload.step === 'isolation')) {
+        throw new Error('executor_payload_invalid');
+      }
+      const directory = path.join(workspaceRoot, job.id);
+      // Exclusive directory creation prevents a replay from using or deleting a
+      // previous attempt's files. Only the directory created here is cleaned up.
+      await mkdir(directory, { mode: 0o700 });
+      jobDirectory = directory;
+      if (hasSource && isArtifactRef(source)) {
+        sourceArchive = path.join(directory, 'source.tar');
+        await downloadSource(job, source, sourceArchive, controller.signal);
+      }
+      if (hasInput && isArtifactRef(input)) {
+        const inputFile = path.join(directory, 'input.json');
+        await downloadSource(job, input, inputFile, controller.signal);
+        // Both downloads must finish byte/digest verification before parsing.
+        // Only policyInput is consumed; artifact content never overlays routing.
+        policyInput = parsePolicyInput(await readFile(inputFile, { signal: controller.signal }));
+      }
+    }
+    controller.signal.throwIfAborted();
+    const result = await runJob(job, controller.signal, sourceArchive, policyInput);
+    controller.signal.throwIfAborted();
+    const json = JSON.stringify(result);
+    const completion = job.kind === 'coding' || Buffer.byteLength(json) > 1_048_576
+      ? { resultArtifact: await uploadResult(job, json, controller.signal) } : result;
+    controller.signal.throwIfAborted();
+    const receipt = await api<{ accepted: boolean }>(`/jobs/${job.id}/result`, { owner: job.owner, result: completion }, controller.signal);
+    if (!receipt.accepted) throw new Error('executor_job_lease_lost');
   } catch (error) {
     const reason = error instanceof Error && /^[a-z0-9_]{1,64}$/.test(error.message) ? error.message : 'executor_operation_failed';
     if (!controller.signal.aborted) await api(`/jobs/${job.id}/failure`, { owner: job.owner, reason }).catch(() => undefined);
@@ -159,6 +305,7 @@ async function execute(job: ExecutorJob, shutdownSignal: AbortSignal): Promise<v
   } finally {
     clearInterval(timer);
     shutdownSignal.removeEventListener('abort', stop);
+    if (jobDirectory) await rm(jobDirectory, { recursive: true, force: true });
   }
 }
 

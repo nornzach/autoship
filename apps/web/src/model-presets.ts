@@ -1,5 +1,6 @@
 import type { CredentialKind } from '../../../packages/contracts/src/connections.js';
 import type { ModelProtocol, ModelRoute } from '../../../packages/contracts/src/delivery.js';
+import { isPrivateModelHost } from '../../../packages/contracts/src/configuration.js';
 
 export interface ModelPreset {
   id: string; name: string; role: ModelRoute['role']; provider: 'typesafe' | 'openai'; model: string; endpoint: string;
@@ -15,21 +16,22 @@ export const modelPresets: ModelPreset[] = [
 export const customPresetId = 'custom';
 
 export const protocolOptions: { value: ModelProtocol; label: string; hint: string; path: string }[] = [
-  { value: 'openai_chat', label: 'OpenAI Chat Completions', hint: '大多数兼容网关（OpenAI、DeepSeek、OpenRouter、vLLM、Ollama 等）', path: '/chat/completions' },
-  { value: 'anthropic_messages', label: 'Anthropic Messages', hint: 'Claude 官方或兼容 /v1/messages 的网关', path: '/v1/messages' },
-  { value: 'openai_responses', label: 'OpenAI Responses', hint: '兼容 /responses 的网关', path: '/responses' },
+  { value: 'openai_chat', label: 'OpenAI Chat Completions', hint: 'OpenAI / DeepSeek / OpenRouter / vLLM / Ollama 等兼容网关', path: '/chat/completions' },
+  { value: 'anthropic_messages', label: 'Anthropic Messages', hint: 'Claude 官方或兼容网关', path: '/v1/messages' },
+  { value: 'openai_responses', label: 'OpenAI Responses', hint: '兼容 /responses 网关', path: '/responses' },
 ];
 export const protocolLabel = (protocol: ModelProtocol | undefined) => protocolOptions.find(item => item.value === (protocol ?? 'openai_chat'))?.label ?? '未知协议';
 
 // A custom route is saved with an explicit, conservative price: it drives budget reservation and settlement.
 export const priceProblem = (input: string, output: string): string | null => {
   const valid = (value: string) => value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) > 0 && Number(value) <= 100000;
-  return valid(input) && valid(output) ? null : '请填写大于 0 的输入与输出单价（USD / 百万 token）。';
+  return valid(input) && valid(output) ? null : '单价需大于 0（USD / 百万 token）';
 };
 // Build-time guard for what the form can submit; the server revalidates everything.
 export const originOf = (endpoint: string): string | null => {
   try {
     const url = new URL(endpoint.trim());
-    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
+    const plainOk = url.protocol === 'http:' && isPrivateModelHost(url.hostname);
+    return (url.protocol === 'https:' || plainOk) && !url.username && !url.password && !url.search && !url.hash ? url.origin : null;
   } catch { return null; }
 };

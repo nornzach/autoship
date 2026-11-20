@@ -51,14 +51,14 @@ export type SubmissionController = ReturnType<typeof useSubmission>;
 export function SubmitForm({ projectId, submission, onSubmit }: { projectId: string; submission: SubmissionController; onSubmit: () => void }) {
   const { title, body } = submission.draftFor(projectId);
   return <section className="panel submit-panel"><div className="section-heading"><h2>提交需求</h2><span className="tag">私密受理</span></div>
-    <p className="muted">描述你希望改变的行为，以及怎样判断它已经完成。</p>
+    <p className="muted">描述期望行为与完成标准</p>
     <form onSubmit={event => { event.preventDefault(); if (!submission.isSubmitting()) onSubmit(); }} aria-busy={submission.isPending}>
       <label htmlFor="title">需求标题</label><input id="title" placeholder="例如：保存设置后，重启仍保留选择" maxLength={160} required disabled={submission.isPending} value={title} onChange={event => submission.update(projectId, { title: event.target.value })} />
-      <label htmlFor="body">背景与预期结果</label><textarea id="body" placeholder="当前发生了什么？你期望怎样？可以附上复现步骤和验收条件。" rows={6} maxLength={16000} required disabled={submission.isPending} value={body} onChange={event => submission.update(projectId, { body: event.target.value })} />
-      <button className="primary" disabled={submission.isPending || !title.trim() || !body.trim()}>{submission.isPending ? '正在保存…' : '提交并跟踪 →'}</button>
-      {submission.isPending && <p className="fine-print" role="status">正在等待保存回执，请勿离开页面；提交期间不能关闭或重复提交。</p>}
-      {submission.error && submission.requestProjectId === projectId && <p className="error" role="alert">{errorText(submission.error)} 输入已保留；内容不变时重试沿用本次提交编号。</p>}
-    </form><p className="fine-print">当前保存为内部需求，尚未同步至 GitHub。</p>
+      <label htmlFor="body">背景与预期结果</label><textarea id="body" placeholder="现状、期望、复现步骤与验收条件" rows={6} maxLength={16000} required disabled={submission.isPending} value={body} onChange={event => submission.update(projectId, { body: event.target.value })} />
+      <button className="primary" disabled={submission.isPending || !title.trim() || !body.trim()}>{submission.isPending ? '正在保存…' : '提交需求'}</button>
+      {submission.isPending && <p className="fine-print" role="status">正在保存 · 请勿离开页面</p>}
+      {submission.error && submission.requestProjectId === projectId && <p className="error" role="alert">{errorText(submission.error)} 草稿保留 · 重试不重复提交</p>}
+    </form><p className="fine-print">内部需求 · 不创建 GitHub Issue · 交付由「自动化流程」决定</p>
   </section>;
 }
 

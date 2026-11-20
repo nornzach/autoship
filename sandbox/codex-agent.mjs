@@ -84,4 +84,4 @@ emit({ kind: 'session.finished' });
 await telemetry;
 relay.closeAllConnections(); relay.close();
 if (code !== 0 || failed) { console.error('codex_execution_failed'); console.error(errors); console.error(outTail); process.exit(1); }
-console.log(JSON.stringify({ agent: 'codex', version: '0.169.0', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));
+console.log(JSON.stringify({ agent: input.agentId, driver: 'codex', version: '0.169.0', toolCalls, turns, stderrPresent: Boolean(errors), telemetryVersion: 1, telemetryDropped }));

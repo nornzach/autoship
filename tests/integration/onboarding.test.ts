@@ -17,6 +17,7 @@ import { projectMonitor } from '../../packages/store/src/observability.js';
 import type { ProjectCreationInput } from '../../packages/contracts/src/onboarding.js';
 import { DeliveryStore } from '../../packages/store/src/delivery-store.js';
 import { Store } from '../../packages/store/src/store.js';
+import { ExecutorStore } from '../../packages/store/src/executor-store.js';
 import type { WorkMessage } from '../../packages/contracts/src/index.js';
 import type { ExecutionConfig } from '../../packages/contracts/src/delivery.js';
 import type { RuntimeConfiguration } from '../../packages/contracts/src/configuration.js';
@@ -169,7 +170,8 @@ test('onboarding uses atomic MySQL creation and owned, isolated, non-retrying ch
       assert.deepEqual(profile.scope.editable, ['**']);
       assert.ok(goRepository.paths.some(file => file.path === 'web/index.html' && file.editable));
       assert.ok(goRepository.paths.some(file => file.path === 'ui/theme.css' && file.editable));
-      assert.ok(!goRepository.paths.some(file => file.path === '.github/workflows/ci.yml'));
+      const ciEntry = goRepository.paths.find(file => file.path === '.github/workflows/ci.yml');
+      assert.ok(ciEntry && !ciEntry.editable);
       assert.equal(profile.verification.acceptance.packageDir, 'pkg/check');
       assert.equal(profile.verification.acceptance.mountPath, 'pkg/check/zz_autoship_acceptance_test.go');
       assert.equal(profile.ci, null);
@@ -282,6 +284,17 @@ test('onboarding uses atomic MySQL creation and owned, isolated, non-retrying ch
     await execute(pool, "UPDATE model_routes SET probe_status = 'ready' WHERE id IN (?, ?)", [decisionId, codingId]);
     const harness = await setup.claim(await setup.queueHarness(codingId, 'pi')); assert.ok(harness);
     assert.equal(await setup.finish(harness, 'succeeded', null, { databaseFixture: true }), true);
+    await suite.test('a control-only supervisor cannot advertise or start primary execution', async () => {
+      const previous = process.env.AUTOSHIP_LOCAL_EXECUTION;
+      process.env.AUTOSHIP_LOCAL_EXECUTION = 'false';
+      try {
+        assert.equal((await new ExecutorStore(pool, prefix).list()).find(item => item.id === 'primary')?.online, false);
+        await assert.rejects(setup.queueHarness(codingId, 'pi'), /executor_not_ready/);
+        await assert.rejects(setup.queueRepository(projectId), /executor_not_ready/);
+      } finally {
+        if (previous === undefined) delete process.env.AUTOSHIP_LOCAL_EXECUTION; else process.env.AUTOSHIP_LOCAL_EXECUTION = previous;
+      }
+    });
     await suite.test('capability and probe finalization bind current database agent and verifier images', async () => {
       const config = (await delivery.config(projectId))!;
       const ready = async () => (await executionCapabilities(pool, config)).agents.find(agent => agent.id === 'pi')!.status;
@@ -299,6 +312,39 @@ test('onboarding uses atomic MySQL creation and owned, isolated, non-retrying ch
         assert.equal(await ready(), 'unavailable');
       } finally { await setImages({ pi: agentImage, verification: image }); }
       assert.equal(await ready(), 'ready');
+    });
+
+    await suite.test('custom Agent setup freezes its definition and rejects stale probe completion', async () => {
+      const original = (await resolveConfiguration(pool)).values.runtime;
+      const agent = { id: 'agent-a', name: 'Agent A', image: agentImage, tools: ['read', 'edit', 'write'], maxCalls: 12 };
+      const configure = async (tools: string[]) => execute(pool, `UPDATE system_configs SET value_json = ?, revision = revision + 1
+        WHERE scope_type = 'system' AND scope_id = 'global' AND config_key = 'runtime'`, [JSON.stringify({ ...original, agents: [{ ...agent, tools }] })]);
+      try {
+        await configure(agent.tools);
+        const custom = await setup.createProject(randomUUID(), { ...input, agentId: agent.id, name: `${namePrefix} custom`,
+          profile: { ...input.profile, repository: `onboarding-test/custom-${suffix}` } });
+        assert.equal((await delivery.config(custom.project.id))?.agentId, agent.id);
+        const first = await setup.claim(await setup.queueHarness(codingId, agent.id)); assert.ok(first);
+        assert.deepEqual(first.request.kind === 'harness' && first.request.agentDefinition, agent);
+        await configure(['read', 'write']);
+        const second = await setup.queueHarness(codingId, agent.id);
+        assert.notEqual(first.id, second);
+        assert.equal(await setup.finish(first, 'succeeded', null, { databaseFixture: true }), true);
+        assert.equal((await setup.get(first.id))?.reason, 'probe_configuration_changed');
+        assert.equal((await rows(pool, 'SELECT agent_id FROM harness_probes WHERE agent_id = ? AND route_id = ?', [agent.id, codingId])).length, 0);
+        await assert.rejects(setup.queueHarness(codingId, 'not-registered'), /agent_not_supported/);
+        const current = await setup.claim(second); assert.ok(current);
+        await setup.finish(current, 'succeeded', null, { databaseFixture: true });
+        await configure(agent.tools);
+        const originalVersion = await setup.claim(await setup.queueHarness(codingId, agent.id)); assert.ok(originalVersion);
+        await setup.finish(originalVersion, 'succeeded', null, { databaseFixture: true });
+        const receipts = await rows<{ agent_digest: string }>(pool, 'SELECT agent_digest FROM harness_probes WHERE agent_id = ? AND route_id = ?', [agent.id, codingId]);
+        assert.equal(receipts.length, 2);
+        assert.equal(new Set(receipts.map(receipt => receipt.agent_digest)).size, 2);
+      } finally {
+        await execute(pool, `UPDATE system_configs SET value_json = ?, revision = revision + 1
+          WHERE scope_type = 'system' AND scope_id = 'global' AND config_key = 'runtime'`, [JSON.stringify(original)]);
+      }
     });
 
     await suite.test('live rule edits pause and fence stale starts/CAS without rewriting frozen runs or scopes', async () => {

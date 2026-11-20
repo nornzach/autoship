@@ -50,13 +50,13 @@ export interface ProjectEvent {
   id: string;
   projectId: string;
   runId: string;
-  kind: 'agent.activity' | 'submission.accepted' | 'issue.redispatched' | 'intake.started' | 'intake.completed' | 'lease.expired' | 'run.cancelled' | 'run.replanned' | 'run.archived' | 'run.unarchived' | 'stage.started' | 'stage.completed' | 'stage.failed' | 'stage.waiting' | 'stage.requeued' | 'stage.repair_scheduled' | 'stage.replan_scheduled' | 'stage.progress' | 'delivery.notified' | 'delivery.notification_skipped' | 'delivery.merged' | 'delivery.checkpointed' | 'delivery.authorization_revoked' | 'decision.requested' | 'decision.completed' | 'decision.unknown' | 'decision.reused' | 'route.switched';
+  kind: 'agent.activity' | 'submission.accepted' | 'issue.redispatched' | 'intake.started' | 'intake.completed' | 'lease.expired' | 'run.cancelled' | 'run.replanned' | 'run.archived' | 'run.unarchived' | 'stage.started' | 'stage.completed' | 'stage.failed' | 'stage.waiting' | 'stage.requeued' | 'stage.repair_scheduled' | 'stage.replan_scheduled' | 'stage.progress' | 'delivery.notified' | 'delivery.notification_skipped' | 'delivery.merged' | 'delivery.review_posted' | 'delivery.review_skipped' | 'delivery.checkpointed' | 'delivery.authorization_revoked' | 'decision.requested' | 'decision.completed' | 'decision.unknown' | 'decision.reused' | 'route.switched';
   data: { reason?: string; workItemId?: string; previousRunId?: string; nextRunId?: string; actorId?: string; stage?: Stage; routeId?: string; previousPlanVersion?: string; planVersion?: string; policyVersion?: string;
     status?: RunStatus; failureCount?: number; attemptId?: string; generation?: number; recovery?: 'capacity' | 'poll' | 'decision';
     decisionId?: string; modelCallId?: string; requestDigest?: string; responseDigest?: string | null; policy?: string; routeRevision?: number;
     configurationDigest?: string; revisions?: Record<string, { source: 'system' | 'project'; revision: number }>;
     repairCount?: number; replanCount?: number; targetStage?: Stage; followupKind?: string; mergeSha?: string; outcome?: string; attempt?: number; excerpt?: string; acceptanceDigest?: string; digest?: string;
-    pullNumber?: number; reviewId?: string;
+    pullNumber?: number; reviewId?: string; upgradeId?: string; interventionId?: string;
     boundary?: import('./configuration.js').AuditBoundary; group?: number; node?: number; pass?: number; criterion?: string;
     name?: string; model?: string; risk?: number; riskMax?: number; allowed?: boolean; reused?: boolean; inputDigest?: string;
     execution?: Omit<import('./delivery.js').ExecutionEventView, 'id' | 'createdAt'> };

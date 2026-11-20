@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { browserProbeSpec } from '../../contracts/src/browser.js';
+import { browserTests } from '../../delivery/src/browser-verification.js';
+import type { BrowserReceipt } from '../../contracts/src/browser.js';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 import type { ExecutionConfig, ModelRoute } from '../../contracts/src/delivery.js';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
 import { validateProfile } from '../../contracts/src/profile.js';
-import { pinnedImagePattern, supportedOnboardingAgents } from '../../contracts/src/onboarding.js';
+import { pinnedImagePattern } from '../../contracts/src/onboarding.js';
+import { agentIdPattern, configuredAgents } from '../../contracts/src/agents.js';
+import { localExecutionEnabled } from './executor-store.js';
+import { registeredAgentDigest, registeredAgentProbeMatches } from './execution-capabilities.js';
 import type {
   HarnessSetupRequest, OnboardingOptions, ProjectCreationInput, ProjectCreationReceipt,
   RepositorySetupRequest, SetupCheck, SetupCheckRequest,
@@ -17,19 +23,13 @@ import { resolveConfiguration } from './configuration-store.js';
 // Canonical identity survives MySQL's JSON key reordering.
 export const onboardingDigest = decisionDigest;
 export async function onboardingOptions(sql: Pool | PoolConnection): Promise<OnboardingOptions> {
-  const { images } = (await resolveConfiguration(sql)).values.runtime;
+  const runtime = (await resolveConfiguration(sql)).values.runtime;
   const pinned = (value: string | null) => value && pinnedImagePattern.test(value) ? value : null;
-  return {
-    verificationImage: pinned(images.verification), supportedLanguage: 'go',
-    agents: [
-      { id: 'pi', image: pinned(images.pi) },
-      { id: 'codex', image: pinned(images.codex) },
-      { id: 'claude-code', image: pinned(images['claude-code']) },
-    ],
-  };
+  return { verificationImage: pinned(runtime.images.verification), supportedLanguage: 'go', agents: configuredAgents(runtime) };
 }
 export async function assertProjectOnboarding(connection: PoolConnection, config: ExecutionConfig): Promise<void> {
   if (config.mode !== 'live') return;
+  if (config.executorId === 'primary' && !localExecutionEnabled()) throw new DomainError('executor_not_ready', 409);
   if (!config.githubCredentialId) throw new DomainError('github_credential_required', 409);
   const [executor] = config.executorId === 'primary'
     ? await rows(connection, `SELECT instance_id FROM service_heartbeats WHERE service = 'supervisor' AND queue_prefix = ?
@@ -40,19 +40,27 @@ export async function assertProjectOnboarding(connection: PoolConnection, config
   const options = await onboardingOptions(connection);
   const [saved] = await rows<{ profile: RepositoryProfile }>(connection, 'SELECT profile FROM repository_profiles WHERE project_id = ?', [config.projectId]);
   if (!saved || !options.verificationImage || saved.profile.verification.image !== options.verificationImage) throw new DomainError('verification_image_not_ready', 409);
-  const [check] = await rows<{ status: string; evidence: { regression?: { passed?: boolean } } | null }>(connection,
+  const [check] = await rows<{ status: string; evidence: { regression?: { passed?: boolean }; browser?: BrowserReceipt; browserCheck?: { passed?: boolean } } | null }>(connection,
     `SELECT status,evidence FROM setup_checks WHERE queue_prefix = ? AND project_id = ? AND kind = 'repository'
       AND request->>'$.profileDigest' = ? AND request->>'$.githubCredentialId' = ? AND request->>'$.executorId' = ?
       ORDER BY created_at DESC,id DESC LIMIT 1`,
   [process.env.QUEUE_PREFIX ?? 'autoship-dev', config.projectId, onboardingDigest(saved.profile), config.githubCredentialId, config.executorId]);
   if (check?.status !== 'succeeded' || check.evidence?.regression?.passed !== true) throw new DomainError('repository_check_required', 409);
+  if (saved.profile.verification.acceptance.kind === 'browser') {
+    try {
+      if (check.evidence.browserCheck?.passed !== true || !check.evidence.browser
+        || browserTests(browserProbeSpec, check.evidence.browser).failed.length) throw new Error('browser_check_required');
+    } catch { throw new DomainError('browser_check_required', 409); }
+  }
   const image = options.agents.find(agent => agent.id === config.agentId)?.image;
   if (!image) throw new DomainError('agent_image_not_configured', 409);
+  const runtime = (await resolveConfiguration(connection)).values.runtime;
   for (const routeId of [config.codingRoute, ...(config.fallbackRoute ? [config.fallbackRoute] : [])]) {
-    const [probe] = await rows(connection, `SELECT p.agent_id FROM harness_probes p JOIN model_routes r ON r.id = p.route_id
+    const [probe] = await rows<{ evidence: Record<string, unknown> }>(connection, `SELECT p.evidence FROM harness_probes p JOIN model_routes r ON r.id = p.route_id
       WHERE p.executor_id = ? AND p.agent_id = ? AND p.image = ? AND p.route_id = ? AND p.route_revision = r.revision
-        AND p.evidence->>'$.verificationImage' = ?`, [config.executorId, config.agentId, image, routeId, options.verificationImage]);
-    if (!probe) throw new DomainError('harness_probe_required_paid', 409);
+        AND p.evidence->>'$.verificationImage' = ? AND p.agent_digest = ?`,
+    [config.executorId, config.agentId, image, routeId, options.verificationImage, registeredAgentDigest(runtime, config.agentId)]);
+    if (!probe || !registeredAgentProbeMatches(runtime, config.agentId, probe.evidence)) throw new DomainError('harness_probe_required_paid', 409);
   }
 }
 
@@ -64,14 +72,17 @@ const checkColumns = `id, kind, project_id AS projectId, route_id AS routeId, ag
   status, reason, evidence, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS createdAt`;
 export interface SetupCheckClaim { id: string; owner: string; queuePrefix: string; request: SetupCheckRequest }
 
-function assertAgent(agentId: string): void {
-  if (!supportedOnboardingAgents.some(id => id === agentId)) throw new DomainError('agent_not_supported', 400);
+async function assertAgent(connection: PoolConnection, agentId: string): Promise<void> {
+  if (!new RegExp(agentIdPattern).test(agentId) || !(await onboardingOptions(connection)).agents.some(agent => agent.id === agentId)) {
+    throw new DomainError('agent_not_supported', 400);
+  }
 }
 function assertCodingRoute(route: ModelRoute | undefined): asserts route is ModelRoute {
   if (!route || route.role !== 'coding' || route.provider !== 'openai') throw new DomainError('coding_route_required', 409);
   if (route.probeStatus !== 'ready') throw new DomainError('coding_route_not_ready', 409);
 }
 async function activeExecutor(connection: PoolConnection, executorId: string): Promise<boolean> {
+  if (executorId === 'primary' && !localExecutionEnabled()) return false;
   const [executor] = executorId === 'primary'
     ? await rows(connection, `SELECT instance_id FROM service_heartbeats WHERE service = 'supervisor' AND queue_prefix = ?
         AND last_seen_at > DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 45 SECOND) LIMIT 1`, [process.env.QUEUE_PREFIX ?? 'autoship-dev'])
@@ -87,14 +98,16 @@ function replay(row: { payload_digest: string; project_id: string | null }, inpu
 async function saveHarnessProbeInTransaction(connection: PoolConnection, request: HarnessSetupRequest,
   evidence: Record<string, unknown>): Promise<boolean> {
   const [route] = await rows<ModelRoute>(connection, `SELECT ${routeColumns} FROM model_routes WHERE id = ? FOR SHARE`, [request.route.id]);
-  const options = await onboardingOptions(connection);
+  const options = await onboardingOptions(connection), runtime = (await resolveConfiguration(connection)).values.runtime;
   if (!route || route.probeStatus !== 'ready' || onboardingDigest(route) !== onboardingDigest(request.route)
     || options.agents.find(agent => agent.id === request.agentId)?.image !== request.agentImage
+    || !registeredAgentProbeMatches(runtime, request.agentId, { agentDefinition: request.agentDefinition })
     || options.verificationImage !== request.verificationImage) return false;
-  await execute(connection, `INSERT INTO harness_probes(executor_id, agent_id, image, route_id, route_revision, evidence) VALUES (?, ?, ?, ?, ?, ?)
+  await execute(connection, `INSERT INTO harness_probes(executor_id, agent_id, image, route_id, route_revision, evidence, agent_digest) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE evidence = VALUES(evidence), created_at = UTC_TIMESTAMP(6)`,
   [request.executorId, request.agentId, request.agentImage, route.id, route.revision,
-    JSON.stringify({ ...evidence, verificationImage: request.verificationImage })]);
+    JSON.stringify({ ...evidence, verificationImage: request.verificationImage,
+      ...(request.agentDefinition ? { agentDefinition: request.agentDefinition } : {}) }), registeredAgentDigest(runtime, request.agentId)]);
   return true;
 }
 
@@ -112,7 +125,7 @@ export class OnboardingStore {
   async createProject(key: string, input: ProjectCreationInput): Promise<ProjectCreationReceipt> {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) throw new DomainError('idempotency_key_required', 400);
     if (!input.name.trim() || input.name.length > 160) throw new DomainError('invalid_project_name', 400);
-    validateProfile(input.profile); assertAgent(input.agentId);
+    validateProfile(input.profile);
     if (input.profile.adapter !== 'general' || input.profile.language !== 'go') throw new DomainError('general_go_profile_required', 400);
     try {
       return await transaction(this.pool, async connection => {
@@ -126,6 +139,7 @@ export class OnboardingStore {
           [this.queuePrefix, key.toLowerCase()]);
         const existing = replay(request!, input);
         if (existing) return existing;
+        await assertAgent(connection, input.agentId);
         // Creation is paused, so missing probes do not spend tokens or prevent
         // saving configuration. Execution readiness is a separate, explicit gate.
         const routes = await rows<ModelRoute>(connection, `SELECT ${routeColumns} FROM model_routes WHERE id IN (?, ?) ORDER BY id FOR SHARE`,
@@ -163,7 +177,8 @@ export class OnboardingStore {
       ? { kind: request.kind, projectId: request.projectId, profileDigest: request.profileDigest, githubCredentialId: request.githubCredentialId,
         executorId: request.executorId }
       : { kind: request.kind, routeId: request.route.id, routeRevision: request.route.revision, agentId: request.agentId,
-        executorId: request.executorId, agentImage: request.agentImage, verificationImage: request.verificationImage };
+        executorId: request.executorId, agentImage: request.agentImage, verificationImage: request.verificationImage,
+        ...(request.agentDefinition ? { agentDefinition: request.agentDefinition } : {}) };
     const key = onboardingDigest(identity), id = randomUUID();
     await execute(connection, `INSERT INTO setup_checks(id, queue_prefix, kind, project_id, route_id, agent_id, request_key, request)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id`,
@@ -175,8 +190,8 @@ export class OnboardingStore {
   }
 
   queueHarness(routeId: string, agentId: string, executorId = 'primary'): Promise<string> {
-    assertAgent(agentId);
     return transaction(this.pool, async connection => {
+      await assertAgent(connection, agentId);
       const options = await onboardingOptions(connection), agentImage = options.agents.find(agent => agent.id === agentId)?.image;
       if (!agentImage) throw new DomainError('agent_image_not_configured', 409);
       if (!options.verificationImage) throw new DomainError('verification_image_not_ready', 409);
@@ -186,7 +201,9 @@ export class OnboardingStore {
       const [executor] = await rows(connection, "SELECT id FROM executors WHERE id = ? AND status = 'active' FOR SHARE", [executorId]);
       if (!executor) throw new DomainError('executor_not_ready', 409);
       if (!await activeExecutor(connection, executorId)) throw new DomainError('executor_not_ready', 409);
-      return this.enqueue(connection, { kind: 'harness', route, agentId, executorId, agentImage, verificationImage });
+      const agentDefinition = (await resolveConfiguration(connection)).values.runtime.agents?.find(agent => agent.id === agentId);
+      return this.enqueue(connection, { kind: 'harness', route, agentId, executorId, agentImage, verificationImage,
+        ...(agentDefinition ? { agentDefinition } : {}) });
     });
   }
 
@@ -301,10 +318,12 @@ export class OnboardingStore {
 
 // Do not persist provider exceptions, repository output, endpoints or secrets.
 const safeReasons = new Set([
-  'model_budget_exhausted', 'run_model_call_limit', 'model_request_failed', 'model_usage_missing',
+  'model_budget_exhausted', 'run_model_call_limit', 'attempt_model_call_limit', 'model_request_failed', 'model_usage_missing',
   'credential_not_found', 'credential_kind_mismatch', 'credential_decryption_failed', 'credential_store_not_ready',
   'repository_access_denied', 'repository_not_found', 'repository_branch_not_found', 'repository_profile_changed', 'github_read_unavailable',
   'repository_context_limit', 'repository_snapshot_incomplete', 'repository_go_module_invalid', 'repository_go_module_changed',
+  'repository_artifact_missing', 'repository_checkout_incomplete', 'repository_submodule_incomplete', 'repository_lfs_incomplete',
+  'repository_git_operation_failed', 'repository_archive_invalid', 'repository_link_escape', 'repository_link_invalid', 'repository_path_invalid',
   'repository_acceptance_package_missing', 'acceptance_mount_already_exists', 'acceptance_mount_not_in_snapshot',
   'invalid_acceptance_package', 'invalid_acceptance_contract', 'full_regression_required', 'invalid_repository_selected_path',
   'repository_tree_truncated', 'repository_too_large', 'repository_file_too_large', 'repository_snapshot_too_large',
@@ -314,6 +333,7 @@ const safeReasons = new Set([
   'invalid_repository_profile', 'verification_image_not_ready', 'agent_image_not_configured', 'coding_route_not_ready',
   'probe_configuration_changed', 'harness_probe_verification_failed', 'agent_image_mismatch', 'go_verification_contract_unavailable',
   'go_verification_contract_denied', 'agent_produced_no_change', 'unapproved_file_change', 'snapshot_path_denied', 'executor_payload_too_large',
+  'model_broker_storage_invalid', 'model_broker_directory_unsafe', 'executor_workspace_socket_path_too_long',
 ]);
 export function setupFailureReason(error: unknown): string {
   if (error instanceof Error && safeReasons.has(error.message)) return error.message;

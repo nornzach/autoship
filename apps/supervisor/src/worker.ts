@@ -6,14 +6,14 @@ import { DeliveryStore } from '../../../packages/store/src/delivery-store.js';
 import { resolveConfiguration } from '../../../packages/store/src/configuration-store.js';
 import { createDeliveryWorker } from '../../../packages/queue/src/queue.js';
 import { syncIssues } from './issue-sync.js';
-import { isWaitReason } from '../../../packages/core/src/recovery.js';
-import { ModelUnavailable } from '../../../packages/delivery/src/models.js';
+import { failureDisposition } from './worker-policy.js';
 import { DecisionUnavailable, PlanBlocked } from '../../../packages/delivery/src/live-models.js';
 import { reapSandboxes } from '../../../packages/delivery/src/sandbox.js';
 import { GitHubAdapter } from '../../../packages/delivery/src/github.js';
 import { createPipeline } from './pipeline.js';
 import { processSetupCheck } from './setup-checks.js';
 import type { ExecutionConfig } from '../../../packages/contracts/src/delivery.js';
+import { localExecutionEnabled } from '../../../packages/store/src/executor-store.js';
 
 const pool = createDatabase(), store = new Store(pool), delivery = new DeliveryStore(pool);
 const github = (config: ExecutionConfig) => GitHubAdapter.create(pool, config);
@@ -42,13 +42,13 @@ const worker = createDeliveryWorker(async message => {
   }
   catch (error) {
     const cause = error instanceof Error ? error.cause as { code?: unknown; output?: string } | undefined : undefined;
-    const reason = error instanceof Error && /^[a-z0-9_]+$/.test(error.message) ? error.message : 'external_operation_failed';
+    const { reason, retry, wait } = failureDisposition(claim.stage, error);
     console.error(JSON.stringify({ runId: claim.runId, stage: claim.stage, reason,
       detail: error instanceof Error ? error.message : String(error), exitCode: cause?.code,
       output: typeof cause?.output === 'string' ? cause.output.slice(-800) : undefined,
       stack: error instanceof Error ? error.stack?.split('\n').slice(0, 6).join(' | ') : undefined }));
-    if (!signal.aborted) await delivery.stop(claim, reason, error instanceof ModelUnavailable || reason === 'external_operation_failed', isWaitReason(reason),
-      error instanceof DecisionUnavailable ? { decisionId: error.decisionId }
+    if (!signal.aborted) await delivery.stop(claim, reason, retry, wait,
+      error instanceof DecisionUnavailable ? { decisionId: error.decisionId, responseReason: error.responseReason }
         : error instanceof PlanBlocked ? { excerpt: error.detail } : undefined);
   } finally { clearInterval(timer); active.delete(controller); }
 }, runtime.deliveryConcurrency);
@@ -71,7 +71,7 @@ try {
       if (!checking) checking = processSetupCheck(store, delivery).catch(() => console.error('setup_check_worker_failed')).finally(() => { checking = null; });
       // Preserve sandbox cleanup cadence independently of configurable Git intake.
       // Both operations remain serial in this existing maintenance loop.
-      if (performance.now() - lastSandboxReap >= 15000) {
+      if (localExecutionEnabled() && performance.now() - lastSandboxReap >= 15000) {
         lastSandboxReap = performance.now();
         await reapSandboxes();
       }

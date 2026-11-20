@@ -1,3 +1,5 @@
+import { isArtifactRef, type ArtifactRef } from '../../../packages/contracts/src/artifact.js';
+import { browserAcceptancePolicy } from '../../../packages/contracts/src/browser.js';
 import type { DeliveryData, ExecutionConfig, IssueResolutionCandidate, ModelRoute } from '../../../packages/contracts/src/delivery.js';
 import { githubContent } from '../../../packages/core/src/github-source.js';
 import { submissionDigest } from '../../../packages/core/src/invariants.js';
@@ -16,7 +18,8 @@ interface IssueResolutionOrigin { issueNumber: number; sourceDigest: string; }
 interface ResolutionInput {
   github: GitHubAdapter; delivery: DeliveryStore; config: ExecutionConfig; data: DeliveryData; claim: Claim;
   signal: AbortSignal; context: ModelContext; route: () => ModelRoute; issue: { title: string; body: string };
-  verify: (files: Record<string, string>, suffix: string, step: 'acceptance' | 'regression') => Promise<GeneralStepResult>;
+  verify: (files: Record<string, string>, suffix: string, step: 'acceptance' | 'regression', policyInput?: undefined,
+    browserBaseline?: import('../../../packages/contracts/src/browser.js').BrowserReceipt, source?: ArtifactRef) => Promise<GeneralStepResult>;
   rewriteAcceptance: (files: Record<string, string>, feedback: string) => Promise<NonNullable<DeliveryData['acceptance']>>;
 }
 
@@ -61,8 +64,9 @@ export async function resolveIssue({ github, delivery, config, data, claim, sign
       resolution.candidates = await historicalCandidates(github, config, issue.title);
       if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
     }
-    const main = await github.snapshot(config, profile);
-    const withTest = (files: Record<string, string>, test: NonNullable<DeliveryData['acceptance']>) => {
+    const main = await github.snapshot(config, profile, undefined, signal);
+    if (!('artifact' in main) || !isArtifactRef(main.artifact)) throw new Error('repository_artifact_missing');
+    const withTest = (files: Record<string, string>, test: { path: string; content: string }) => {
       if (Object.hasOwn(files, test.path) || test.path !== profile.verification.acceptance.mountPath) throw new Error('acceptance_manifest_changed');
       return { ...files, [test.path]: test.content };
     };
@@ -79,19 +83,23 @@ export async function resolveIssue({ github, delivery, config, data, claim, sign
       const { data: merged } = await github.api.git.getCommit({ ...target, commit_sha: candidate.mergeSha });
       if (merged.parents.length !== 1) { await reject('merge_parent_ambiguous'); continue; }
       const parentSha = merged.parents[0]!.sha;
-      const parent = await github.snapshot(config, profile, parentSha);
+      const parent = await github.snapshot(config, profile, parentSha, signal);
+      if (!('artifact' in parent) || !isArtifactRef(parent.artifact)) throw new Error('repository_artifact_missing');
       let independentlyVerified: GeneralStepResult | undefined;
       if (resolution.historical && !resolution.historicalAcceptance) {
         let feedback = 'Use these files as the historical parent. Write the smallest independent test that exercises every explicit requirement, including unchanged observable behavior. The historical parent should fail an assertion for the reported defect. Use the exact available API signatures.';
         for (let attempt = 1; attempt <= 2; attempt++) {
           acceptance = await rewriteAcceptance(parent.files, feedback);
-          const result = await verify(withTest(parent.files, acceptance), `resolution-history-${candidate.prNumber}-${attempt}`, 'acceptance');
-          if (result.assertionFailure && result.tests?.expected.length) {
+          const result = await verify(withTest(parent.files, acceptance), `resolution-history-${candidate.prNumber}-${attempt}`, 'acceptance', undefined, undefined, parent.artifact);
+          if (result.assertionFailure && result.tests?.expected.length && !result.review) {
             acceptance.tests = result.tests.expected;
             independentlyVerified = result;
             break;
           }
-          feedback += `\nPrevious test did not reproduce the issue: ${result.excerpt}`;
+          if (profile.verification.acceptance.kind === 'browser' && result.passed && !result.review) break;
+          feedback += result.review
+            ? `\nBrowser acceptance review rejected (coverage=${result.review.checks.coverage}, regions=${result.review.checks.regions}, outputs=${result.review.checks.outputs}). Assert every requested viewport, layout relation and preserved output.`
+            : `\nPrevious test did not reproduce the issue: ${result.excerpt}`;
         }
         if (!independentlyVerified) { await reject('baseline_not_reproduced'); continue; }
       }
@@ -101,28 +109,32 @@ export async function resolveIssue({ github, delivery, config, data, claim, sign
         for (let attempt = 1; attempt <= 2; attempt++) {
           acceptance = await rewriteAcceptance(parent.files, `${feedback}\nPrevious acceptance source:\n${originalAcceptance.content}`);
           if (acceptance.digest === originalAcceptance.digest) continue;
-          const result = await verify(withTest(parent.files, acceptance), `resolution-rewrite-${attempt}`, 'acceptance');
-          if (result.assertionFailure && result.tests?.expected.length) {
+          const result = await verify(withTest(parent.files, acceptance), `resolution-rewrite-${attempt}`, 'acceptance', undefined, undefined, parent.artifact);
+          if (result.assertionFailure && result.tests?.expected.length && !result.review) {
             acceptance.tests = result.tests.expected;
             resolution.coverageRepair.acceptance = acceptance;
             if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
             break;
           }
-          feedback += `\nPrevious generated test did not reproduce the issue: ${result.excerpt}`;
+          if (profile.verification.acceptance.kind === 'browser' && result.passed && !result.review) break;
+          feedback += result.review
+            ? `\nBrowser acceptance review rejected (coverage=${result.review.checks.coverage}, regions=${result.review.checks.regions}, outputs=${result.review.checks.outputs}). Assert every requested viewport, layout relation and preserved output.`
+            : `\nPrevious generated test did not reproduce the issue: ${result.excerpt}`;
         }
         if (!resolution.coverageRepair.acceptance) break;
       }
       if (!acceptance) throw new Error('verification_contract_changed');
-      const baseline = independentlyVerified ?? await verify(withTest(parent.files, acceptance), `resolution-parent-${candidate.prNumber}`, 'acceptance');
-      if (!baseline.assertionFailure || !sameTests(baseline, acceptance.tests)) { await reject('baseline_not_reproduced', baseline); continue; }
-      const current = await verify(withTest(main.files, acceptance), `resolution-main-${candidate.prNumber}`, 'acceptance');
+      const baseline = independentlyVerified ?? await verify(withTest(parent.files, acceptance), `resolution-parent-${candidate.prNumber}`, 'acceptance', undefined, undefined, parent.artifact);
+      if (!baseline.assertionFailure || baseline.review || !sameTests(baseline, acceptance.tests)) { await reject('baseline_not_reproduced', baseline); continue; }
+      const current = await verify(withTest(main.files, acceptance), `resolution-main-${candidate.prNumber}`, 'acceptance', undefined, baseline.browser, main.artifact);
       if (!current.passed || !sameTests(current, acceptance.tests)) { await reject('main_test_failed', current); continue; }
-      const merge = candidate.mergeSha === main.baseSha ? main : await github.snapshot(config, profile, candidate.mergeSha);
-      const after = merge === main ? current : await verify(withTest(merge.files, acceptance), `resolution-merged-${candidate.prNumber}`, 'acceptance');
+      const merge = candidate.mergeSha === main.baseSha ? main : await github.snapshot(config, profile, candidate.mergeSha, signal);
+      if (!('artifact' in merge) || !isArtifactRef(merge.artifact)) throw new Error('repository_artifact_missing');
+      const after = merge === main ? current : await verify(withTest(merge.files, acceptance), `resolution-merged-${candidate.prNumber}`, 'acceptance', undefined, baseline.browser, merge.artifact);
       if (!after.passed || !sameTests(after, acceptance.tests)) { await reject('merge_test_failed', after); continue; }
-      const mergeRegression = resolution.historical && merge !== main ? await verify(merge.files, 'resolution-merge-regression', 'regression') : null;
+      const mergeRegression = resolution.historical && merge !== main ? await verify(merge.files, 'resolution-merge-regression', 'regression', undefined, undefined, merge.artifact) : null;
       if (mergeRegression && !mergeRegression.passed) { await reject('merge_test_failed', mergeRegression); continue; }
-      const regression = await verify(main.files, 'resolution-regression', 'regression');
+      const regression = await verify(main.files, 'resolution-regression', 'regression', undefined, undefined, main.artifact);
       if (!regression.passed) throw new Error('baseline_regression_failed');
       if (resolution.historical) resolution.historicalAcceptance = acceptance;
       resolution.evidence = { ...candidate, mainSha: main.baseSha, parentSha, acceptanceDigest: acceptance.digest,
@@ -132,6 +144,74 @@ export async function resolveIssue({ github, delivery, config, data, claim, sign
       if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
       break;
     }
+    if (!resolution.evidence && !resolution.satisfied && resolution.historical && !resolution.afterDelivery
+      && profile.verification.acceptance.kind === 'browser' && data.browserReview?.allowed && data.browserReview.decisionId
+      && data.browserReview.policy === browserAcceptancePolicy) {
+      const review = data.browserReview;
+      const [frozen] = await rows<{ content: string; acceptanceDigest: string; tests: string[] }>(delivery.pool,
+        `SELECT evidence->>'$.acceptance' AS content, evidence->>'$.acceptanceDigest' AS acceptanceDigest,
+          JSON_EXTRACT(evidence, '$.tests.expected') AS tests
+        FROM stage_evidence WHERE project_id = ? AND run_id = ? AND stage = 'planning'
+          AND evidence->>'$.reason' = 'issue_not_reproducible' ORDER BY generation DESC LIMIT 1`,
+        [claim.projectId, claim.runId]);
+      if (frozen?.content && frozen.tests?.length && frozen.acceptanceDigest === review.acceptanceDigest
+        && frozen.acceptanceDigest === digest(frozen.content)) {
+        const current = await verify(withTest(main.files, { path: profile.verification.acceptance.mountPath, content: frozen.content }),
+          'resolution-already-satisfied', 'acceptance', undefined, review.browser, main.artifact);
+        if (current.passed && !current.review && current.browser && current.tests
+          && JSON.stringify(current.tests.expected.slice().sort()) === JSON.stringify(frozen.tests.slice().sort())) {
+          resolution.satisfied = { mainSha: main.baseSha, acceptanceDigest: frozen.acceptanceDigest, outputDigests: [current.digest],
+            browser: current.browser, tests: { expected: current.tests.expected, passed: current.tests.passed, failed: current.tests.failed },
+            reviewDecisionId: review.decisionId! };
+          if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+        }
+      }
+    }
+  }
+  const assertFresh = async (mainSha: string) => {
+    if (await head() !== mainSha) throw new Error('issue_resolution_main_changed');
+    const remote = await readIssue();
+    if (remote.state !== 'open') throw new Error('source_revision_changed');
+    signal.throwIfAborted();
+  };
+  const writeClosure = async (body: string, mainSha: string, outcome: string) => {
+    const actorId = await github.authenticatedActor();
+    const actions = await store.actions(claim);
+    if (actions.comment) {
+      const matches = (await github.api.paginate(github.api.issues.listComments, { ...endpoint, per_page: 100 })).filter(comment =>
+        comment.user?.id === Number(actions.comment!.actor_id) && comment.body === body && (!actions.comment!.ref || actions.comment!.ref === comment.html_url));
+      if (matches.length !== 1) throw new Error('issue_resolution_write_unknown');
+      await store.confirm(claim, 'comment', matches[0]!.html_url);
+      resolution.commentUrl = matches[0]!.html_url;
+    } else {
+      await assertFresh(mainSha);
+      if (!await store.begin(claim, config, resolution, 'comment', actorId)) throw new Error('issue_resolution_write_unknown');
+      signal.throwIfAborted();
+      const { data: comment } = await github.api.issues.createComment({ ...endpoint, body }).catch(() => { throw new Error('issue_resolution_write_unknown'); });
+      if (comment.user?.id !== actorId || comment.body !== body) throw new Error('issue_resolution_write_unknown');
+      await store.confirm(claim, 'comment', comment.html_url);
+      resolution.commentUrl = comment.html_url;
+    }
+    if (!actions.close) {
+      if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
+      await assertFresh(mainSha);
+      if (!await store.begin(claim, config, resolution, 'close', actorId)) throw new Error('issue_resolution_write_unknown');
+      signal.throwIfAborted();
+      await github.api.issues.update({ ...endpoint, state: 'closed', state_reason: 'completed' }).catch(() => { throw new Error('issue_resolution_write_unknown'); });
+    }
+    const closed = await readIssue();
+    if (closed.state !== 'closed' || closed.state_reason !== 'completed') throw new Error('issue_resolution_write_unknown');
+    await store.confirm(claim, 'close', closed.html_url);
+    resolution.issueUrl = closed.html_url;
+    await delivery.advance(claim, null, data, { outcome, ...resolution });
+  };
+  if (resolution.satisfied) {
+    const satisfied = resolution.satisfied;
+    if ((await readIssue()).state !== 'open') throw new Error('source_revision_changed');
+    if (await head() !== satisfied.mainSha) throw new Error('issue_resolution_main_changed');
+    const body = `AutoShip independently rechecked this issue against the current default branch. The frozen browser acceptance — independently reviewed as covering every requested viewport, layout relation and preserved calculation output — already passes on \`${satisfied.mainSha}\`, so no code change is needed.\n\n- Verified revision: \`${satisfied.mainSha}\`\n- Acceptance digest: \`${satisfied.acceptanceDigest}\`\n- Browser review decision: \`${satisfied.reviewDecisionId}\`\n\n<!-- autoship-issue-resolution:${claim.runId} -->`;
+    await writeClosure(body, satisfied.mainSha, 'issue_already_satisfied_on_main');
+    return;
   }
   const evidence = resolution.evidence;
   if (!evidence) {
@@ -165,39 +245,5 @@ export async function resolveIssue({ github, delivery, config, data, claim, sign
   }
   const verified = resolution.verified;
   const body = `AutoShip independently rechecked this issue. The same acceptance tests reproduced the reported behavior before [PR #${verified.prNumber}](${verified.prUrl}) and passed after its merge and on the current default branch. Repository regression checks also passed.\n\n- Merge: \`${verified.mergeSha}\`\n- Verified revision: \`${verified.mainSha}\`\n- Acceptance digest: \`${verified.acceptanceDigest}\`\n\n<!-- autoship-issue-resolution:${claim.runId} -->`;
-  const actorId = await github.authenticatedActor();
-  const assertFresh = async () => {
-    if (await head() !== verified.mainSha) throw new Error('issue_resolution_main_changed');
-    const remote = await readIssue();
-    if (remote.state !== 'open') throw new Error('source_revision_changed');
-    signal.throwIfAborted();
-  };
-  const actions = await store.actions(claim);
-  if (actions.comment) {
-    const matches = (await github.api.paginate(github.api.issues.listComments, { ...endpoint, per_page: 100 })).filter(comment =>
-      comment.user?.id === Number(actions.comment!.actor_id) && comment.body === body && (!actions.comment!.ref || actions.comment!.ref === comment.html_url));
-    if (matches.length !== 1) throw new Error('issue_resolution_write_unknown');
-    await store.confirm(claim, 'comment', matches[0]!.html_url);
-    resolution.commentUrl = matches[0]!.html_url;
-  } else {
-    await assertFresh();
-    if (!await store.begin(claim, config, resolution, 'comment', actorId)) throw new Error('issue_resolution_write_unknown');
-    signal.throwIfAborted();
-    const { data: comment } = await github.api.issues.createComment({ ...endpoint, body }).catch(() => { throw new Error('issue_resolution_write_unknown'); });
-    if (comment.user?.id !== actorId || comment.body !== body) throw new Error('issue_resolution_write_unknown');
-    await store.confirm(claim, 'comment', comment.html_url);
-    resolution.commentUrl = comment.html_url;
-  }
-  if (!actions.close) {
-    if (!await delivery.checkpoint(claim, data)) throw new Error('lease_lost');
-    await assertFresh();
-    if (!await store.begin(claim, config, resolution, 'close', actorId)) throw new Error('issue_resolution_write_unknown');
-    signal.throwIfAborted();
-    await github.api.issues.update({ ...endpoint, state: 'closed', state_reason: 'completed' }).catch(() => { throw new Error('issue_resolution_write_unknown'); });
-  }
-  const closed = await readIssue();
-  if (closed.state !== 'closed' || closed.state_reason !== 'completed') throw new Error('issue_resolution_write_unknown');
-  await store.confirm(claim, 'close', closed.html_url);
-  resolution.issueUrl = closed.html_url;
-  await delivery.advance(claim, null, data, { outcome: 'issue_resolved_on_main', ...resolution });
+  await writeClosure(body, verified.mainSha, 'issue_resolved_on_main');
 }

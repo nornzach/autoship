@@ -45,15 +45,17 @@ function decisionEventData(claim: Claim, id: string, callId: string) {
 }
 
 export function reserveDecision(context: DecisionContext, route: ModelRoute, policy: string,
-  requestDigest: string, legacyInputDigest: string): Promise<DecisionReservation> {
+  requestDigest: string, legacyInputDigest: string, priorRequestDigest?: string): Promise<DecisionReservation> {
   const { claim } = context;
   return transaction<DecisionReservation>(context.pool, async connection => {
     if (!await validClaim(connection, claim)) throw new Error('lease_lost');
     const routeDigest = decisionDigest({ id: route.id, revision: route.revision, provider: route.provider,
       model: route.model, endpoint: route.endpoint, credentialRef: route.credentialRef });
     // The identity deliberately excludes route, run and attempt: none may enable a resample.
-    const [decision] = await rows<DecisionRow>(connection, `SELECT * FROM decision_journal
-      WHERE project_id = ? AND policy = ? AND request_digest = ? FOR UPDATE`, [claim.projectId, policy, requestDigest]);
+    const matches = await rows<DecisionRow>(connection, `SELECT * FROM decision_journal
+      WHERE project_id = ? AND policy = ? AND request_digest IN (?, ?) FOR UPDATE`, [claim.projectId, policy, requestDigest, priorRequestDigest ?? requestDigest]);
+    if (matches.length > 1) throw new Error('decision_identity_conflict');
+    const decision = matches[0];
     if (decision) {
       if (decision.route_id !== route.id || decision.route_revision !== route.revision
         || decision.route_digest !== routeDigest) throw new Error('decision_route_changed');

@@ -63,7 +63,7 @@ function harness(sourcePresent = true) {
   const state = {
     data, action: action as typeof action | null, base: 'base', issue: { number: 1, title: 'Fix calculator', body: 'Incorrect result', state: 'open' },
     pr: { number: 7, html_url: prUrl, state: 'open', merged: false, merge_commit_sha: null as string | null,
-      merged_by: actor as typeof actor | null, user: actor,
+      merged_by: actor as typeof actor | null, user: actor, title: 'Fix calculator',
       body: `- Run: run\n- Grant: ${data.grantDigest}`,
       head: { sha: 'head', ref: 'autoship/run', repo: { full_name: config.repository } },
       base: { sha: 'base', ref: 'main', repo: { full_name: config.repository } } },
@@ -99,6 +99,10 @@ function harness(sourcePresent = true) {
     },
     async confirmAction(_claim: Claim, number: number, url: string) {
       log.push('confirm:publish'); assert.ok(state.action); state.action.pr_number = number; state.action.pr_url = url;
+    },
+    async registerPullSource(_claim: Claim, source: { repository: string; pullNumber: number; sourceDigest: string; headSha: string; baseSha: string; prUrl: string }) {
+      assert.equal(source.pullNumber, 7); assert.equal(source.headSha, 'head'); assert.equal(source.baseSha, 'base');
+      assert.equal(source.prUrl, prUrl); assert.match(source.sourceDigest, /^[a-f0-9]{64}$/);
     },
     async followupAction(_claim: Claim, kind: string, grant: string, ref?: string) { fence(kind, grant, ref); },
     async confirmFollowup(_claim: Claim, kind: string, ref: string) {

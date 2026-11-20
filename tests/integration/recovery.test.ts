@@ -17,6 +17,7 @@ import { createIntakeQueue } from '../../packages/queue/src/queue.js';
 import { createDatabase, createMigrationDatabase, execute, rows } from '../../packages/store/src/db.js';
 import { decisionDigest } from '../../packages/store/src/decision-journal.js';
 import { DeliveryStore } from '../../packages/store/src/delivery-store.js';
+import { IssueResolutionStore } from '../../packages/store/src/issue-resolution-store.js';
 import { enqueuePlanClosure } from '../../packages/store/src/plan-rejection-store.js';
 import { migrate } from '../../packages/store/src/migrate.js';
 import { Store } from '../../packages/store/src/store.js';
@@ -144,7 +145,7 @@ test('human semantic recovery in real MySQL', async suite => {
     } finally {
       // Cascading intervention FKs support existing cleanup, including running
       // the API red test against code/migrations without the new table.
-      for (const table of ['scope_claims', 'snapshot_files', 'stage_evidence', 'external_actions', 'github_sources', 'delivery_runs', 'project_execution',
+      for (const table of ['scope_claims', 'snapshot_files', 'stage_evidence', 'external_actions', 'github_sources', 'github_pr_reviews', 'github_pr_sources', 'delivery_runs', 'project_execution',
         'repository_profiles', 'audit_events', 'outbox_events', 'attempts', 'work_items', 'unit_runs', 'unit_sources', 'change_units', 'submissions']) {
         await execute(pool, `DELETE FROM ${table} WHERE project_id = ?`, [projectId]);
       }
@@ -199,6 +200,166 @@ test('human semantic recovery in real MySQL', async suite => {
       assert.equal((await store.runs(projectId, true)).length, 0);
       assert.equal((await evidence(fixture)).length, 1);
       assert.deepEqual((await store.events(projectId, '0')).map(event => event.kind), ['run.archived', 'run.unarchived']);
+    }));
+
+    await suite.test('a failed observing run stranded by the review-input bug gets one audited requeue', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+        await execute(pool, `UPDATE ${table} SET stage = 'observing', status = 'failed', reason = 'pr_review_source_missing' WHERE id = ?`, [id!]);
+      }
+      await execute(pool, 'UPDATE work_items SET attempt_count = 1, next_attempt_at = UTC_TIMESTAMP(6) WHERE id = ?', [workItemId]);
+      await delivery.awaken(projectId);
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [workItemId]))[0]!.status, 'queued');
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM unit_runs WHERE id = ?', [runId]))[0]!.status, 'queued');
+      const marker = async () => (await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'observation_review_input_fixed');
+      assert.equal((await marker()).length, 1);
+      await delivery.awaken(projectId);
+      assert.equal((await marker()).length, 1);
+    }));
+
+    await suite.test('the review ledger binds an observing-stage review to the registered published PR source', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      const attemptId = randomUUID(), owner = randomUUID();
+      await execute(pool, "UPDATE unit_runs SET stage = 'observing', status = 'running', reason = NULL WHERE id = ?", [runId]);
+      await execute(pool, "UPDATE work_items SET stage = 'observing', status = 'running', reason = NULL, generation = 2, lease_owner = ?, active_attempt_id = ?, lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 60 SECOND) WHERE id = ?", [owner, attemptId, workItemId]);
+      await execute(pool, "INSERT INTO attempts(id, project_id, work_item_id, generation, owner, status) VALUES (?, ?, ?, 2, ?, 'running')", [attemptId, projectId, workItemId, owner]);
+      await execute(pool, "UPDATE delivery_runs SET data = JSON_SET(data, '$.prNumber', 7, '$.prUrl', 'https://github.com/fixture/repository/pull/7', '$.headSha', ?, '$.baseSha', ?) WHERE project_id = ? AND run_id = ?", ['a'.repeat(40), 'b'.repeat(40), projectId, runId]);
+      const sourceDigest = digest({ title: 't', body: 'b', headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40) });
+      await execute(pool, "INSERT INTO github_pr_sources(project_id, repository, pull_number, source_digest, head_sha, base_sha, pr_url, run_id) VALUES (?, 'fixture/repository', 7, ?, ?, ?, 'https://github.com/fixture/repository/pull/7', ?)", [projectId, sourceDigest, 'a'.repeat(40), 'b'.repeat(40), runId]);
+      const claim = { projectId, runId, workItemId, attemptId, owner, generation: 2, stage: 'observing' as const };
+      const input = { pullNumber: 7, sourceDigest, headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40), grantDigest: digest({ g: 1 }), bodyDigest: digest({ b: 1 }), routeId: 'synthetic-code', routeRevision: 1 };
+      assert.equal((await delivery.beginPullRequestReview(claim, input)).status, 'started');
+      await assert.rejects(delivery.beginPullRequestReview(claim, { ...input, headSha: 'c'.repeat(40) }), /pr_review_source_changed/);
+    }));
+
+    await suite.test('observing review reconciles a pre-registration publish receipt into the PR source ledger', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      const attemptId = randomUUID(), owner = randomUUID();
+      await execute(pool, "UPDATE unit_runs SET stage = 'observing', status = 'running', reason = NULL WHERE id = ?", [runId]);
+      await execute(pool, "UPDATE work_items SET stage = 'observing', status = 'running', reason = NULL, generation = 2, lease_owner = ?, active_attempt_id = ?, lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 60 SECOND) WHERE id = ?", [owner, attemptId, workItemId]);
+      await execute(pool, "INSERT INTO attempts(id, project_id, work_item_id, generation, owner, status) VALUES (?, ?, ?, 2, ?, 'running')", [attemptId, projectId, workItemId, owner]);
+      await execute(pool, "UPDATE delivery_runs SET data = JSON_SET(data, '$.prNumber', 7, '$.prUrl', 'https://github.com/fixture/repository/pull/7', '$.headSha', ?, '$.baseSha', ?) WHERE project_id = ? AND run_id = ?", ['a'.repeat(40), 'b'.repeat(40), projectId, runId]);
+      const sourceDigest = digest({ title: 't', body: 'b', headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40) });
+      const claim = { projectId, runId, workItemId, attemptId, owner, generation: 2, stage: 'observing' as const };
+      const input = { pullNumber: 7, sourceDigest, headSha: 'a'.repeat(40), baseSha: 'b'.repeat(40), grantDigest: digest({ g: 1 }), bodyDigest: digest({ b: 1 }), routeId: 'synthetic-code', routeRevision: 1 };
+      assert.equal((await delivery.beginPullRequestReview(claim, input)).status, 'started');
+      const [ledger] = await rows<{ run_id: string; source_digest: string }>(pool, 'SELECT run_id, source_digest FROM github_pr_sources WHERE project_id = ? AND pull_number = 7', [projectId]);
+      assert.equal(ledger!.run_id, runId); assert.equal(ledger!.source_digest, sourceDigest);
+      await assert.rejects(delivery.beginPullRequestReview(claim, { ...input, headSha: 'c'.repeat(40), sourceDigest: digest({ other: 1 }) }), /pr_review_source_changed/);
+    }));
+
+    await suite.test('a lease_lost observing failure right after the review-input migration gets one bounded repair', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      const setFailed = async (reason: string, attempts: number) => {
+        for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+          await execute(pool, `UPDATE ${table} SET stage = 'observing', status = 'failed', reason = ? WHERE id = ?`, [reason, id!]);
+        }
+        await execute(pool, 'UPDATE work_items SET attempt_count = ?, next_attempt_at = UTC_TIMESTAMP(6) WHERE id = ?', [attempts, workItemId]);
+      };
+      const status = async () => (await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [workItemId]))[0]!.status;
+      const markers = async (reason: string) => (await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === reason).length;
+      await setFailed('lease_lost', 3);
+      await delivery.awaken(projectId);
+      assert.equal(await status(), 'failed');
+      await setFailed('pr_review_source_missing', 1);
+      await delivery.awaken(projectId);
+      assert.equal(await status(), 'queued');
+      assert.equal(await markers('observation_review_input_fixed'), 1);
+      await setFailed('pr_review_source_changed', 2);
+      await delivery.awaken(projectId);
+      assert.equal(await status(), 'queued');
+      assert.equal(await markers('observation_review_stage_fixed'), 1);
+      await setFailed('lease_lost', 4);
+      await delivery.awaken(projectId);
+      assert.equal(await status(), 'failed');
+      assert.equal(await markers('observation_review_stage_fixed'), 1);
+    }));
+
+    await suite.test('operator retries a failed observing run once per generation and unknown writes block it', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+        await execute(pool, `UPDATE ${table} SET stage = 'observing', status = 'failed', reason = 'pr_review_source_changed' WHERE id = ?`, [id!]);
+      }
+      const retry = (generation: number) => app.inject({ method: 'POST', url: `${base(fixture)}/retry-observation`, headers, payload: { generation } });
+      assert.equal((await retry(1)).statusCode, 409);
+      const first = await retry(2);
+      assert.equal(first.statusCode, 200, first.body);
+      const receipt = first.json();
+      assert.equal(receipt.stage, 'observing');
+      assert.equal((await rows<{ status: string; generation: number }>(pool, 'SELECT status, generation FROM work_items WHERE id = ?', [workItemId]))[0]!.status, 'queued');
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM unit_runs WHERE id = ?', [runId]))[0]!.status, 'queued');
+      assert.equal((await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'operator_observation_retry').length, 1);
+      const again = await retry(2);
+      assert.equal(again.statusCode, 200);
+      assert.equal(again.json().id, receipt.id);
+      assert.equal((await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'operator_observation_retry').length, 1);
+      for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+        await execute(pool, `UPDATE ${table} SET status = 'failed', reason = 'pr_review_source_changed' WHERE id = ?`, [id!]);
+      }
+      await execute(pool, "INSERT INTO external_actions(run_id, project_id, grant_digest, branch, status) VALUES (?, ?, 'grant', 'branch', 'unknown')", [runId, projectId]);
+      assert.equal((await retry(3)).statusCode, 409);
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [workItemId]))[0]!.status, 'failed');
+    }));
+
+    await suite.test('operator retries an invalid browser acceptance spec but not a go-test one', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      const setWait = async (kind: 'browser' | 'go-test') => {
+        fixture.data.profile!.verification.acceptance = kind === 'browser'
+          ? { kind: 'browser', mountPath: 'acceptance.spec.json', packageDir: '.', testPrefix: 'Acceptance', argv: ['node', 'test'] }
+          : { kind: 'go-test', mountPath: 'acceptance_test.go', packageDir: '.', testPrefix: 'TestRecovery', argv: ['go', 'test', '.'] };
+        await execute(pool, 'UPDATE delivery_runs SET data = ? WHERE project_id = ? AND run_id = ?', [JSON.stringify(fixture.data), projectId, runId]);
+        await execute(pool, 'INSERT INTO repository_profiles(project_id, profile) VALUES (?, ?) ON DUPLICATE KEY UPDATE profile = VALUES(profile)', [projectId, JSON.stringify(fixture.data.profile)]);
+        await execute(pool, "UPDATE unit_runs SET stage = 'planning', status = 'waiting_model_capacity', reason = 'acceptance_invalid' WHERE id = ?", [runId]);
+        await execute(pool, "UPDATE work_items SET stage = 'planning', status = 'waiting_model_capacity', reason = 'acceptance_invalid', generation = 2, lease_owner = NULL, lease_expires_at = NULL, active_attempt_id = NULL WHERE id = ?", [workItemId]);
+      };
+      const retry = (generation: number) => app.inject({ method: 'POST', url: `${base(fixture)}/retry-planning`, headers, payload: { generation } });
+      await setWait('go-test');
+      assert.equal((await retry(2)).statusCode, 409);
+      await setWait('browser');
+      const first = await retry(2);
+      assert.equal(first.statusCode, 200, first.body);
+      assert.equal(first.json().stage, 'planning');
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [workItemId]))[0]!.status, 'queued');
+      assert.equal((await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'operator_planning_retry').length, 1);
+    }));
+
+    await suite.test('operator replans a browser-acceptance-rejected planning wait without a scope change', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+        await execute(pool, `UPDATE ${table} SET reason = 'browser_acceptance_rejected' WHERE id = ?`, [id!]);
+      }
+      const input = { title: 'Synthetic recovery', body: 'Synthetic source.' };
+      const source = { issueNumber: 41, digest: submissionDigest(input) };
+      await execute(pool, 'INSERT INTO github_sources(project_id, run_id, issue_number, source_digest) VALUES (?, ?, 41, ?)', [projectId, runId, source.digest]);
+      await execute(pool, 'INSERT INTO repository_profiles(project_id, profile) VALUES (?, ?)', [projectId, JSON.stringify(fixture.data.profile)]);
+      const receipt = await store.submit(projectId, actorId, `replan-browser-${runId}`, input, source, fixture.config.revision, { runId, generation: 2 });
+      assert.notEqual(receipt.runId, runId);
+      assert.equal((await store.run(projectId, receipt.runId)).stage, 'intake');
+      assert.equal((await store.events(projectId, '0')).filter(event => event.kind === 'run.replanned').length, 1);
+      await assert.rejects(store.submit(projectId, actorId, `replan-browser-${runId}-again`, input, source, fixture.config.revision, { runId, generation: 2 }), /run_replan_unavailable/);
+      const nextWork = (await rows<{ id: string }>(pool, 'SELECT id FROM work_items WHERE run_id = ?', [receipt.runId]))[0]!.id;
+      for (const [table, id] of [['unit_runs', receipt.runId], ['work_items', nextWork]]) {
+        await execute(pool, `UPDATE ${table} SET stage = 'planning', status = 'waiting_model_capacity', reason = 'browser_acceptance_rejected' WHERE id = ?`, [id!]);
+      }
+      const retryUrl = `/api/projects/${projectId}/runs/${receipt.runId}/recovery/retry-planning`;
+      const firstRetry = await app.inject({ method: 'POST', url: retryUrl, headers, payload: { generation: 1 } });
+      assert.equal(firstRetry.statusCode, 200, firstRetry.body);
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [nextWork]))[0]!.status, 'queued');
+      const againRetry = await app.inject({ method: 'POST', url: retryUrl, headers, payload: { generation: 1 } });
+      assert.equal(againRetry.json().id, firstRetry.json().id);
+      assert.equal((await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'operator_planning_retry').length, 1);
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM unit_runs WHERE id = ?', [runId]))[0]!.status, 'cancelled');
+    }));
+
+    await suite.test('unknown external writes block the observing migration', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, workItemId } = fixture;
+      for (const [table, id] of [['unit_runs', runId], ['work_items', workItemId]]) {
+        await execute(pool, `UPDATE ${table} SET stage = 'observing', status = 'failed', reason = 'pr_review_source_missing' WHERE id = ?`, [id!]);
+      }
+      await execute(pool, 'UPDATE work_items SET attempt_count = 1, next_attempt_at = UTC_TIMESTAMP(6) WHERE id = ?', [workItemId]);
+      await execute(pool, "INSERT INTO external_actions(run_id, project_id, grant_digest, branch, status) VALUES (?, ?, 'grant', 'branch', 'unknown')", [runId, projectId]);
+      await delivery.awaken(projectId);
+      assert.equal((await rows<{ status: string }>(pool, 'SELECT status FROM work_items WHERE id = ?', [workItemId]))[0]!.status, 'failed');
     }));
 
     await suite.test('a completed internal rejection can post and close once under current GitHub authority, even after lost write responses', async () => withFixture('planning', async fixture => {
@@ -331,6 +492,91 @@ test('human semantic recovery in real MySQL', async suite => {
         await execute(pool, 'DELETE FROM model_calls WHERE id = ?', [callId]);
         await execute(pool, 'DELETE FROM model_budgets WHERE id = ?', [callId]);
         await execute(pool, "DELETE FROM system_configs WHERE scope_type = 'project' AND scope_id = ?", [projectId]);
+      }
+    }));
+
+    await suite.test('a browser issue already satisfied on main requeues and closes only under bound review authority', async () => withFixture('planning', async fixture => {
+      const { projectId, runId, config, data } = fixture;
+      const frozenContent = '{"version":1,"cases":[{"name":"MobileStacked","path":"/","width":390,"height":800,"ready":"body","actions":[],"assertions":[{"kind":"noHorizontalOverflow"}],"captures":[]}]}';
+      const acceptanceDigest = digest(frozenContent);
+      const browser = { policy: 'browser_geometry_v1' as const, specDigest: acceptanceDigest, browserVersion: 'synthetic-not-a-real-browser', observations: [] };
+      const frozenEvidence = { mode: 'live', reason: 'issue_not_reproducible', acceptance: frozenContent, acceptanceDigest,
+        tests: { expected: ['MobileStacked'], passed: ['MobileStacked'], failed: [], skipped: [] }, browser };
+      const reviewDecisionId = randomUUID(), callId = randomUUID(), sourceDigest = 'a'.repeat(64);
+      const workflow = { ...data.configuration!.values.workflow, delivery: 'github' };
+      const satisfied = { mainSha: data.baseSha!, acceptanceDigest, outputDigests: ['e'.repeat(64)], browser,
+        tests: { expected: ['MobileStacked'], passed: ['MobileStacked'], failed: [] }, reviewDecisionId };
+      const commentUrl = 'https://github.com/fixture/repository/issues/1#issuecomment-1', issueUrl = 'https://github.com/fixture/repository/issues/1';
+      try {
+        data.profile!.verification.acceptance = { kind: 'browser', mountPath: 'acceptance.spec.json', packageDir: '.', testPrefix: 'Acceptance', argv: ['node', 'test'] };
+        data.profile!.integration.merge = 'auto';
+        data.profile!.notify.issueComment = true;
+        data.decision = { outcome: 'as_requested' };
+        data.browserReview = { policy: 'browser_acceptance_v3', allowed: true, acceptanceDigest, baselineDigest: digest(browser),
+          inputDigest: sourceDigest, model: 'synthetic-not-an-external-call', decisionId: reviewDecisionId, browser, checks: { coverage: true, regions: true, outputs: true } };
+        data.issueResolution = { issueNumber: 1, sourceDigest, executionRevision: 1, workflowRevision: 1, authorizationEvidenceVersion: 3,
+          historical: true, historicalReplayVersion: 2, candidates: [] };
+        await saveData(fixture);
+        const setWaiting = async () => {
+          await execute(pool, "UPDATE unit_runs SET status='waiting_model_capacity', reason='issue_resolution_not_verified' WHERE project_id=? AND id=?", [projectId, runId]);
+          await execute(pool, "UPDATE work_items SET status='waiting_model_capacity', reason='issue_resolution_not_verified', lease_owner=NULL, lease_expires_at=NULL, active_attempt_id=NULL WHERE id=?", [fixture.workItemId]);
+        };
+        await setWaiting();
+        await execute(pool, 'UPDATE stage_evidence SET evidence=? WHERE run_id=?', [JSON.stringify(frozenEvidence), runId]);
+        await execute(pool, 'INSERT INTO github_sources(project_id, run_id, issue_number, source_digest) VALUES (?,?,1,?)', [projectId, runId, sourceDigest]);
+        await execute(pool, 'INSERT INTO repository_profiles(project_id, profile) VALUES (?,?)', [projectId, JSON.stringify(data.profile)]);
+        await execute(pool, "INSERT INTO system_configs(scope_type, scope_id, config_key, value_json) VALUES ('project',?,'workflow',?)", [projectId, JSON.stringify(workflow)]);
+        const resolutions = new IssueResolutionStore(pool);
+        const enqueue = () => resolutions.enqueue(config, runId, 1, sourceDigest, 1, 'Synthetic recovery');
+        // A denied browser review must never auto-close the issue.
+        await execute(pool, "UPDATE delivery_runs SET data=JSON_SET(data, '$.browserReview.allowed', FALSE) WHERE project_id=? AND run_id=?", [projectId, runId]);
+        assert.equal(await enqueue(), false);
+        await execute(pool, "UPDATE delivery_runs SET data=JSON_SET(data, '$.browserReview.allowed', TRUE) WHERE project_id=? AND run_id=?", [projectId, runId]);
+        // Without the frozen not-reproducible acceptance there is nothing to recheck on main.
+        await execute(pool, "UPDATE stage_evidence SET evidence=JSON_SET(evidence, '$.reason', 'acceptance_invalid') WHERE run_id=?", [runId]);
+        assert.equal(await enqueue(), false);
+        await execute(pool, 'UPDATE stage_evidence SET evidence=? WHERE run_id=?', [JSON.stringify(frozenEvidence), runId]);
+        // An already-satisfied resolution is not requeued again.
+        await execute(pool, "UPDATE delivery_runs SET data=JSON_SET(data, '$.issueResolution.satisfied', CAST(? AS JSON)) WHERE project_id=? AND run_id=?", [JSON.stringify(satisfied), projectId, runId]);
+        assert.equal(await enqueue(), false);
+        await execute(pool, "UPDATE delivery_runs SET data=JSON_REMOVE(data, '$.issueResolution.satisfied') WHERE project_id=? AND run_id=?", [projectId, runId]);
+        await setWaiting();
+        assert.equal(await enqueue(), true);
+        const [requeued] = await rows(pool, 'SELECT status, reason FROM unit_runs WHERE id=?', [runId]);
+        assert.deepEqual(requeued, { status: 'queued', reason: null });
+        const markers = (await store.events(projectId, '0')).filter(event => event.kind === 'stage.requeued' && event.data.reason === 'issue_resolution_satisfied_retry');
+        assert.equal(markers.length, 1);
+        // The closure ledger binds the completed browser review decision, not a fabricated PR judgment.
+        const claim = await claimQueued(fixture);
+        const saved = (await delivery.view(projectId, runId)).data!;
+        saved.issueResolution!.satisfied = satisfied;
+        await execute(pool, 'UPDATE delivery_runs SET data=? WHERE project_id=? AND run_id=?', [JSON.stringify(saved), projectId, runId]);
+        await assert.rejects(() => resolutions.begin(claim, config, saved.issueResolution!, 'comment', 1), /issue_resolution_authority_changed/);
+        await execute(pool, 'INSERT INTO model_budgets(id, limit_microusd, max_calls) VALUES (?,1,1)', [callId]);
+        await execute(pool, "INSERT INTO model_calls(id, budget_id, route_id, route_revision, purpose, request_digest, status, charged_microusd) VALUES (?,?, 'synthetic-decision',1,'planning',?,'completed',1)", [callId, callId, sourceDigest]);
+        const response = { model: 'synthetic', answers: {}, usage: { input_tokens: 1, output_tokens: 1 } };
+        await execute(pool, `INSERT INTO decision_journal(id, project_id, run_id, attempt_id, generation, policy, request_digest, route_id, route_revision, route_digest, model_call_id, status, response, response_digest)
+          SELECT ?, project_id, ?, id, 1, 'browser_acceptance_v3', ?, 'synthetic-decision', 1, ?, ?, 'completed', ?, ? FROM attempts WHERE work_item_id=? LIMIT 1`,
+          [reviewDecisionId, runId, sourceDigest, sourceDigest, callId, JSON.stringify(response), decisionDigest(response), fixture.workItemId]);
+        assert.equal(await resolutions.begin(claim, config, saved.issueResolution!, 'comment', 1), true);
+        // The terminal advance requires the satisfied evidence and both confirmed GitHub receipts.
+        const advanceData = { ...saved, issueResolution: { ...saved.issueResolution!, commentUrl, issueUrl } };
+        const withoutSatisfied = { ...advanceData.issueResolution! };
+        delete withoutSatisfied.satisfied;
+        await assert.rejects(() => delivery.advance(claim, null, { ...advanceData, issueResolution: withoutSatisfied }, { outcome: 'issue_already_satisfied_on_main' }), /issue_resolution_receipt_missing/);
+        await resolutions.confirm(claim, 'comment', commentUrl);
+        assert.equal(await resolutions.begin(claim, config, saved.issueResolution!, 'close', 1), true);
+        await resolutions.confirm(claim, 'close', issueUrl);
+        assert.equal(await delivery.advance(claim, null, advanceData, { outcome: 'issue_already_satisfied_on_main' }), true);
+        const [closed] = await rows(pool, 'SELECT status, reason FROM unit_runs WHERE id=?', [runId]);
+        assert.deepEqual(closed, { status: 'succeeded', reason: 'issue_already_satisfied_on_main' });
+      } finally {
+        for (const table of ['github_issue_resolution_actions', 'github_sources', 'decision_journal', 'repository_profiles']) {
+          await execute(pool, `DELETE FROM ${table} WHERE project_id=?`, [projectId]);
+        }
+        await execute(pool, 'DELETE FROM model_calls WHERE id=?', [callId]);
+        await execute(pool, 'DELETE FROM model_budgets WHERE id=?', [callId]);
+        await execute(pool, "DELETE FROM system_configs WHERE scope_type='project' AND scope_id=?", [projectId]);
       }
     }));
 

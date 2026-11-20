@@ -19,10 +19,10 @@ export const isPilotRoute = (draft: Pick<CustomRouteDraft, 'model' | 'endpoint'>
   originOf(draft.endpoint) === 'https://api.deepseek.com' && draft.model.trim() === 'deepseek-flash';
 
 export function customRouteProblem(draft: CustomRouteDraft, origins: string[] | undefined): string | null {
-  if (!draft.model.trim()) return '请填写上游模型名称。';
+  if (!draft.model.trim()) return '缺少模型名称';
   const origin = originOf(draft.endpoint);
-  if (!origin) return '地址必须是 HTTPS，且不含用户名、查询参数或片段。';
-  if (origins && !origins.includes(origin)) return `${origin} 尚未加入模型 Origin 允许列表。`;
+  if (!origin) return '公网地址需 HTTPS；本机、私网与容器网络可用 HTTP · 不含用户名、查询或片段';
+  if (origins && !origins.includes(origin)) return `${origin} 不在 Origin 允许列表`;
   if (isPilotRoute(draft) && !draft.inputUsd.trim() && !draft.outputUsd.trim()) return null;
   return priceProblem(draft.inputUsd, draft.outputUsd);
 }
@@ -44,14 +44,14 @@ export function CustomRouteFields({ value, onChange, disabled, origins }: {
   return <>
     <div className="form-grid">
       <label>接口协议<select value={value.protocol} disabled={disabled} onChange={event => set({ protocol: event.target.value as ModelProtocol })}>{protocolOptions.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}</select>
-        <span className="field-help">{protocol.hint}。实际请求路径：<code>{protocol.path}</code></span></label>
+        <span className="field-help">{protocol.hint} · 路径 <code>{protocol.path}</code></span></label>
       <label>上游模型名称<input value={value.model} required maxLength={160} disabled={disabled} placeholder="例如：claude-sonnet-4-5 / gpt-4.1 / qwen3-coder" onChange={event => set({ model: event.target.value })} /></label>
       <label>接口地址（Base URL）<input type="url" value={value.endpoint} required maxLength={512} disabled={disabled} placeholder="https://api.example.com/v1" onChange={event => set({ endpoint: event.target.value })} />
-        <span className="field-help">只填到 Base URL，不含具体路径。仅 HTTPS；Agent 不会拿到上游 Key，也不能自选地址。</span></label>
+        <span className="field-help">仅 Base URL · 公网 HTTPS / 私网 HTTP · Agent 无上游 Key</span></label>
       <label>输入单价（USD / 百万 token）<input type="number" min="0.0001" max="100000" step="any" required={!isPilotRoute(value)} value={value.inputUsd} disabled={disabled} onChange={event => set({ inputUsd: event.target.value })} /></label>
       <label>输出单价（USD / 百万 token）<input type="number" min="0.0001" max="100000" step="any" required={!isPilotRoute(value)} value={value.outputUsd} disabled={disabled} onChange={event => set({ outputUsd: event.target.value })} />
-        <span className="field-help">用于预算预留与结算，请按服务商公开价格填写（缓存命中按未命中计，偏保守）。</span></label>
+        <span className="field-help">按服务商公开价格填写 · 用于预留与结算</span></label>
     </div>
-    {missingOrigin && <p className="notice warning">{origin} 不在模型 Origin 允许列表中，保存会被拒绝。<Link to="/settings">前往运行资源添加</Link>后再回来保存。</p>}
+    {missingOrigin && <p className="notice warning">{origin} 不在 Origin 允许列表 · <Link to="/settings">前往添加</Link></p>}
   </>;
 }

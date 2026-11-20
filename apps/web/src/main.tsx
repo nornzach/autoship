@@ -30,7 +30,7 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false,
 function Workspace({ token, projects, pending, error, refresh, leaveGuard }: { token: string; projects: Project[]; pending: boolean; error: unknown; refresh: () => void; leaveGuard: SettingsLeaveGuard }) {
   const { projectId = '' } = useParams();
   if (pending) return <div className="empty-state" role="status">正在读取项目…</div>;
-  if (!projects.some(project => project.id === projectId)) return <div className="empty-state"><h1>无法打开此项目</h1><p>{error ? errorText(error) : '项目不存在，或当前账号无法访问。不会自动切换到其他项目。'}</p><code>{projectId}</code><div className="form-actions"><button className="quiet" onClick={refresh}>重新读取项目</button><Link className="primary" to="/projects">返回项目管理</Link></div></div>;
+  if (!projects.some(project => project.id === projectId)) return <div className="empty-state"><h1>无法打开此项目</h1><p>{error ? errorText(error) : '项目不存在或无权访问'}</p><code>{projectId}</code><div className="form-actions"><button className="quiet" onClick={refresh}>重新读取项目</button><Link className="primary" to="/projects">返回项目管理</Link></div></div>;
   return <Routes>
     <Route path="tasks/:runId?" element={<Tasks key={projectId} token={token} projectId={projectId} />} />
     <Route path="new" element={<Tasks key={projectId} token={token} projectId={projectId} />} />
@@ -54,7 +54,7 @@ function Dashboard({ session, signedOut }: { session: Session; signedOut: (messa
   const stream = useProjectEvents(token, project?.id ?? '');
   const creating = useIsMutating({ mutationKey: ['project-create'] }) > 0;
   const savingConfiguration = useIsMutating({ mutationKey: ['configuration-write'] }) > 0;
-  const logout = useMutation({ mutationFn: () => api(token, '/auth/logout', { method: 'POST' }), onSuccess: () => signedOut('已退出登录，服务端会话已撤销。') });
+  const logout = useMutation({ mutationFn: () => api(token, '/auth/logout', { method: 'POST' }), onSuccess: () => signedOut('已退出登录') });
   const busy = submission.isPending || creating || logout.isPending || savingConfiguration;
   const guard = (event: React.MouseEvent) => { if (busy) event.preventDefault(); };
   const exit = () => { if (!submission.isSubmitting() && !creating && !logout.isPending && settingsLeaveGuard.current?.() !== false) logout.mutate(); };
@@ -71,8 +71,8 @@ function Dashboard({ session, signedOut }: { session: Session; signedOut: (messa
     </aside>
     <div className="workspace-shell"><header className="workspace-top"><div className="workspace-brand"><strong>autoship</strong><span className="header-divider">/</span>
       <label className="sr-only" htmlFor="project">切换项目</label><select id="project" value={project?.id ?? ''} disabled={busy || query.isPending} onChange={event => navigate(event.target.value ? `/projects/${event.target.value}/tasks` : '/projects')}><option value="">项目管理</option>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
-    </div><div className="workspace-top-right">{project && <span className={`connection ${stream}`} role="status"><i />{{ live: '实时连接', connecting: '连接中', reconnecting: '连接中断 · 重连中', unauthorized: '会话已失效' }[stream]}</span>}<Link className="account-link" to="/account" onClick={guard} title={`账号：${session.user.username}`}><Icon name="account" size={15} /><span>{session.user.username}</span></Link></div></header>
-      {logout.error && <div className="inline-error" role="alert">退出尚未确认：{errorText(logout.error)} <button className="text-button" onClick={exit}>重试服务端退出</button></div>}
+    </div><div className="workspace-top-right">{project && <span className={`connection ${stream}`} role="status"><i />{{ live: '实时连接', connecting: '连接中', reconnecting: '重连中', unauthorized: '会话已失效' }[stream]}</span>}<Link className="account-link" to="/account" onClick={guard} title={`账号：${session.user.username}`}><Icon name="account" size={15} /><span>{session.user.username}</span></Link></div></header>
+      {logout.error && <div className="inline-error" role="alert">退出未确认 · {errorText(logout.error)} <button className="text-button" onClick={exit}>重试服务端退出</button></div>}
       <Routes>
         <Route path="/projects" element={<div className="standalone-page"><Projects projects={projects} pending={query.isPending} fetching={query.isFetching} error={query.error} refresh={() => void query.refetch()} /></div>} />
         <Route path="/projects/new" element={<div className="standalone-page"><ProjectWizard token={token} /></div>} />
@@ -92,7 +92,7 @@ function App() {
   const signedOut = (reason: string) => { setSession(null); setMessage(reason); queryClient.clear(); };
   useEffect(() => {
     if (!session) return;
-    const expired = (event: Event) => { if ((event as CustomEvent<string>).detail === session.token) signedOut('会话已失效，请重新登录。登录后将返回原目标页面。'); };
+    const expired = (event: Event) => { if ((event as CustomEvent<string>).detail === session.token) signedOut('会话已失效 · 请重新登录'); };
     window.addEventListener('autoship:session-expired', expired);
     return () => window.removeEventListener('autoship:session-expired', expired);
   }, [session]);

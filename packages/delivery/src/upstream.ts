@@ -8,6 +8,7 @@ import type { ModelResponse } from './live-models.js';
 type Obj = Record<string, unknown>;
 const text = (value: unknown) => typeof value === 'string' ? value : '';
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const tokenCount = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const parseArguments = (raw: unknown): unknown => {
   try { return JSON.parse(typeof raw === 'string' && raw ? raw : '{}'); } catch { return {}; }
 };
@@ -58,14 +59,17 @@ export function fromAnthropicResponse(result: Obj): ModelResponse {
     id: text(block.id), type: 'function', function: { name: text(block.name), arguments: JSON.stringify(block.input ?? {}) },
   }));
   const usage = (result.usage ?? {}) as Obj;
+  const input = tokenCount(usage.input_tokens), output = tokenCount(usage.output_tokens);
+  const cacheCreation = usage.cache_creation_input_tokens === undefined ? 0 : tokenCount(usage.cache_creation_input_tokens);
+  const cacheRead = usage.cache_read_input_tokens === undefined ? 0 : tokenCount(usage.cache_read_input_tokens);
   const stop = result.stop_reason;
   const finish = stop === 'tool_use' ? 'tool_calls' : stop === 'max_tokens' ? 'length' : stop === 'end_turn' || stop === 'stop_sequence' ? 'stop' : text(stop) || 'unknown';
   return {
     id: text(result.id), model: text(result.model),
     choices: [{ index: 0, finish_reason: finish, message: { role: 'assistant', content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) } }],
     // Cache reads/writes are billed differently; counting them as input keeps the estimate conservative.
-    usage: { input_tokens: count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.cache_read_input_tokens),
-      output_tokens: count(usage.output_tokens) },
+    usage: { ...(input !== undefined && cacheCreation !== undefined && cacheRead !== undefined
+      ? { input_tokens: input + cacheCreation + cacheRead } : {}), ...(output !== undefined ? { output_tokens: output } : {}) },
   };
 }
 
@@ -106,11 +110,12 @@ export function fromResponsesResponse(result: Obj): ModelResponse {
     id: text(item.call_id) || text(item.id), type: 'function', function: { name: text(item.name), arguments: text(item.arguments) || '{}' },
   }));
   const usage = (result.usage ?? {}) as Obj;
+  const input = tokenCount(usage.input_tokens), outputTokens = tokenCount(usage.output_tokens);
   const finish = result.status === 'incomplete' ? 'length' : result.status === 'completed' ? (toolCalls.length ? 'tool_calls' : 'stop') : 'unknown';
   return {
     id: text(result.id), model: text(result.model),
     choices: [{ index: 0, finish_reason: finish, message: { role: 'assistant', content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) } }],
-    usage: { input_tokens: count(usage.input_tokens), output_tokens: count(usage.output_tokens) },
+    usage: { ...(input !== undefined ? { input_tokens: input } : {}), ...(outputTokens !== undefined ? { output_tokens: outputTokens } : {}) },
   };
 }
 

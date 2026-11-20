@@ -14,9 +14,13 @@ import { assertWriteScope, externalPullAuthority, revokeClosedPullRequest } from
 import { executionEvent } from '../../core/src/telemetry.js';
 import { planVersion, generalPlanVersion, planCounterexamplePolicy, supersededPlanVersions, codingVersion } from '../../core/src/pilot-policy.js';
 import { digest } from '../../delivery/src/models.js';
+import { archiveTextFiles } from '../../delivery/src/repository-archive.js';
+import { isArtifactRef, type ArtifactRef } from '../../contracts/src/artifact.js';
+import { artifactScope, readArtifact } from './artifact-store.js';
 import type { Stage } from '../../contracts/src/index.js';
 import type { ClosedPullRequest, DecisionModelResponse, DeliveryData, DeliveryView, ExecutionConfig, ExecutionSelection, FollowupKind, ModelRoute, ReleaseFollowup } from '../../contracts/src/delivery.js';
-import { validateProfile } from '../../contracts/src/profile.js';
+import { validateProfile, verificationPolicy } from '../../contracts/src/profile.js';
+import { browserVerificationValid } from '../../delivery/src/browser-verification.js';
 import type { RepositoryProfile } from '../../contracts/src/profile.js';
 import { execute, rows, transaction } from './db.js';
 import { appendEvent, lockProject, schedule } from './store.js';
@@ -28,7 +32,7 @@ const routeColumns = `id, name, role, provider, model, endpoint, credential_ref 
 const configColumns = `project_id AS projectId, revision, enabled, mode, repository, base_branch AS baseBranch,
   decision_route AS decisionRoute, coding_route AS codingRoute, fallback_route AS fallbackRoute, agent_id AS agentId,
   executor_id AS executorId, github_credential_id AS githubCredentialId`;
-type Snapshot = { files: Record<string, string>; blobShas: Record<string, string> };
+type Snapshot = { files: Record<string, string>; blobShas: Record<string, string>; artifact?: ArtifactRef };
 
 async function scopeOwners(connection: PoolConnection, projectId: string, scope: readonly string[]) {
   if (!scope.length) return [];
@@ -48,9 +52,24 @@ async function scopeOwners(connection: PoolConnection, projectId: string, scope:
     WHERE project_id = ? AND (resource IN (${[...resources].map(() => '?').join(',')})${repositoryMatch})`, [projectId, ...resources, ...repositories]);
 }
 
-async function persistSnapshot(connection: PoolConnection, claim: Claim, snapshot: Snapshot): Promise<void> {
-  // Snapshot rows commit with the claim-validated data and journal, never separately.
+async function persistSnapshot(connection: PoolConnection, claim: Claim, data: DeliveryData, snapshot: Snapshot): Promise<void> {
+  if (!isDeepStrictEqual(data.repositoryArtifact, snapshot.artifact)) throw new DomainError('artifact_ref_mismatch', 409);
+  if (snapshot.artifact !== undefined) {
+    const ref = snapshot.artifact;
+    if (!isArtifactRef(ref)) throw new DomainError('artifact_ref_invalid', 409);
+    // Use the claim's connection: never stream an archive or acquire another
+    // pool connection while holding the project lock. Ready is not manufactured here.
+    const [artifact] = await rows<{ id: string; project_id: string | null; state: string; digest: string | null; byte_size: string | number }>(connection,
+      'SELECT id, project_id, state, digest, byte_size FROM source_artifacts WHERE id = ? FOR SHARE', [ref.id]);
+    if (!artifact || artifact.state !== 'ready' || artifact.project_id !== claim.projectId
+      || !isDeepStrictEqual(ref, { id: artifact.id, digest: artifact.digest, bytes: Number(artifact.byte_size) })) {
+      throw new DomainError('artifact_unavailable', 409);
+    }
+  }
+  // Snapshot references/legacy rows commit with the claim-validated data and
+  // journal. Full repositories must never be copied into the legacy text table.
   await execute(connection, 'DELETE FROM snapshot_files WHERE run_id = ?', [claim.runId]);
+  if (snapshot.artifact !== undefined) return;
   for (const [path, content] of Object.entries(snapshot.files)) {
     await execute(connection, 'INSERT INTO snapshot_files(project_id, run_id, path, content, bytes, blob_sha) VALUES (?, ?, ?, ?, ?, ?)',
       [claim.projectId, claim.runId, path, content, Buffer.byteLength(content), snapshot.blobShas[path] ?? '']);
@@ -100,8 +119,24 @@ export class DeliveryStore {
       return profile;
     });
   }
-  async snapshotFiles(runId: string): Promise<Record<string, string>> {
+  async snapshotFiles(runId: string, signal?: AbortSignal): Promise<Record<string, string>> {
+    signal?.throwIfAborted();
+    const [run] = await rows<{ project_id: string; data: DeliveryData }>(this.pool, 'SELECT project_id, data FROM delivery_runs WHERE run_id = ?', [runId]);
+    signal?.throwIfAborted();
+    if (run?.data.repositoryArtifact !== undefined) {
+      const ref = run.data.repositoryArtifact;
+      if (!isArtifactRef(ref)) throw new DomainError('artifact_ref_invalid', 409);
+      const scope = await artifactScope(this.pool, ref.id);
+      signal?.throwIfAborted();
+      if (scope?.projectId !== run.project_id || !isDeepStrictEqual(scope.ref, ref)) throw new DomainError('artifact_unavailable', 409);
+      // archiveTextFiles exhausts readArtifact, including its final size/hash check.
+      // This is only the model text view; the full repository stays in the artifact.
+      const files = await archiveTextFiles(readArtifact(this.pool, ref, signal ? { signal } : {}));
+      signal?.throwIfAborted();
+      return files;
+    }
     const files = await rows<{ path: string; content: string }>(this.pool, 'SELECT path, content FROM snapshot_files WHERE run_id = ?', [runId]);
+    signal?.throwIfAborted();
     return Object.fromEntries(files.map(file => [file.path, file.content]));
   }
   async select(projectId: string, selection: ExecutionSelection): Promise<ExecutionConfig> {
@@ -355,6 +390,32 @@ export class DeliveryStore {
               AND CAST(e.data->>'$.generation' AS UNSIGNED) = work_items.generation - 1)
             AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.run_id = work_items.run_id AND e.kind = 'stage.requeued'
               AND e.data->>'$.reason' = 'release_grant_encoding_fixed'))
+          OR (status = 'failed' AND stage = 'observing' AND reason = 'pr_review_source_missing' AND attempt_count < 3
+            AND active_attempt_id IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM external_actions a WHERE a.project_id = work_items.project_id AND a.run_id = work_items.run_id AND a.status = 'unknown')
+            AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.project_id = work_items.project_id AND e.run_id = work_items.run_id
+              AND e.kind = 'stage.requeued' AND e.data->>'$.reason' = 'observation_review_input_fixed'))
+          OR (status IN ('failed', 'waiting_model_capacity') AND stage = 'observing' AND reason IN ('lease_lost', 'pr_review_source_changed') AND attempt_count < 6
+            AND active_attempt_id IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+            AND EXISTS (SELECT 1 FROM audit_events e WHERE e.project_id = work_items.project_id AND e.run_id = work_items.run_id
+              AND e.kind = 'stage.requeued' AND e.data->>'$.reason' = 'observation_review_input_fixed')
+            AND NOT EXISTS (SELECT 1 FROM external_actions a WHERE a.project_id = work_items.project_id AND a.run_id = work_items.run_id AND a.status = 'unknown')
+            AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.project_id = work_items.project_id AND e.run_id = work_items.run_id
+              AND e.kind = 'stage.requeued' AND e.data->>'$.reason' = 'observation_review_stage_fixed'))
+          OR (status = 'failed' AND stage = 'planning' AND reason = 'invalid_executor_job_step' AND attempt_count < 6
+            AND active_attempt_id IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+            AND EXISTS (SELECT 1 FROM delivery_runs d WHERE d.project_id = work_items.project_id AND d.run_id = work_items.run_id
+              AND d.data->>'$.issueResolution.historical' = 'true' AND d.data->>'$.browserReview.allowed' = 'true'
+              AND d.data->>'$.profile.verification.acceptance.kind' = 'browser')
+            AND NOT EXISTS (SELECT 1 FROM external_actions a WHERE a.project_id = work_items.project_id AND a.run_id = work_items.run_id AND a.status = 'unknown')
+            AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.project_id = work_items.project_id AND e.run_id = work_items.run_id
+              AND e.kind = 'stage.requeued' AND e.data->>'$.reason' = 'resolution_step_key_fixed'))
+          OR (status = 'waiting_model_capacity' AND stage = 'publishing' AND reason = 'browser_verification_missing' AND attempt_count < 6
+            AND active_attempt_id IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+            AND EXISTS (SELECT 1 FROM delivery_runs d WHERE d.project_id = work_items.project_id AND d.run_id = work_items.run_id
+              AND d.data->>'$.profile.verification.acceptance.kind' = 'browser' AND JSON_LENGTH(d.data, '$.verification.browserReceipts') > 0)
+            AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.project_id = work_items.project_id AND e.run_id = work_items.run_id
+              AND e.kind = 'stage.requeued' AND e.data->>'$.reason' = 'browser_receipt_order_fixed'))
           OR (status = 'failed' AND stage = 'coding' AND reason = 'source_policy_denied' AND attempt_count < 3
             AND NOT EXISTS (SELECT 1 FROM external_actions a WHERE a.run_id = work_items.run_id)
             AND NOT EXISTS (SELECT 1 FROM stage_evidence e WHERE e.run_id = work_items.run_id AND e.stage = 'coding'))
@@ -466,6 +527,18 @@ export class DeliveryStore {
         }
         if (item.reason === 'scope_changed') await appendEvent(connection, projectId, item.run_id, 'stage.requeued', {
           stage: item.stage, reason: 'internal_scope_retry',
+        });
+        if (item.reason === 'pr_review_source_missing') await appendEvent(connection, projectId, item.run_id, 'stage.requeued', {
+          stage: item.stage, reason: 'observation_review_input_fixed', generation: item.generation,
+        });
+        if ((item.reason === 'lease_lost' || item.reason === 'pr_review_source_changed') && item.stage === 'observing') await appendEvent(connection, projectId, item.run_id, 'stage.requeued', {
+          stage: item.stage, reason: 'observation_review_stage_fixed', generation: item.generation,
+        });
+        if (item.reason === 'invalid_executor_job_step' && item.stage === 'planning') await appendEvent(connection, projectId, item.run_id, 'stage.requeued', {
+          stage: item.stage, reason: 'resolution_step_key_fixed', generation: item.generation,
+        });
+        if (item.reason === 'browser_verification_missing' && item.stage === 'publishing') await appendEvent(connection, projectId, item.run_id, 'stage.requeued', {
+          stage: item.stage, reason: 'browser_receipt_order_fixed', generation: item.generation,
         });
         if (item.reason === 'plan_author_invalid') {
           const [saved] = await rows<{ data: DeliveryData }>(connection, 'SELECT data FROM delivery_runs WHERE project_id = ? AND run_id = ?', [projectId, item.run_id]);
@@ -726,6 +799,16 @@ export class DeliveryStore {
         if (!receipts.some(receipt => receipt.kind === 'comment' && receipt.ref === resolution.commentUrl)
           || !receipts.some(receipt => receipt.kind === 'close' && receipt.ref === resolution.issueUrl)) throw new Error('issue_resolution_receipt_missing');
       }
+      if (evidence.outcome === 'issue_already_satisfied_on_main') {
+        const resolution = data.issueResolution;
+        if (next || claim.stage !== 'planning' || !resolution?.historical || !resolution.satisfied
+          || !resolution.commentUrl || !resolution.issueUrl) throw new Error('issue_resolution_receipt_missing');
+        const receipts = await rows<{ kind: string; ref: string }>(connection, `SELECT kind, ref FROM github_issue_resolution_actions
+          WHERE project_id = ? AND run_id = ? AND issue_number = ? AND source_digest = ? AND ref IS NOT NULL`,
+          [claim.projectId, claim.runId, resolution.issueNumber, resolution.sourceDigest]);
+        if (!receipts.some(receipt => receipt.kind === 'comment' && receipt.ref === resolution.commentUrl)
+          || !receipts.some(receipt => receipt.kind === 'close' && receipt.ref === resolution.issueUrl)) throw new Error('issue_resolution_receipt_missing');
+      }
       const isPullClosure = evidence.outcome === 'pr_declined_closed' || evidence.outcome === 'pr_reviewed_draft_closed';
       if (evidence.closeout || isPullClosure) {
         const closeout = data.declinedPullCloseout;
@@ -744,8 +827,8 @@ export class DeliveryStore {
           throw new Error('pr_decline_receipt_changed');
         }
       }
+      if (snapshot) await persistSnapshot(connection, claim, data, snapshot);
       await execute(connection, 'UPDATE delivery_runs SET data = ? WHERE project_id = ? AND run_id = ?', [JSON.stringify(data), claim.projectId, claim.runId]);
-      if (snapshot) await persistSnapshot(connection, claim, snapshot);
       await execute(connection, `INSERT INTO stage_evidence(id, project_id, run_id, stage, generation, evidence)
         VALUES (?, ?, ?, ?, ?, ?)`, [randomUUID(), claim.projectId, claim.runId, claim.stage, claim.generation, JSON.stringify(evidence)]);
       await execute(connection, `UPDATE work_items SET status = 'succeeded', reason = NULL,
@@ -768,7 +851,7 @@ export class DeliveryStore {
           await schedule(connection, work!);
         }
       }
-      const terminal = evidence.outcome === 'internally_verified' || evidence.outcome === 'issue_resolved_on_main' || evidence.outcome === 'issue_plan_declined'
+      const terminal = evidence.outcome === 'internally_verified' || evidence.outcome === 'issue_resolved_on_main' || evidence.outcome === 'issue_already_satisfied_on_main' || evidence.outcome === 'issue_plan_declined'
         || claim.stage === 'relations' && evidence.outcome === 'issue_intake_denied'
         || evidence.outcome === 'issue_contract_preserved' || evidence.outcome === 'issue_unverified_declined'
         || claim.stage === 'pr_review' && (isPullClosure || evidence.outcome === 'pr_intake_denied') ? String(evidence.outcome) : null;
@@ -851,6 +934,7 @@ export class DeliveryStore {
       // snapshot. The intake decision, scope and frozen configuration are retained.
       const nextData: DeliveryData = { ...data, replanCount: replanCount + 1 };
       delete nextData.baseSha; delete nextData.baseTree; delete nextData.snapshotMeta;
+      delete nextData.repositoryArtifact; delete nextData.repositoryFileModes;
       delete nextData.plan; delete nextData.plannedPaths; delete nextData.planAuthor; delete nextData.planDecision;
       delete nextData.planCorrection;
       delete nextData.requirementDecision; delete nextData.requirementAnalysis; delete nextData.effectiveIssue;
@@ -966,8 +1050,8 @@ export class DeliveryStore {
   async checkpoint(claim: Claim, data: DeliveryData, snapshot?: Snapshot): Promise<boolean> {
     return transaction(this.pool, async connection => {
       if (!await validClaim(connection, claim)) return false;
+      if (snapshot) await persistSnapshot(connection, claim, data, snapshot);
       await execute(connection, 'UPDATE delivery_runs SET data = ? WHERE project_id = ? AND run_id = ?', [JSON.stringify(data), claim.projectId, claim.runId]);
-      if (snapshot) await persistSnapshot(connection, claim, snapshot);
       await appendEvent(connection, claim.projectId, claim.runId, 'delivery.checkpointed', { stage: claim.stage, attemptId: claim.attemptId, generation: claim.generation });
       return true;
     });
@@ -1043,7 +1127,8 @@ export class DeliveryStore {
       if (!pull || !data.grantDigest || !data.verification?.passed || !data.verification.baselineFailed || !data.acceptance?.tests?.length
         || data.profile?.integration.merge !== 'auto' || data.profile.integration.method !== 'squash' || !data.profile.ci
         || data.prReview?.findings.length !== 0 || data.decision?.allowed !== true) throw new Error('pr_merge_evidence_missing');
-      if (data.reviewDecision?.allowed !== true && (data.verification.policy !== 'go_test_events_v1'
+      if (!browserVerificationValid(data)) throw new Error('pr_merge_evidence_missing');
+      if (data.reviewDecision?.allowed !== true && (data.verification.policy !== verificationPolicy(data.profile)
         || data.verification.digest !== data.artifactDigest || data.verification.image !== data.profile.verification.image
         || data.verification.runs < (data.configuration?.values.workflow.acceptanceRuns ?? 2)
         || !data.verification.policyDigest || !data.verification.regressionDigest
@@ -1070,16 +1155,42 @@ export class DeliveryStore {
       await appendEvent(connection, claim.projectId, claim.runId, 'stage.progress', { stage: claim.stage, outcome: 'external_pr_verified', generation: claim.generation, pullNumber: pull.number });
     });
   }
+  async registerPullSource(claim: Claim, source: { repository: string; pullNumber: number; sourceDigest: string; headSha: string; baseSha: string; prUrl: string }): Promise<void> {
+    await transaction(this.pool, async connection => {
+      if (!await validClaim(connection, claim)) throw new Error('lease_lost');
+      const [existing] = await rows<{ run_id: string; source_digest: string }>(connection,
+        'SELECT run_id, source_digest FROM github_pr_sources WHERE project_id = ? AND pull_number = ? FOR UPDATE', [claim.projectId, source.pullNumber]);
+      if (existing) {
+        if (existing.run_id !== claim.runId || existing.source_digest !== source.sourceDigest) throw new Error('pr_review_source_changed');
+        return;
+      }
+      await execute(connection, `INSERT INTO github_pr_sources(project_id, repository, pull_number, source_digest, head_sha, base_sha, pr_url, run_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [claim.projectId, source.repository, source.pullNumber, source.sourceDigest, source.headSha, source.baseSha, source.prUrl, claim.runId]);
+    });
+  }
   async beginPullRequestReview(claim: Claim, input: { pullNumber: number; sourceDigest: string; headSha: string; baseSha: string;
     grantDigest: string; bodyDigest: string; routeId: string; routeRevision: number }): Promise<
       { status: 'started' } | { status: 'unknown' } | { status: 'confirmed'; result: NonNullable<DeliveryData['prReview']> }> {
     return transaction(this.pool, async connection => {
-      if (claim.stage !== 'pr_review' || !await validClaim(connection, claim)) throw new DomainError('lease_lost', 409);
+      if (!['pr_review', 'observing'].includes(claim.stage) || !await validClaim(connection, claim)) throw new DomainError('lease_lost', 409);
       const [source] = await rows<{ run_id: string; head_sha: string; base_sha: string }>(connection,
         `SELECT run_id, head_sha, base_sha FROM github_pr_sources
           WHERE project_id = ? AND pull_number = ? AND source_digest = ? FOR UPDATE`,
         [claim.projectId, input.pullNumber, input.sourceDigest]);
-      if (!source || source.run_id !== claim.runId || source.head_sha !== input.headSha || source.base_sha !== input.baseSha) {
+      if (!source && claim.stage === 'observing') {
+        // Runs published before ledger registration reconcile the frozen publish
+        // receipt against the live-verified digest instead of stranding.
+        const [saved] = await rows<{ config: ExecutionConfig; data: DeliveryData }>(connection,
+          'SELECT config, data FROM delivery_runs WHERE project_id = ? AND run_id = ? FOR UPDATE', [claim.projectId, claim.runId]);
+        const published = saved?.data;
+        if (!saved || published?.prNumber !== input.pullNumber || published?.headSha !== input.headSha
+          || published?.baseSha !== input.baseSha || !published?.prUrl || published?.externalPull || published?.integration?.merged) {
+          throw new DomainError('pr_review_source_changed', 409);
+        }
+        await execute(connection, `INSERT INTO github_pr_sources(project_id, repository, pull_number, source_digest, head_sha, base_sha, pr_url, run_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [claim.projectId, saved.config.repository, input.pullNumber, input.sourceDigest,
+          input.headSha, input.baseSha, published.prUrl, claim.runId]);
+      } else if (!source || source.run_id !== claim.runId || source.head_sha !== input.headSha || source.base_sha !== input.baseSha) {
         throw new DomainError('pr_review_source_changed', 409);
       }
       const [existing] = await rows<{ run_id: string; head_sha: string; grant_digest: string; body_digest: string;
@@ -1132,7 +1243,7 @@ export class DeliveryStore {
   async beginPullRequestReviewAction(claim: Claim, input: { pullNumber: number; sourceDigest: string; headSha: string; baseSha: string;
     grantDigest: string; bodyDigest: string }): Promise<{ status: 'started' } | { status: 'unknown'; actorId: string } | { status: 'confirmed'; reviewId: string; reviewUrl: string }> {
     return transaction(this.pool, async connection => {
-      if (claim.stage !== 'pr_review' || !await validClaim(connection, claim)) throw new DomainError('lease_lost', 409);
+      if (!['pr_review', 'observing'].includes(claim.stage) || !await validClaim(connection, claim)) throw new DomainError('lease_lost', 409);
       const [source] = await rows<{ run_id: string; head_sha: string; base_sha: string }>(connection,
         `SELECT run_id, head_sha, base_sha FROM github_pr_sources
           WHERE project_id = ? AND pull_number = ? AND source_digest = ? FOR UPDATE`,
@@ -1228,7 +1339,7 @@ export class DeliveryStore {
         VALUES (?, ?, ?, ?, ?, ?)`, [randomUUID(), claim.projectId, claim.runId, claim.stage, claim.generation, JSON.stringify(evidence)]);
     });
   }
-  async recordEvent(claim: Claim, kind: 'delivery.notified' | 'delivery.notification_skipped' | 'delivery.merged' | 'stage.progress', data: Record<string, unknown>): Promise<void> {
+  async recordEvent(claim: Claim, kind: 'delivery.notified' | 'delivery.notification_skipped' | 'delivery.merged' | 'delivery.review_posted' | 'delivery.review_skipped' | 'stage.progress', data: Record<string, unknown>): Promise<void> {
     await transaction(this.pool, async connection => {
       if (!await validClaim(connection, claim)) return;
       await appendEvent(connection, claim.projectId, claim.runId, kind, { ...data, stage: claim.stage, attemptId: claim.attemptId, generation: claim.generation });

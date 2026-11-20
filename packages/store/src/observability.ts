@@ -1,5 +1,9 @@
 import type { Pool } from 'mysql2/promise';
+import { isDeepStrictEqual } from 'node:util';
+import { isArtifactRef } from '../../contracts/src/artifact.js';
 import type { ArtifactView, AttemptView, DeliveryView, GitInbox, ModelCallView, MonitorView } from '../../contracts/src/delivery.js';
+import { archiveTextFiles } from '../../delivery/src/repository-archive.js';
+import { artifactScope, readArtifact } from './artifact-store.js';
 import { digest } from '../../delivery/src/models.js';
 import { validatePilotEdits } from '../../delivery/src/source-policy.js';
 import { isEditablePath } from '../../contracts/src/profile.js';
@@ -16,7 +20,7 @@ const callColumns = `c.id, c.attempt_id AS attemptId, c.route_id AS routeId, c.p
 // Read-only projections. Do not expose provider endpoints, credentials, source
 // snapshots, prompts or tool arguments through the task/monitoring views.
 export async function taskObservability(pool: Pool, projectId: string, runId: string, view: DeliveryView): Promise<DeliveryView> {
-  const [calls, attempts, sources, pullRequestSources, pullRequestReviewAction, events, execution] = await Promise.all([
+  const [calls, attempts, sources, pullRequestSources, pullRequestReviewAction, events, execution, scopeClaims] = await Promise.all([
     rows<ModelCallView>(pool, `SELECT ${callColumns} FROM model_calls c WHERE c.project_id = ? AND c.run_id = ? ORDER BY c.created_at, c.id`, [projectId, runId]),
     rows<AttemptView>(pool, `SELECT a.id, w.stage, a.generation, a.status, ${date('a.started_at')} AS startedAt,
       ${date('a.ended_at')} AS endedAt, IF(w.active_attempt_id = a.id, ${date('w.lease_expires_at')}, NULL) AS leaseExpiresAt
@@ -34,11 +38,13 @@ export async function taskObservability(pool: Pool, projectId: string, runId: st
       ${date('created_at')} AS createdAt FROM audit_events WHERE project_id = ? AND run_id = ? AND kind <> 'agent.activity' ORDER BY seq DESC LIMIT 200`, [projectId, runId]),
     rows<ProjectEvent>(pool, `SELECT CAST(seq AS CHAR) AS id, data, ${date('created_at')} AS createdAt
       FROM audit_events WHERE project_id = ? AND run_id = ? AND kind = 'agent.activity' ORDER BY seq LIMIT 768`, [projectId, runId]),
+    rows<{ resource: string }>(pool, 'SELECT resource FROM scope_claims WHERE project_id = ? AND run_id = ?', [projectId, runId]),
   ]);
   const routeSnapshots = view.data?.routes?.map(({ id, name, role, provider, model, revision }) => ({ id, name, role, provider, model, revision })) ?? [];
   const data = view.data ? { ...view.data } : null;
-  if (data) { delete data.files; delete data.edits; delete data.routes; }
-  return { ...view, data, routeSnapshots, calls, attempts, source: sources[0] ?? null, events: events.reverse(),
+  if (data) { delete data.files; delete data.edits; delete data.routes; delete data.repositoryFileModes; }
+  const scopeHeld = !!view.data?.scope?.length && view.data.scope.every(resource => scopeClaims.some(claim => claim.resource === resource));
+  return { ...view, data, scopeHeld, routeSnapshots, calls, attempts, source: sources[0] ?? null, events: events.reverse(),
     pullRequestSource: pullRequestSources[0] ?? null,
     pullRequestReviewAction: pullRequestReviewAction[0] ?? null,
     executionEvents: execution.flatMap(event => event.data.execution ? [{ ...event.data.execution, id: event.id, createdAt: event.createdAt }] : []) };
@@ -52,16 +58,25 @@ export async function taskArtifact(pool: Pool, projectId: string, runId: string)
   if (digest(data.edits) !== data.artifactDigest) throw new DomainError('artifact_unavailable', 409);
   if (data.profile?.adapter === 'general') {
     const profile = data.profile;
-    if (data.edits.length > profile.scope.maxFiles) throw new DomainError('artifact_unavailable', 409);
     for (const edit of data.edits) {
-      if (!isEditablePath(edit.path, profile) || edit.content.length > profile.scope.maxFileBytes) throw new DomainError('artifact_unavailable', 409);
+      if (!isEditablePath(edit.path, profile)) throw new DomainError('artifact_unavailable', 409);
     }
-    const paths = data.edits.map(edit => edit.path);
-    const before = await rows<{ path: string; content: string }>(pool,
-      `SELECT path, content FROM snapshot_files WHERE run_id = ? AND path IN (${paths.map(() => '?').join(',')})`, [runId, ...paths]);
-    const beforeMap = Object.fromEntries(before.map(file => [file.path, file.content]));
+    let beforeMap: Record<string, string>;
+    if (data.repositoryArtifact !== undefined) {
+      const ref = data.repositoryArtifact;
+      if (!isArtifactRef(ref)) throw new DomainError('artifact_unavailable', 409);
+      const scope = await artifactScope(pool, ref.id);
+      if (scope?.projectId !== projectId || !isDeepStrictEqual(scope.ref, ref)) throw new DomainError('artifact_unavailable', 409);
+      // Read directly to avoid a DeliveryStore dependency cycle. Consume and
+      // verify the entire stream, but expose only the edited files below.
+      beforeMap = await archiveTextFiles(readArtifact(pool, ref));
+    } else {
+      const paths = data.edits.map(edit => edit.path);
+      const before = await rows<{ path: string; content: string }>(pool,
+        `SELECT path, content FROM snapshot_files WHERE run_id = ? AND path IN (${paths.map(() => '?').join(',')})`, [runId, ...paths]);
+      beforeMap = Object.fromEntries(before.map(file => [file.path, file.content]));
+    }
     const files = data.edits.map(edit => ({ path: edit.path, before: beforeMap[edit.path] ?? '', after: edit.content }));
-    if (files.some(file => file.before.length > profile.scope.maxFileBytes || file.after.length > profile.scope.maxFileBytes)) throw new DomainError('artifact_unavailable', 409);
     return { baseSha: data.baseSha ?? null, artifactDigest: data.artifactDigest, files };
   }
   if (!['sum', 'greet'].includes(data.fixture ?? '')) throw new DomainError('artifact_unavailable', 409);

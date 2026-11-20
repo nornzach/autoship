@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, open } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, rm } from 'node:fs/promises';
+import path from 'node:path';
 import { constants } from 'node:fs';
 import type { ModelRoute } from '../../contracts/src/delivery.js';
 import { chat } from './live-models.js';
@@ -25,7 +26,7 @@ function isExecutorContext(context: AgentModelContext): context is ExecutorModel
 export async function modelBroker(directory: string, route: ModelRoute, context: AgentModelContext, signal: AbortSignal,
   allowedPath?: (path: string) => boolean, requestModel = chat) {
   let calls = 0, busy = false, telemetryBusy = false;
-  let capacityDenied: 'model_budget_exhausted' | 'run_model_call_limit' | undefined;
+  let capacityDenied: 'model_budget_exhausted' | 'run_model_call_limit' | 'attempt_model_call_limit' | undefined;
   const shutdown = new AbortController();
   const lifetime = AbortSignal.any([signal, shutdown.signal]);
   const pending = new Set<Promise<void>>();
@@ -33,7 +34,21 @@ export async function modelBroker(directory: string, route: ModelRoute, context:
   const databaseContext = executorContext ? null : context as ModelContext;
   const maxCalls = context.limits?.maxCalls ?? 8, maxRequestBytes = context.limits?.maxRequestBytes ?? 65536;
   const delivery = databaseContext ? new DeliveryStore(databaseContext.pool) : null, sessionId = randomUUID();
-  await mkdir(`${directory}/broker`, { mode: 0o700 });
+  const volume = process.env.AUTOSHIP_BROKER_VOLUME, root = process.env.AUTOSHIP_BROKER_ROOT;
+  if (Boolean(volume) !== Boolean(root) || volume && (!/^[A-Za-z0-9][A-Za-z0-9_.-]+$/.test(volume) || !path.isAbsolute(root!))) {
+    throw new Error('model_broker_storage_invalid');
+  }
+  if (root) {
+    const stat = await lstat(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+      throw new Error('model_broker_directory_unsafe');
+    }
+  }
+  const brokerDirectory = root ? path.join(root, sessionId) : path.join(directory, 'broker');
+  await mkdir(brokerDirectory, { mode: 0o700 });
+  const mount = volume
+    ? `type=volume,src=${volume},dst=/broker,volume-subpath=${sessionId},readonly`
+    : `type=bind,src=${brokerDirectory},dst=/broker,readonly`;
   async function handle(request: http.IncomingMessage, response: http.ServerResponse, requestSignal: AbortSignal) {
     if (request.method === 'POST' && request.url === '/v1/execution-events') {
       if ((!context.claim && !executorContext) || requestSignal.aborted || telemetryBusy) { response.writeHead(409); response.end(); return; }
@@ -51,7 +66,12 @@ export async function modelBroker(directory: string, route: ModelRoute, context:
       return;
     }
     const isOpenAI = request.url === '/v1/chat/completions', isAnthropic = request.url === '/v1/messages', isResponses = request.url === '/v1/responses';
-    if (request.method !== 'POST' || (!isOpenAI && !isAnthropic && !isResponses) || busy || capacityDenied || calls >= maxCalls || requestSignal.aborted) {
+    if (maxCalls !== null && calls >= maxCalls) capacityDenied ??= 'attempt_model_call_limit';
+    if (capacityDenied) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: capacityDenied } })); return;
+    }
+    if (request.method !== 'POST' || (!isOpenAI && !isAnthropic && !isResponses) || busy || requestSignal.aborted) {
       response.writeHead(429); response.end('{"error":{"message":"attempt_model_gate_denied"}}'); return;
     }
     busy = true;
@@ -103,7 +123,11 @@ export async function modelBroker(directory: string, route: ModelRoute, context:
       if (!requestSignal.aborted) console.error('broker_call_error', request.url, error instanceof Error ? error.message : String(error));
       if (!response.destroyed) {
         if (response.headersSent) response.destroy();
-        else { response.writeHead(502, { 'Content-Type': 'application/json' }); response.end('{"error":{"message":"model_broker_call_failed"}}'); }
+        else {
+          response.writeHead(capacityDenied ? 400 : 502, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ type: 'error', error: { type: capacityDenied ? 'invalid_request_error' : 'api_error',
+            message: capacityDenied ?? 'model_broker_call_failed' } }));
+        }
       }
     } finally { busy = false; }
   }
@@ -119,21 +143,23 @@ export async function modelBroker(directory: string, route: ModelRoute, context:
     void operation.catch(() => response.destroy());
   });
   server.requestTimeout = 70000; server.headersTimeout = 10000;
-  const socketPath = `${directory}/broker/model.sock`;
+  const socketPath = `${brokerDirectory}/model.sock`;
   const useDirectoryFd = Buffer.byteLength(socketPath) > (process.platform === 'linux' ? 107 : 103);
   if (useDirectoryFd && process.platform !== 'linux') throw new Error('executor_workspace_socket_path_too_long');
-  const socketDir = useDirectoryFd ? await open(`${directory}/broker`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW) : undefined;
+  const socketDir = useDirectoryFd ? await open(brokerDirectory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW) : undefined;
   const bindPath = socketDir ? `/proc/self/fd/${socketDir.fd}/model.sock` : socketPath;
   try {
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(bindPath, resolve); });
+    // Shared virtiofs mounts silently ignore socket chmod; native volumes enforce it.
     await chmod(socketPath, 0o600);
   } catch (error) {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     await socketDir?.close();
+    if (root) await rm(brokerDirectory, { recursive: true, force: true });
     throw error;
   }
   let closing: Promise<void> | undefined;
-  return { throwIfCapacityDenied: () => { if (capacityDenied) throw new Error(capacityDenied); }, close: () => closing ??= (async () => {
+  return { mount, throwIfCapacityDenied: () => { if (capacityDenied) throw new Error(capacityDenied); }, close: () => closing ??= (async () => {
     shutdown.abort();
     const closed = new Promise<void>(resolve => server.close(() => resolve()));
     server.closeAllConnections();
@@ -141,5 +167,6 @@ export async function modelBroker(directory: string, route: ModelRoute, context:
     await Promise.allSettled([...pending]);
     await closed;
     await socketDir?.close();
+    if (root) await rm(brokerDirectory, { recursive: true, force: true });
   })(), count: () => calls };
 }

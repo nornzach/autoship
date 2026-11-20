@@ -34,10 +34,12 @@
     "bullmq": "5.81.5",
     "eventsource-parser": "3.1.0",
     "fastify": "5.12.8",
-    "mysql2": "3.24.6"
+    "mysql2": "3.24.6",
+    "tar-stream": "3.2.2"
   },
   "devDependencies": {
     "@types/node": "22.20.5",
+    "@types/tar-stream": "3.1.5",
     "tsx": "4.22.1",
     "typescript": "5.9.3"
   }

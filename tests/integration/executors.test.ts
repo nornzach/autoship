@@ -11,6 +11,18 @@ import { Store } from '../../packages/store/src/store.js';
 if (!/^autoship_test_[a-z0-9_]+$/.test(process.env.MYSQL_DATABASE ?? '')
   || !/^autoship-test-[a-z0-9-]+$/.test(process.env.QUEUE_PREFIX ?? '')) throw new Error('dedicated_test_environment_required');
 
+// setupJob inserts asynchronously and returns a completion promise; a real worker polls
+// claimNext until the queued job is visible. Mirror that instead of assuming the insert is
+// committed the instant setupJob is called.
+const claimEventually = async (store: ExecutorStore, executorId: string) => {
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const job = await store.claimNext(executorId);
+    if (job) return job;
+    await delay(50);
+  }
+  return null;
+};
+
 test('executor credentials, job leases and revocation are fenced in MySQL', async () => {
   const pool = createDatabase(), migrations = createMigrationDatabase();
   const store = new ExecutorStore(pool), projectId = randomUUID();
@@ -31,7 +43,7 @@ test('executor credentials, job leases and revocation are fenced in MySQL', asyn
     assert.equal((await store.list()).find(item => item.id === created.executor.id)?.online, true);
 
     const completedPromise = store.setupJob(created.executor.id, 'harness_probe', { routeId: 'route-a' }, AbortSignal.timeout(15000));
-    const completedJob = await store.claimNext(created.executor.id);
+    const completedJob = await claimEventually(store, created.executor.id);
     assert.ok(completedJob);
     assert.equal(completedJob.kind, 'harness_probe');
     assert.equal(completedJob.claim, null);
@@ -44,7 +56,7 @@ test('executor credentials, job leases and revocation are fenced in MySQL', asyn
     await assert.rejects(store.setupJob(created.executor.id, 'repository_check', { catalog: 'a'.repeat(8 * 1024 * 1024) }, AbortSignal.timeout(15000)), /executor_payload_too_large/);
     const expiredPromise = store.setupJob(created.executor.id, 'repository_check', { files: { 'data/catalog.json': catalog } }, AbortSignal.timeout(15000));
     const expiredRejection = assert.rejects(expiredPromise, /executor_lease_expired/);
-    const expiredJob = await store.claimNext(created.executor.id);
+    const expiredJob = await claimEventually(store, created.executor.id);
     assert.ok(expiredJob);
     assert.deepEqual(expiredJob.payload, { files: { 'data/catalog.json': catalog } });
     await execute(pool, 'UPDATE executor_jobs SET lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?', [expiredJob.id]);
@@ -57,7 +69,7 @@ test('executor credentials, job leases and revocation are fenced in MySQL', asyn
     await execute(pool, `INSERT INTO project_execution(project_id,revision,enabled,mode,repository,base_branch,decision_route,coding_route,agent_id,executor_id)
       VALUES(?,1,TRUE,'live',?,'main','decision','coding','pi',?)`, [projectId, `executor-test/${projectId.slice(0, 8)}`, created.executor.id]);
     const revokedPromise = store.setupJob(created.executor.id, 'harness_probe', { routeId: 'route-b' }, AbortSignal.timeout(15000));
-    const revokedJob = await store.claimNext(created.executor.id);
+    const revokedJob = await claimEventually(store, created.executor.id);
     assert.ok(revokedJob);
     await store.revoke(created.executor.id);
     const [execution] = await rows<{ enabled: number; revision: number }>(pool,
