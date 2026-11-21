@@ -1,5 +1,6 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { ReactNode, TextareaHTMLAttributes } from 'react';
+import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useQuery } from '@tanstack/react-query';
@@ -53,13 +54,26 @@ export function Modal({ title, onClose, children, footer, large }: { title: Reac
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+  return createPortal(<div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <div className={`modal ${large ? 'large' : ''}`} role="dialog" aria-modal="true">
       <div className="modal-head"><h2>{title}</h2><button className="ghost icon small" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>
       <div className="modal-body">{children}</div>
       {footer && <div className="modal-foot">{footer}</div>}
     </div>
-  </div>;
+  </div>, document.body);
+}
+
+export function Textarea({ rows = 3, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const lineHeight = parseFloat(getComputedStyle(node).lineHeight) || 21;
+    node.style.minHeight = `${rows * lineHeight + 22}px`;
+    node.style.height = 'auto';
+    node.style.height = `${Math.min(Math.max(node.scrollHeight, rows * lineHeight + 22), window.innerHeight * 0.6)}px`;
+  }, [rest.value, rows]);
+  return <textarea ref={ref} rows={rows} {...rest} />;
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {

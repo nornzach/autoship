@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, CircleCheck, Inbox as InboxIcon, MessageSquare, Plus, X } from 'lucide-react';
+import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, X } from 'lucide-react';
 import type { AgentStatus, InboxEntry, Project } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { ago, decisionLabel, runState } from '../format.js';
-import { Empty, GithubMark, Skeleton, StatusIcon, toast, useProviders } from '../ui.js';
+import { ago, decisionLabel, errorBrief, runState } from '../format.js';
+import { GithubMark, Skeleton, StatusIcon, toast, useProviders } from '../ui.js';
 
 function Setup() {
   const providers = useProviders().data ?? [];
@@ -16,13 +16,16 @@ function Setup() {
     { done: agents.some(agent => agent.image.built || agent.host.installed), title: '准备 agent', text: '构建 Docker 工作镜像，或在本机装 pi / Claude Code', to: '/settings/agents' },
     { done: projects.length > 0, title: '添加项目', text: 'GitHub 仓库或本地目录', to: '/projects/new' },
   ];
-  return <Empty icon={InboxIcon} title="还没有要处理的事">
+  return <div className="onboard">
+    <span className="empty-icon"><InboxIcon size={20} /></span>
+    <h2>还没有要处理的事</h2>
     <p className="muted">准备好下面三样，新的 issue、PR 和你发的消息都会出现在这里。</p>
     <div className="checklist">{steps.map((step, index) => <Link key={step.title} to={step.to} className={`check-step ${step.done ? 'done' : ''}`}>
       <span className="num">{step.done ? <Check size={12} strokeWidth={3} /> : index + 1}</span>
       <span className="grow"><strong>{step.title}</strong><br /><span className="faint small">{step.text}</span></span>
+      <ArrowRight size={14} className="step-arrow" />
     </Link>)}</div>
-  </Empty>;
+  </div>;
 }
 
 function Source({ item }: { item: InboxEntry['item'] }) {
@@ -38,7 +41,7 @@ export function EntryRow({ entry, showProject = true }: { entry: InboxEntry; sho
     onSuccess: (_, verdict) => { toast(verdict === 'approve' ? '已批准，继续处理' : '已拒绝'); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
   });
   const finished = run.status === 'done' || run.status === 'cancelled';
-  const detail = run.status === 'waiting' ? run.waiting?.message.split('\n')[0] : run.status === 'failed' ? run.error?.split('\n')[0] : null;
+  const detail = run.status === 'waiting' ? run.waiting?.message.split('\n')[0] : run.status === 'failed' ? errorBrief(run.error) : null;
   return <Link className="entry" to={`/runs/${run.id}`}>
     <span className="entry-icon"><StatusIcon run={run} /></span>
     <div className="entry-title"><span className="ellipsis">{run.decision?.title ?? item.title}</span>{run.replayOf && <span className="badge">重放</span>}</div>
@@ -80,7 +83,7 @@ export function EntryGroups({ entries, showProject = true }: { entries: InboxEnt
   </>;
 }
 
-export function Inbox({ compose }: { compose: () => void }) {
+export function Inbox() {
   const inbox = useQuery({ queryKey: ['inbox', 'all'], queryFn: () => api<InboxEntry[]>('/inbox') });
   const entries = inbox.data ?? [];
   const needs = entries.filter(entry => entry.run.status === 'waiting' || entry.run.status === 'failed').length;
@@ -90,7 +93,6 @@ export function Inbox({ compose }: { compose: () => void }) {
       <div className="title"><h1>收件箱</h1>
         {entries.length > 0 && <div className="sub">{needs ? <span className="tone-signal">{needs} 件需要你</span> : <span>都处理完了</span>}
           {active > 0 && <><span className="sep" /><span>{active} 个进行中</span></>}</div>}</div>
-      <button className="primary" onClick={compose}><Plus size={15} />新消息</button>
     </header>
     {inbox.isPending ? <Skeleton rows={6} /> : entries.length ? <EntryGroups entries={entries} /> : <Setup />}
     {inbox.error && <div className="notice bad">{errorText(inbox.error)}</div>}

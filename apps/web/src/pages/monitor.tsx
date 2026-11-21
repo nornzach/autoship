@@ -2,10 +2,11 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, Boxes, CircleAlert, Clock, Cpu, GitPullRequest, Hammer, HeartPulse, Layers, MemoryStick } from 'lucide-react';
-import type { AgentId, Monitor, MonitorActive, MonitorQueued } from '../../../../packages/contracts/src/index.js';
+import type { AgentId, InboxEntry, Monitor, MonitorActive, MonitorQueued } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { ago, duration, phaseLabel } from '../format.js';
-import { Badge, Empty, GithubMark, Skeleton, StatusIcon } from '../ui.js';
+import { Badge, GithubMark, Skeleton, StatusIcon } from '../ui.js';
+import { EntryRow } from './inbox.js';
 
 const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
 
@@ -59,10 +60,19 @@ const reasonText = (entry: MonitorQueued, data: Monitor) => entry.reason === 'pr
 
 export function MonitorPage() {
   const monitor = useMonitor();
+  const inbox = useQuery({ queryKey: ['inbox', 'all'], queryFn: () => api<InboxEntry[]>('/inbox') });
   const now = useNow();
   const data = monitor.data;
+  const recent = (inbox.data ?? []).filter(entry => !['queued', 'running'].includes(entry.run.status)).slice(0, 8);
   if (monitor.error) return <div className="page"><div className="notice bad"><CircleAlert size={15} />{errorText(monitor.error)}</div></div>;
-  if (!data) return <div className="page"><Skeleton rows={6} /></div>;
+  if (!data) return <div className="page">
+    <span className="sk" style={{ width: 96, height: 22 }} />
+    <span className="sk" style={{ width: 340, marginTop: 10 }} />
+    <div className="stat-strip" style={{ marginTop: 24 }}>{[0, 1, 2, 3].map(index => <div key={index} className="stat">
+      <span className="sk" style={{ width: 56 }} /><span className="sk" style={{ width: 96, height: 18 }} /><span className="sk" style={{ width: 72 }} />
+    </div>)}</div>
+    <Skeleton rows={4} />
+  </div>;
   return <div className="page">
     <header className="page-head"><div className="title"><h1>运行台</h1>
       <div className="sub"><span>执行中 {data.worker.active}/{data.worker.capacity}</span><span className="sep" /><span>排队 {data.queued.length}</span>
@@ -70,8 +80,9 @@ export function MonitorPage() {
         <span className="sep" />{data.docker.available ? <span>Docker {data.docker.version} · {data.docker.cpus} 核 · {gigabytes(data.docker.memoryBytes ?? 0)}</span> : <span className="tone-bad">Docker 不可用</span>}</div></div>
     </header>
     <div className="stat-strip">
-      <div className="stat"><span className="faint small">进程</span><strong className="mono small ellipsis" title={data.worker.id}>{data.worker.id}</strong><span className="faint tiny">启动于 {ago(data.worker.startedAt)}</span></div>
-      <div className="stat"><span className="faint small">并发</span><strong>{data.worker.active} / {data.worker.capacity}</strong><Meter value={data.worker.active} max={data.worker.capacity} /></div>
+      <div className="stat"><span className="faint small">进程</span><strong className="mono small ellipsis" title={data.worker.id}>{data.worker.id.split(':')[0].split('.')[0]}</strong><span className="faint tiny">启动于 {ago(data.worker.startedAt)}</span></div>
+      <div className="stat"><span className="faint small">并发</span><strong>{data.worker.active} / {data.worker.capacity}</strong>
+        <span className="caps">{Array.from({ length: data.worker.capacity }, (_, index) => <span key={index} className={index < data.worker.active ? 'on' : ''} />)}</span></div>
       <div className="stat"><span className="faint small">每个容器上限</span><strong>{data.docker.limits ? `${data.docker.limits.cpus} 核 · ${gigabytes(data.docker.limits.memoryBytes)}` : '—'}</strong><span className="faint tiny">按 Docker 资源自动设置</span></div>
       <div className="stat"><span className="faint small">GitHub 拉取</span><strong>每 {data.worker.pollSeconds} 秒</strong><span className="faint tiny">{data.sources.length} 个仓库</span></div>
     </div>
@@ -93,6 +104,11 @@ export function MonitorPage() {
       </Link>)}</div>
     </section>}
 
+    {recent.length > 0 && <section className="group">
+      <div className="group-title">最近<span className="num">{recent.length}</span></div>
+      <div className="rows">{recent.map(entry => <EntryRow key={entry.run.id} entry={entry} />)}</div>
+    </section>}
+
     <section className="group">
       <div className="group-title">来源</div>
       {data.sources.length ? <div className="rows">{data.sources.map(source => <Link key={source.projectId} to={`/projects/${source.projectId}`} className="entry">
@@ -111,7 +127,7 @@ export function MonitorPage() {
         <div className="entry-title mono small">{image.name}</div>
         <span className="entry-side">{gigabytes(image.sizeBytes)}</span>
         <div className="entry-meta">{image.name.startsWith('autoship/env-') ? '项目环境' : '工作镜像'} · 构建于 {ago(image.createdAt)}</div>
-      </div>)}</div> : <Empty icon={Boxes} title="还没有镜像"><p className="muted">到「设置 → Agents」构建工作镜像。</p></Empty>}
+      </div>)}</div> : <p className="faint small inline-empty"><Boxes size={14} />还没有镜像。到 <Link className="link" to="/settings/agents">设置 → Agents</Link> 构建工作镜像。</p>}
     </section>
     {data.active.length === 0 && data.queued.length === 0 && <p className="faint small row" style={{ gap: 6 }}><GitPullRequest size={13} />新的 issue、PR 和消息进来后会出现在这里。</p>}
     {data.waiting > 0 && <Link className="link small" to="/"><Badge tone="signal">{data.waiting} 件需要你</Badge> 去收件箱处理</Link>}

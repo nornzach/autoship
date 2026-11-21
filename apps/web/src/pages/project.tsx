@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Folder, GitBranch, Inbox as InboxIcon, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Trash } from 'lucide-react';
+import { Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Trash } from 'lucide-react';
 import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Policy, Project, ProjectSettings } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { actionLabel, ago } from '../format.js';
-import { Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, toast } from '../ui.js';
+import { Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, Textarea, toast } from '../ui.js';
 import { FlowTab } from './flow.js';
 import { EntryGroups } from './inbox.js';
 import { NotifyTab } from './notify.js';
@@ -25,10 +25,11 @@ function useSave(project: Project) {
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-function Runs({ project }: { project: Project }) {
+function Runs({ project, compose }: { project: Project; compose: () => void }) {
   const entries = useQuery({ queryKey: ['inbox', project.id], queryFn: () => api<InboxEntry[]>(`/inbox?projectId=${project.id}`) });
   if (entries.isPending) return <Skeleton rows={5} />;
-  if (!entries.data?.length) return <Empty icon={InboxIcon} title="还没有运行"><p className="muted">{project.repo ? '新的 issue 和 PR 会自动出现在这里，' : ''}也可以按 <kbd>⌘K</kbd> 给它发消息。</p></Empty>;
+  if (!entries.data?.length) return <Empty icon={InboxIcon} title="还没有运行"><p className="muted">{project.repo ? '新的 issue 和 PR 会自动出现在这里。' : '发一条消息，让它开始第一次运行。'}</p>
+    <button className="primary" style={{ marginTop: 4 }} onClick={compose}><MessageSquare size={15} />发消息</button></Empty>;
   return <EntryGroups entries={entries.data} showProject={false} />;
 }
 
@@ -37,8 +38,8 @@ function Brief({ project }: { project: Project }) {
   const save = useSave(project);
   return <div className="settings">
     <SettingsGroup title="项目上下文" description="说明和规则会作为上下文提供给判断、编码与流程节点。">
-      <Setting label="项目说明" description="背景、目标、用户是谁、不做什么。判断、编码和每个节点都会读。"><textarea rows={14} value={brief} onChange={event => setBrief(event.target.value)} /></Setting>
-      <Setting label="规则" description="必须遵守的约束。比如：不接受新依赖；破坏性 API 变更一律问我。"><textarea rows={8} value={rules} onChange={event => setRules(event.target.value)} /></Setting>
+      <Setting label="项目说明" description="背景、目标、用户是谁、不做什么。判断、编码和每个节点都会读。"><Textarea rows={6} value={brief} onChange={event => setBrief(event.target.value)} /></Setting>
+      <Setting label="规则" description="必须遵守的约束。比如：不接受新依赖；破坏性 API 变更一律问我。"><Textarea rows={4} value={rules} onChange={event => setRules(event.target.value)} /></Setting>
     </SettingsGroup>
     <SaveBar dirty={brief !== project.brief || rules !== project.rules} saving={save.isPending} error={save.error}
       onSave={() => save.mutate({ brief, rules })} onReset={() => { setBrief(project.brief); setRules(project.rules); }} />
@@ -78,7 +79,7 @@ function MemoryRow({ project, memory, onChange }: { project: Project; memory: Me
   const remove = useMutation({ mutationFn: () => api<Memory[]>(`/projects/${project.id}/memories/${memory.id}`, { method: 'DELETE' }), onSuccess: list => { onChange(list); toast('已删除'); } });
   return <div className="item-row" style={{ alignItems: 'flex-start' }}>
     <div className="grow stack tight">
-      {editing ? <textarea rows={3} autoFocus value={draft} onChange={event => setDraft(event.target.value)} /> : <p style={{ whiteSpace: 'pre-wrap' }}>{memory.content}</p>}
+      {editing ? <Textarea rows={3} autoFocus value={draft} onChange={event => setDraft(event.target.value)} /> : <p style={{ whiteSpace: 'pre-wrap' }}>{memory.content}</p>}
       <p className="faint small">{memory.sourceRunId ? <Link className="link" to={`/runs/${memory.sourceRunId}`}>agent 在一次运行里记下</Link> : '你写的'} · {ago(memory.createdAt)}</p>
     </div>
     <div className="actions">{editing ? <><button className="ghost small" onClick={() => { setEditing(false); setDraft(memory.content); }}>取消</button>
@@ -100,7 +101,7 @@ function MemoryTab({ project }: { project: Project }) {
   return <div className="settings">
     <SettingsGroup title="前置记忆" description="你写的准确事实，每份指令都放在最前面。适合写进沙盒后必须知道的：依赖和版本、测试要启动的服务、环境变量、不能跑的命令。">
       <div className="settings-pad stack">
-        <textarea rows={3} placeholder={'比如：测试需要 MySQL 8，先运行 docker run -d -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
+        <Textarea rows={3} placeholder={'比如：测试需要 MySQL 8，先运行 docker run -d -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
           onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && draft.trim()) add.mutate(); }} />
         <div className="row"><button className="primary" disabled={!draft.trim() || add.isPending} onClick={() => add.mutate()}>添加</button><span className="faint small"><kbd>⌘</kbd> <kbd>↵</kbd></span>
           {add.error && <span className="error-text">{errorText(add.error)}</span>}</div>
@@ -153,7 +154,7 @@ function SettingsTab({ project }: { project: Project }) {
     <SettingsGroup title="环境" description="这个项目的所有 issue、PR 和消息都在同一个环境里跑：基础镜像加上下面的初始化脚本，构建成项目专属镜像，依赖缓存在项目内共享。每个任务一个新容器，以 root 运行。">
       <Setting label="基础镜像" description="默认的工作镜像带 node、go、rust、java、python 和常用构建工具。"><input className="code" value={settings.image} onChange={event => patch({ image: event.target.value })} /></Setting>
       <Setting label="初始化脚本" description="构建项目镜像时以 root 运行的 shell 脚本，比如装系统包、数据库客户端。编码 agent 发现缺系统依赖时也会追加到这里，你可以随时改。">
-        <textarea className="code" rows={8} placeholder={'apt-get update\napt-get install -y postgresql-client libpq-dev'} value={settings.environment} onChange={event => patch({ environment: event.target.value })} />
+        <Textarea className="code" rows={4} placeholder={'apt-get update\napt-get install -y postgresql-client libpq-dev'} value={settings.environment} onChange={event => patch({ environment: event.target.value })} />
       </Setting>
     </SettingsGroup>
     <SettingsGroup title="交付">
@@ -182,7 +183,7 @@ function SettingsTab({ project }: { project: Project }) {
   </div>;
 }
 
-export function ProjectPage() {
+export function ProjectPage({ compose }: { compose: () => void }) {
   const { projectId = '', tab = '' } = useParams();
   const queryClient = useQueryClient();
   const query = useQuery({ queryKey: ['project', projectId], queryFn: () => api<Project>(`/projects/${projectId}`) });
@@ -207,7 +208,7 @@ export function ProjectPage() {
       </div>
     </header>
     <nav className="tabs">{tabs.map(entry => <Link key={entry.id} to={`/projects/${project.id}${entry.id ? `/${entry.id}` : ''}`} className={`tab ${tab === entry.id ? 'active' : ''}`}>{entry.label}</Link>)}</nav>
-    {tab === '' && <Runs project={project} />}
+    {tab === '' && <Runs project={project} compose={compose} />}
     {tab === 'brief' && <Brief key={project.id} project={project} />}
     {tab === 'memory' && <MemoryTab project={project} />}
     {tab === 'flow' && <FlowTab key={project.id} project={project} />}

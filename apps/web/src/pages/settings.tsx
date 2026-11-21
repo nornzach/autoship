@@ -90,7 +90,7 @@ function Models() {
         <button className="ghost icon small" title="编辑" aria-label="编辑" onClick={() => setEditing(provider)}><Pencil size={14} /></button>
         <button className="ghost icon small" title="删除" aria-label="删除" onClick={() => { if (confirm(`删除 ${provider.name}？`)) remove.mutate(provider.id); }}><Trash size={14} /></button>
       </div>
-    </div>; })}</div> : <Empty icon={KeyRound} title="还没有接模型"><button className="primary" style={{ marginTop: 10 }} onClick={() => setEditing('new')}><Plus size={15} />接一个模型</button></Empty>}
+    </div>; })}</div> : <Empty icon={KeyRound} title="还没有接模型"><button className="primary" style={{ marginTop: 4 }} onClick={() => setEditing('new')}><Plus size={15} />接一个模型</button></Empty>}
     {editing && <ProviderForm provider={editing === 'new' ? null : editing} onClose={() => setEditing(null)} />}
   </div>;
 }
@@ -123,7 +123,7 @@ function Agents() {
     <SettingsGroup title="Agents">
       {list.map(agent => <Setting key={agent.id} label={agent.name} description={<>原生协议：{agent.protocols.join('、')}{agent.host.path && <><br /><span className="mono">{agent.host.path}</span>{!agent.host.managed && '（系统已有）'}</>}</>}>
         <div className="row wrap"><Badge tone={agent.host.installed ? 'ok' : 'muted'}>{agent.host.installed ? `宿主机 ${agent.host.version ?? ''}` : '宿主机未安装'}</Badge>
-          <button className="small" disabled={start.isPending || !!job} onClick={() => start.mutate(`/agents/${agent.id}/install`)}>{agent.host.managed ? '重新安装' : '安装到宿主机'}</button></div>
+          <button className="small" disabled={start.isPending || !!job} onClick={() => start.mutate(`/agents/${agent.id}/install`)}>{agent.host.installed ? '重新安装' : '安装到宿主机'}</button></div>
         {agent.verified.length > 0 && <p className="small muted">已跑通：{agent.verified.map(combo => `${combo.providerId ? providers.find(provider => provider.id === combo.providerId)?.name ?? '已删除' : '自带登录'} · ${combo.model || '默认'} · ${combo.execution === 'docker' ? 'Docker' : '宿主机'}`).join('；')}</p>}
       </Setting>)}
     </SettingsGroup>

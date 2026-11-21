@@ -10,9 +10,9 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import type { Action, ActionKind, AgentId, AgentStatus, ModelChoice, Phase, RunDetail, RunEvent, StepPoint } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { actionLabel, ago, decisionLabel, duration, money, phaseLabel, pointLabel, tokens, waitingLabel } from '../format.js';
+import { actionLabel, ago, decisionLabel, duration, errorBrief, errorNextStep, money, phaseLabel, pointLabel, tokens, waitingLabel } from '../format.js';
 import { useRunEvents } from '../live.js';
-import { Badge, CopyButton, GithubMark, Markdown, Modal, ModelPicker, Skeleton, Status, toast, useProviders } from '../ui.js';
+import { Badge, CopyButton, GithubMark, Markdown, Modal, ModelPicker, Skeleton, Status, Textarea, toast, useProviders } from '../ui.js';
 import { Containers, useMonitor } from './monitor.js';
 
 const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
@@ -41,7 +41,7 @@ function Rail({ detail }: { detail: RunDetail }) {
     return <span key={node.key} className="row" style={{ gap: 0 }}>
       {position > 0 && <span className={`rail-line ${finished || current ? 'done' : ''}`} />}
       <span className={`rail-step ${finished ? 'done' : ''} ${current ? `current ${state}` : ''} ${node.stepId ? 'node' : ''} ${failedNode && !finished ? 'bad-node' : ''}`}>
-        <span className="rail-dot" />{node.label}</span>
+        <span className="rail-dot">{finished ? <Check size={9} strokeWidth={3.5} /> : current && state === 'failed' ? <X size={9} strokeWidth={3.5} /> : null}</span>{node.label}</span>
     </span>;
   })}</div>;
 }
@@ -172,7 +172,7 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
         ? <div key={event.seq} className="t-meta"><Bot size={12} />{agentName[data.agent as AgentId] ?? data.agent} · {data.model} · {data.execution === 'docker' ? 'Docker' : '宿主机'}</div>
         : <div key={event.seq} className={`t-meta ${data.error ? 'tone-bad' : ''}`}><CornerDownRight size={12} />
           {data.state === 'done' ? '结束' : data.state === 'interrupted' ? '中断' : '失败'}{data.model ? ` · ${data.model}` : ''}
-          {data.usage ? ` · ${tokens(data.usage.inputTokens + data.usage.outputTokens)} tokens` : ''}{data.usage?.costUsd ? ` · ${money(data.usage.costUsd)}` : ''}{data.error ? ` · ${data.error}` : ''}</div>);
+          {data.usage ? ` · ${tokens(data.usage.inputTokens + data.usage.outputTokens)} tokens` : ''}{data.usage?.costUsd ? ` · ${money(data.usage.costUsd)}` : ''}{data.error ? ` · ${errorBrief(String(data.error))}` : ''}</div>);
     } else if (event.type === 'message') {
       const verdict = ['triage', 'step'].includes(String(sessions.get(event.sessionId)?.role)) ? splitVerdict(String(data.text)) : null;
       if (verdict?.prose || !verdict) pushItem(<div key={event.seq} className="t-message">{who(event.sessionId)}<Markdown>{verdict ? verdict.prose : String(data.text)}</Markdown></div>);
@@ -198,7 +198,7 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
           {data.error && <span className="tone-bad"> · {data.error}</span>}</Note>);
       }
     } else if (event.type === 'error') {
-      pushItem(<Note key={event.seq} icon={CircleX} tone="bad">{String(data.message)}</Note>);
+      pushItem(<Note key={event.seq} icon={CircleX} tone="bad"><span title={String(data.message)}>{errorBrief(String(data.message))}</span></Note>);
     }
   }
   if (streaming) pushItem(<div key="streaming" className="t-message">{who(streaming.sessionId)}<div className="markdown caret" style={{ whiteSpace: 'pre-wrap' }}>{streaming.text}</div></div>);
@@ -238,17 +238,22 @@ function Attention({ detail }: { detail: RunDetail }) {
   const cancel = useMutation({ mutationFn: () => api(`/runs/${run.id}/cancel`, { body: {} }), onSuccess: refresh });
   const error = decide.error ?? retry.error ?? cancel.error;
   const errorLine = error && <p className="error-text">{errorText(error)}</p>;
-  if (run.status === 'failed') return <div className="attention bad">
-    <div className="attention-title"><CircleX size={17} />出错了</div>
-    <p style={{ whiteSpace: 'pre-wrap' }}>{run.error}</p>
-    <textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />
-    <div className="row"><button className="primary" disabled={retry.isPending} onClick={() => retry.mutate({})}><RotateCcw size={14} />重试</button><button className="ghost" onClick={() => cancel.mutate()}>放弃</button></div>
-    {errorLine}
-  </div>;
+  if (run.status === 'failed') {
+    const next = errorNextStep(run.error);
+    return <div className="attention bad">
+      <div className="attention-title"><CircleX size={17} />出错了</div>
+      <p className="attention-brief">{errorBrief(run.error)}</p>
+      {next && <Link className="link small" to={next.to}>{next.label} →</Link>}
+      <details className="raw-log"><summary><ChevronRight size={12} />查看原始日志</summary><pre className="log">{run.error}</pre></details>
+      <Textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />
+      <div className="row"><button className="primary" disabled={retry.isPending} onClick={() => retry.mutate({})}><RotateCcw size={14} />重试</button><button className="ghost" onClick={() => cancel.mutate()}>放弃</button></div>
+      {errorLine}
+    </div>;
+  }
   if (run.status !== 'waiting') return null;
   if (run.waiting?.kind === 'approval' && pending) return <div className="attention">
     <div className="attention-title"><CircleAlert size={17} />等你确认：{run.waiting.message}</div>
-    {pending.kind === 'reply' && <textarea rows={6} value={text} onChange={event => setText(event.target.value)} />}
+    {pending.kind === 'reply' && <Textarea rows={6} value={text} onChange={event => setText(event.target.value)} />}
     {pending.kind === 'code' && run.decision?.plan && <Markdown>{run.decision.plan}</Markdown>}
     <div className="row"><button className="primary" disabled={decide.isPending} onClick={() => decide.mutate('approve')}><Check size={14} />{pending.kind === 'reply' ? '发送' : '批准'}</button>
       <button disabled={decide.isPending} onClick={() => decide.mutate('reject')}><X size={14} />不要</button></div>
@@ -260,7 +265,7 @@ function Attention({ detail }: { detail: RunDetail }) {
   return <div className="attention">
     <div className="attention-title"><CircleAlert size={17} />{question ? '它在问你' : waitingLabel[kind]}</div>
     <Markdown>{run.waiting?.message ?? ''}</Markdown>
-    <textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
+    <Textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
     <div className="row wrap"><button className="primary" disabled={retry.isPending || question && !message.trim()} onClick={() => retry.mutate({})}>
       {question ? '回答并继续' : stepFailed ? (beforeWork ? '重新判断' : '重新检查') : '再来一轮'}</button>
       {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={retry.isPending} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
@@ -304,7 +309,7 @@ function InterjectBar({ runId, running }: { runId: string; running: boolean }) {
     },
   });
   return <div className="interject">
-    <textarea rows={2} placeholder="运行中给 agent 补一句话…（⌘↵ 下一轮生效）" value={text}
+    <Textarea rows={2} placeholder="运行中给 agent 补一句话…（⌘↵ 下一轮生效）" value={text}
       onChange={event => setText(event.target.value)}
       onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim() && !send.isPending) send.mutate(false); }} />
     <div className="row wrap">
@@ -470,7 +475,7 @@ export function RunPage() {
     <div className="crumbs"><Link to="/">收件箱</Link><ChevronRight size={12} /><Link to={`/projects/${run.projectId}`}>{run.projectName}</Link></div>
     <header className="page-head run-head">
       <div className="title">
-        <h1>{run.decision?.title ?? item.title}</h1>
+        <h1 title={run.decision?.title ?? item.title}>{run.decision?.title ?? item.title}</h1>
         <div className="sub"><Status run={run} />
           <span className="sep" />{item.url ? <a className="row" style={{ gap: 4 }} href={item.url} target="_blank" rel="noreferrer"><GithubMark size={12} />{item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}</a>
             : <span className="row" style={{ gap: 4 }}><MessageSquare size={12} />消息</span>}

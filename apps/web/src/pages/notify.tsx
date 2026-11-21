@@ -82,6 +82,6 @@ export function NotifyTab({ project }: { project: Project }) {
       ? <ChannelForm key={channel.id} project={project} channel={channel} onDone={() => setEditing(null)} />
       : <ChannelRow key={channel.id} project={project} channel={channel} onEdit={() => setEditing(channel.id)} />)}</div>
       : editing !== 'new' && <Empty icon={Bell} title="还没有通知渠道"><p className="muted">现在运行结果只在页面上看得到。</p>
-        <button className="primary" style={{ marginTop: 10 }} onClick={() => setEditing('new')}><Plus size={15} />添加渠道</button></Empty>}
+        <button className="primary" style={{ marginTop: 4 }} onClick={() => setEditing('new')}><Plus size={15} />添加渠道</button></Empty>}
   </div>;
 }

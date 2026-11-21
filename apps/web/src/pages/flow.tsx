@@ -6,7 +6,7 @@ import type { LucideIcon } from 'lucide-react';
 import type { AgentId, AgentStatus, FlowStep, Project, StepPoint } from '../../../../packages/contracts/src/index.js';
 import { api } from '../api.js';
 import { pointLabel } from '../format.js';
-import { ModelPicker, SaveBar, toast } from '../ui.js';
+import { ModelPicker, SaveBar, Textarea, toast } from '../ui.js';
 
 const templates: { name: string; at: StepPoint; instruction: string }[] = [
   { name: '方案评审', at: 'after_triage', instruction: '评审这次判断：值不值得做、风险评估是否准确、计划是否可行、验证命令能不能真正证明改动正确、回复草稿是否准确得体。' },
@@ -42,7 +42,7 @@ function StepCard({ step, agents, onChange, onRemove, onMove }: {
       <button className="ghost icon small" title="下移" aria-label="下移" onClick={() => onMove(1)}><ArrowDown size={14} /></button>
       <button className="ghost icon small" title="删除" aria-label="删除" onClick={onRemove}><Trash size={14} /></button>
     </div>
-    <textarea rows={4} placeholder="写明这个节点要做什么、什么情况算不通过" value={step.instruction} onChange={event => set({ instruction: event.target.value })} />
+    <Textarea rows={4} placeholder="写明这个节点要做什么、什么情况算不通过" value={step.instruction} onChange={event => set({ instruction: event.target.value })} />
     <div className="grid-2">
       <select value={step.agent ?? ''} onChange={event => set({ agent: (event.target.value || null) as AgentId | null })}>
         <option value="">用判断的 agent 和模型</option>

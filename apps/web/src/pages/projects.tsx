@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, CircleAlert, Folder, FolderGit2, GitBranch, Plus } from 'lucide-react';
 import type { AgentId, AgentStatus, Execution, ModelChoice, Project, ProjectDraft } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { Empty, GithubMark, ModelPicker, Segmented, Setting, SettingsGroup, toast } from '../ui.js';
+import { Empty, GithubMark, ModelPicker, Segmented, Setting, SettingsGroup, Textarea, toast } from '../ui.js';
 
 export function Projects() {
   const projects = useQuery({ queryKey: ['projects'], queryFn: () => api<Project[]>('/projects') }).data ?? [];
@@ -58,7 +58,7 @@ export function NewProject() {
         <Setting label="交付到" description={draft.repo ? '推分支、开 PR、评论 issue。' : '把分支推回这个目录。'}>
           <input className="code" readOnly value={draft.repo ? `github.com/${draft.repo}` : draft.localPath ?? ''} /></Setting>
         <Setting label="项目说明" description="背景、目标、约束。已读入仓库里的 AGENTS.md / CLAUDE.md / README，可以改。">
-          <textarea rows={8} value={draft.brief} onChange={event => setDraft({ ...draft, brief: event.target.value })} /></Setting>
+          <Textarea rows={5} value={draft.brief} onChange={event => setDraft({ ...draft, brief: event.target.value })} /></Setting>
       </SettingsGroup>
       <SettingsGroup title="Agent">
         <Setting label="在哪里跑"><div><Segmented value={execution} onChange={setExecution} options={[{ value: 'docker', label: 'Docker 容器' }, { value: 'host', label: '宿主机' }]} /></div></Setting>

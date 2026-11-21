@@ -13,7 +13,7 @@ import { ProjectPage } from './pages/project.js';
 import { NewProject, Projects } from './pages/projects.js';
 import { RunPage } from './pages/run.js';
 import { SettingsPage } from './pages/settings.js';
-import { Mark, Modal, Toaster } from './ui.js';
+import { Mark, Modal, Textarea, Toaster } from './ui.js';
 import './styles.css';
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000, refetchOnWindowFocus: true } } });
@@ -47,6 +47,7 @@ function Auth({ initialized, done }: { initialized: boolean; done: () => void })
       <p className="muted" style={{ marginTop: 6 }}>{initialized ? '输入访问密码继续。' : '先设一个访问密码，至少 8 位。'}</p></div>
     <input type="password" autoFocus placeholder="访问密码" value={password} onChange={event => { setPassword(event.target.value); setError(''); }} />
     {!initialized && <input type="password" placeholder="再输入一次" value={confirm} onChange={event => { setConfirm(event.target.value); setError(''); }} />}
+    {!initialized && confirm && confirm !== password && <p className="error-text">两次输入的密码不一致</p>}
     {error && <p className="error-text">{error}</p>}
     <button className="primary" disabled={submit.isPending || password.length < (initialized ? 1 : 8)}>{submit.isPending ? '请稍候…' : initialized ? '登录' : '开始使用'}</button>
   </form></div>;
@@ -67,14 +68,19 @@ function Composer({ onClose }: { onClose: () => void }) {
       navigate(`/runs/${runId}`);
     },
   });
-  if (!projects.length) return <Modal title="新消息" onClose={onClose}><p className="muted">先添加一个项目，再给它发消息。</p></Modal>;
+  if (!projects.length) return <Modal title="新消息" onClose={onClose} footer={<>
+    <span className="faint small grow">消息会交给项目里的 agent 处理。</span>
+    <button className="primary" onClick={() => { onClose(); navigate('/projects/new'); }}><Plus size={15} />添加项目</button>
+  </>}>
+    <p className="muted">先添加一个项目，再给它发消息。</p>
+  </Modal>;
   return <Modal title="新消息" onClose={onClose} footer={<>
     <span className="faint small grow"><kbd>⌘</kbd> <kbd>↵</kbd> 发送 · <kbd>Esc</kbd> 关闭</span>
     <button className="primary" disabled={!text.trim() || send.isPending} onClick={() => send.mutate()}><ArrowUp size={15} />{send.isPending ? '发送中…' : '发送'}</button>
   </>}>
     <div className="composer stack">
       {projects.length > 1 && <div className="project-chips">{projects.map(project => <button key={project.id} className={project.id === selected?.id ? 'on' : ''} onClick={() => setProjectId(project.id)}>{project.name}</button>)}</div>}
-      <textarea autoFocus rows={6} placeholder={`让 ${selected?.name ?? '它'} 做点什么。比如：给设置页加暗色模式；或者：看看 #42 是不是已经修好了`} value={text}
+      <Textarea autoFocus rows={6} placeholder={`让 ${selected?.name ?? '它'} 做点什么。比如：给设置页加暗色模式；或者：看看 #42 是不是已经修好了`} value={text}
         onChange={event => setText(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim()) send.mutate(); }} />
       {send.error && <p className="error-text">{errorText(send.error)}</p>}
@@ -93,10 +99,10 @@ function Sidebar({ open, compose, close, theme, toggleTheme }: { open: boolean; 
     <div className={`scrim ${open ? 'open' : ''}`} onClick={close} />
     <aside className={`sidebar ${open ? 'open' : ''}`} onClick={event => { if ((event.target as HTMLElement).closest('a')) close(); }}>
       <div className="brand"><Mark /><span>autoship</span><span className="brand-tag">v2</span></div>
-      <button className="compose" onClick={compose}><Plus size={15} /><span>新消息</span><kbd>⌘K</kbd></button>
+      <button className="compose" onClick={compose} title="新消息（⌘K）"><Plus size={15} /><span>新消息</span><kbd>⌘K</kbd></button>
       <div className="nav-section">
-        <NavLink className="nav-link" to="/" end><InboxIcon size={15} /><span>收件箱</span>{waiting > 0 && <span className="count">{waiting}</span>}</NavLink>
-        <NavLink className="nav-link" to="/monitor"><Activity size={15} /><span>运行台</span>{running > 0 && <span className="side"><span className="project-dot live" />{running}</span>}</NavLink>
+        <NavLink className="nav-link" to="/" end title="收件箱"><InboxIcon size={15} /><span>收件箱</span>{waiting > 0 && <span className="count">{waiting}</span>}</NavLink>
+        <NavLink className="nav-link" to="/monitor" title="运行台"><Activity size={15} /><span>运行台</span>{running > 0 && <span className="side"><span className="project-dot live" />{running}</span>}</NavLink>
       </div>
       <div className="nav-label">项目</div>
       <div className="nav-section grow">
@@ -107,15 +113,15 @@ function Sidebar({ open, compose, close, theme, toggleTheme }: { open: boolean; 
             {project.paused ? <span className="side">暂停</span> : running > 0 && <span className="side">{running}</span>}
           </NavLink>;
         })}
-        <NavLink className="nav-link nav-add" to="/projects/new" end><Plus size={14} /><span>添加项目</span></NavLink>
+        <NavLink className="nav-link nav-add" to="/projects/new" end title="添加项目"><Plus size={14} /><span>添加项目</span></NavLink>
       </div>
       <div className="sidebar-foot">
-        <button className="ghost" onClick={toggleTheme} aria-label="切换明暗主题">
+        <button className="ghost" onClick={toggleTheme} aria-label="切换明暗主题" title={theme === 'dark' ? '浅色模式' : '深色模式'}>
           {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
           <span>{theme === 'dark' ? '浅色模式' : '深色模式'}</span>
         </button>
-        <NavLink className="nav-link" to="/settings"><SettingsIcon size={15} /><span>设置</span></NavLink>
-        <button className="ghost" onClick={() => logout.mutate()}><LogOut size={15} /><span>退出</span></button>
+        <NavLink className="nav-link" to="/settings" title="设置"><SettingsIcon size={15} /><span>设置</span></NavLink>
+        <button className="ghost" onClick={() => logout.mutate()} title="退出"><LogOut size={15} /><span>退出</span></button>
       </div>
     </aside>
   </>;
@@ -138,12 +144,12 @@ function Shell() {
         <button className="ghost icon" aria-label="切换明暗主题" onClick={toggle}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
         <button className="icon primary" aria-label="新消息" onClick={() => setComposing(true)}><Plus size={16} /></button></div>
       <Routes>
-        <Route path="/" element={<Inbox compose={() => setComposing(true)} />} />
+        <Route path="/" element={<Inbox />} />
         <Route path="/runs/:runId" element={<RunPage />} />
         <Route path="/monitor" element={<MonitorPage />} />
         <Route path="/projects" element={<Projects />} />
         <Route path="/projects/new" element={<NewProject />} />
-        <Route path="/projects/:projectId/:tab?" element={<ProjectPage />} />
+        <Route path="/projects/:projectId/:tab?" element={<ProjectPage compose={() => setComposing(true)} />} />
         <Route path="/settings/:tab?" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
