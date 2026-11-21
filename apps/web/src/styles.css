@@ -37,7 +37,7 @@
   --accent-soft: #eef2ff;
   --accent-line: #c7d2fe;
 
-  --signal: #d97706;
+  --signal: #b45309;
   --signal-soft: #fffbeb;
   --signal-line: #fde68a;
 
@@ -45,13 +45,15 @@
   --run-soft: #eff6ff;
   --run-line: #bfdbfe;
 
-  --ok: #059669;
+  --ok: #047857;
   --ok-soft: #ecfdf5;
   --ok-line: #a7f3d0;
 
   --bad: #dc2626;
   --bad-soft: #fef2f2;
   --bad-line: #fecaca;
+  --on-ink-ok: #6ee7b7;
+  --on-ink-bad: #fca5a5;
 
   --add: #059669;
   --del: #dc2626;
@@ -123,6 +125,8 @@
   --bad: #f87171;
   --bad-soft: #2b1315;
   --bad-line: #612327;
+  --on-ink-ok: #047857;
+  --on-ink-bad: #b91c1c;
 
   --add: #4ade80;
   --del: #f87171;
@@ -322,6 +326,9 @@ input[type="checkbox"], input[type="radio"] {
   box-shadow: none;
   flex: none;
   cursor: pointer;
+}
+input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
+  box-shadow: 0 0 0 3px var(--ring);
 }
 
 kbd {
@@ -1039,7 +1046,7 @@ kbd {
 .save-bar button.ghost { color: color-mix(in srgb, var(--bg) 72%, transparent); }
 .save-bar button.ghost:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 14%, transparent); color: var(--bg); }
 .save-bar button.primary { background: var(--bg); color: var(--ink); }
-.save-bar .error { color: #fca5a5; font-size: var(--text-xs); }
+.save-bar .error { color: var(--on-ink-bad); font-size: var(--text-xs); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
@@ -1761,8 +1768,8 @@ kbd {
   box-shadow: var(--shadow-lg);
   animation: rise 0.2s var(--ease) both;
 }
-.toast.bad svg { color: #fca5a5; }
-.toast svg { color: #6ee7b7; }
+.toast.bad svg { color: var(--on-ink-bad); }
+.toast svg { color: var(--on-ink-ok); }
 
 .skeleton {
   display: flex;

@@ -48,14 +48,43 @@ export function Status({ run }: { run: Run }) {
 
 export const Badge = ({ tone, children }: { tone?: Tone; children: ReactNode }) => <span className={`badge ${tone ?? ''}`}>{children}</span>;
 
+const modalStack: symbol[] = [];
+const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function Modal({ title, onClose, children, footer, large }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; large?: boolean }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    const token = Symbol();
+    modalStack.push(token);
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) {
+      const target = dialog.querySelector<HTMLElement>('[autofocus]') ?? dialog.querySelector<HTMLElement>(focusableSelector) ?? dialog;
+      target.focus();
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== token) return;
+      if (event.key === 'Escape') { event.preventDefault(); onCloseRef.current(); return; }
+      if (event.key === 'Tab' && dialog) {
+        const list = [...dialog.querySelectorAll<HTMLElement>(focusableSelector)].filter(node => node.offsetParent !== null);
+        if (!list.length) { event.preventDefault(); dialog.focus(); return; }
+        const first = list[0]!, last = list[list.length - 1]!;
+        if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const index = modalStack.indexOf(token);
+      if (index >= 0) modalStack.splice(index, 1);
+      previous?.focus();
+    };
+  }, []);
   return createPortal(<div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className={`modal ${large ? 'large' : ''}`} role="dialog" aria-modal="true">
+    <div ref={dialogRef} tabIndex={-1} className={`modal ${large ? 'large' : ''}`} role="dialog" aria-modal="true">
       <div className="modal-head"><h2>{title}</h2><button className="ghost icon small" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>
       <div className="modal-body">{children}</div>
       {footer && <div className="modal-foot">{footer}</div>}

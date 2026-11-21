@@ -18,17 +18,29 @@ import type { TaskContext } from './prompts.js';
 import { runCommand, runSession } from './runner.js';
 import type { SessionRequest } from './runner.js';
 import {
-  addActions, addMemory, addUsage, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun,
-  recentDecisions, refreshSnapshot, requiredKind, setItemState, updateProject,
+  addActions, addMemory, addUsage, appendProjectEnvironment, codingElsewhere, getItem, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun,
+  patchRunningRun, recentDecisions, refreshSnapshot, requiredKind, setItemState,
 } from './store.js';
 import type { RunSnapshot } from './store.js';
 
 const minutes = (count: number) => count * 60_000;
 const controllers = new Map<string, AbortController>();
+const runningPromises = new Map<string, Promise<void>>();
 
 export const activeRuns = () => [...controllers.keys()];
 export function stopRun(runId: string) {
   controllers.get(runId)?.abort();
+}
+
+export async function waitRunStop(runId: string, timeoutMs = 5000) {
+  const promise = runningPromises.get(runId);
+  if (!promise) return;
+  await Promise.race([promise, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+}
+
+export async function waitAllRuns(timeoutMs = 8000) {
+  if (!runningPromises.size) return;
+  await Promise.race([Promise.allSettled([...runningPromises.values()]), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
 }
 
 class CiFailureError extends Error {
@@ -48,38 +60,45 @@ interface Context {
 
 type Step = 'next' | 'stop';
 
-export async function processRun(runId: string) {
+export function processRun(runId: string): Promise<void> {
+  if (controllers.has(runId)) return runningPromises.get(runId) ?? Promise.resolve();
   const controller = new AbortController();
   controllers.set(runId, controller);
-  try {
-    for (;;) {
-      const run = await getRun(runId);
-      if (!run || run.status !== 'running' || controller.signal.aborted) return;
-      const snapshot: RunSnapshot = await getSnapshot(runId);
-      const item = await getItem(run.itemId);
-      if (!item) throw new Error('条目已被删除');
-      if (['work', 'verify', 'step'].includes(run.phase) && await codingElsewhere(run.projectId, run.id)) {
-        await patchRun(runId, { status: 'queued', lease_owner: null, lease_until: null });
-        await record(runId, 'note', { kind: 'queued', message: '同项目有任务在编码，排队等它结束' });
+  const task = (async () => {
+    try {
+      for (;;) {
+        const run = await getRun(runId);
+        if (!run || run.status !== 'running' || controller.signal.aborted) return;
+        const snapshot: RunSnapshot = await getSnapshot(runId);
+        const item = await getItem(run.itemId);
+        if (!item) throw new Error('条目已被删除');
+        if (['work', 'verify', 'step'].includes(run.phase) && await codingElsewhere(run.projectId, run.id)) {
+          await patchRunningRun(runId, { status: 'queued', lease_owner: null, lease_until: null });
+          await record(runId, 'note', { kind: 'queued', message: '同项目有任务在编码，排队等它结束' });
+          touched(runId, run.projectId);
+          return;
+        }
+        const context: Context = { run, project: snapshot.project, pinned: snapshot.pinned, memories: snapshot.memories, item, signal: controller.signal };
+        const step = await phases[run.phase](context);
         touched(runId, run.projectId);
-        return;
+        if (step === 'stop') return;
       }
-      const context: Context = { run, project: snapshot.project, pinned: snapshot.pinned, memories: snapshot.memories, item, signal: controller.signal };
-      const step = await phases[run.phase](context);
-      touched(runId, run.projectId);
-      if (step === 'stop') return;
+    } catch (error) {
+      const run = await getRun(runId);
+      if (!run || controller.signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (await patchRunningRun(runId, { status: 'failed', error: message, lease_owner: null, lease_until: null })) {
+        await record(runId, 'error', { message });
+        touched(runId, run.projectId);
+        void notifyRun(runId);
+      }
+    } finally {
+      controllers.delete(runId);
+      runningPromises.delete(runId);
     }
-  } catch (error) {
-    const run = await getRun(runId);
-    if (!run || controller.signal.aborted) return;
-    const message = error instanceof Error ? error.message : String(error);
-    await record(runId, 'error', { message });
-    await patchRun(runId, { status: 'failed', error: message, lease_owner: null, lease_until: null });
-    touched(runId, run.projectId);
-    void notifyRun(runId);
-  } finally {
-    controllers.delete(runId);
-  }
+  })();
+  runningPromises.set(runId, task);
+  return task;
 }
 
 const phases: Record<Phase, (context: Context) => Promise<Step>> = { triage, work, verify, step: steps, deliver, done: finish };
@@ -90,7 +109,7 @@ async function enter(context: Context, phase: Phase) {
 }
 
 async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'], message: string): Promise<Step> {
-  await patchRun(context.run.id, { status: 'waiting', waiting: { kind, message }, lease_owner: null, lease_until: null });
+  if (!await patchRunningRun(context.run.id, { status: 'waiting', waiting: { kind, message }, lease_owner: null, lease_until: null })) return 'stop';
   await record(context.run.id, 'note', { kind: 'waiting', waiting: kind, message });
   void notifyRun(context.run.id);
   return 'stop';
@@ -303,6 +322,9 @@ async function steps(context: Context): Promise<Step> {
     await patchRun(context.run.id, { steps: all });
     await record(context.run.id, 'note', { kind: 'step', ...result });
     if (result.verdict === 'fail' && step.at === 'after_verify') {
+      if (context.run.round > 0 && context.run.round % 10 === 0) {
+        return wait(context, 'stuck', `已经连续尝试 ${context.run.round} 轮，「${step.name}」仍未通过（${result.summary}）。请确认是否继续。`);
+      }
       await record(context.run.id, 'note', { kind: 'retry', message: `「${step.name}」没通过，把问题交给编码 agent 再改一轮` });
       await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1, step_queue: null });
       return 'next';
@@ -390,16 +412,12 @@ function formatEnvironmentAdditions(current: string, additions: WorkResult['envi
 }
 
 async function commitEnvironment(context: Context, additions: WorkResult['environment']) {
-  const project = await getProject(context.project.id);
-  if (!project || !additions.length) return;
-  const current = project.settings.environment.trim();
-  const { fresh, block } = formatEnvironmentAdditions(current, additions, context.run.id);
-  if (!fresh.length) return;
-  const environment = [current, block].filter(Boolean).join('\n\n');
-  await updateProject(project.id, { settings: { ...project.settings, environment } });
-  await refreshSnapshot(context.run.id, project.id);
-  context.project = { ...context.project, settings: { ...context.project.settings, environment } };
-  await record(context.run.id, 'note', { kind: 'environment', message: `已将通过验证的环境依赖写入项目配置（${fresh.length} 条）：${fresh.map(entry => entry.command).join('；')}` });
+  if (!additions.length) return;
+  const saved = await appendProjectEnvironment(context.project.id, additions, context.run.id);
+  if (!saved) return;
+  await refreshSnapshot(context.run.id, context.project.id);
+  context.project = { ...context.project, settings: { ...context.project.settings, environment: saved.environment } };
+  await record(context.run.id, 'note', { kind: 'environment', message: `已将通过验证的环境依赖写入项目配置（${saved.fresh.length} 条）：${saved.fresh.map(entry => entry.command).join('；')}` });
 }
 
 function feedback(run: Run) {
@@ -527,6 +545,9 @@ async function verify(context: Context): Promise<Step> {
   await patchRun(context.run.id, { verify: result });
   context.run = { ...context.run, verify: result };
   if (!result.passed) {
+    if (context.run.round > 0 && context.run.round % 10 === 0) {
+      return wait(context, 'stuck', `已经连续尝试 ${context.run.round} 轮，独立验证仍未通过。可以查看失败日志后决定是否继续。`);
+    }
     await record(context.run.id, 'note', { kind: 'retry', message: `验证没通过，把失败日志交给 agent 再改一轮（第 ${context.run.round + 1} 轮）` });
     await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1 });
     return 'next';
@@ -552,6 +573,9 @@ async function deliver(context: Context): Promise<Step> {
   await enter(context, 'deliver');
   const actions = await listActions(context.run.id);
   for (const action of actions) {
+    if (context.signal.aborted) return 'stop';
+    const live = await getRun(context.run.id);
+    if (!live || live.status !== 'running') return 'stop';
     if (!['pending', 'approved'].includes(action.status)) continue;
     const requires = await requiredKind(action.id);
     if (requires && !actions.some(other => other.kind === requires && other.status === 'done')) {
@@ -572,20 +596,24 @@ async function deliver(context: Context): Promise<Step> {
     }
     if ((action.kind === 'pr' || action.kind === 'merge' && !action.payload.number) && context.run.decision?.action === 'implement') {
       const synced = await syncBase(context);
+      if (context.signal.aborted) return 'stop';
       if (synced !== 'same') {
         const pr = actions.find(other => other.kind === 'pr');
         if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
-        await patchRun(context.run.id, synced === 'conflict' ? { phase: 'work', round: context.run.round + 1 } : { phase: 'verify' });
+        await patchRunningRun(context.run.id, synced === 'conflict' ? { phase: 'work', round: context.run.round + 1 } : { phase: 'verify' });
         return 'next';
       }
     }
+    if (context.signal.aborted) return 'stop';
     try {
       const result = await execute(context, action, actions);
       await patchAction(action.id, { status: 'done', result });
       action.status = 'done';
       action.result = result;
       await record(context.run.id, 'action', { kind: action.kind, status: 'done', summary: describe(action, context), result });
+      if (context.signal.aborted) return 'stop';
     } catch (error) {
+      if (context.signal.aborted) return 'stop';
       if (error instanceof CiFailureError && action.kind === 'merge' && !action.payload.number && context.run.decision?.action === 'implement') {
         const verify: VerifyResult = {
           round: context.run.round, passed: false,
@@ -596,7 +624,11 @@ async function deliver(context: Context): Promise<Step> {
         };
         const pr = actions.find(other => other.kind === 'pr');
         if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
-        await patchRun(context.run.id, { verify, phase: 'work', round: context.run.round + 1 });
+        if (context.run.round > 0 && context.run.round % 10 === 0) {
+          await patchRunningRun(context.run.id, { verify });
+          return wait(context, 'stuck', `已经连续尝试 ${context.run.round} 轮，${error.message}。请确认是否继续。`);
+        }
+        await patchRunningRun(context.run.id, { verify, phase: 'work', round: context.run.round + 1 });
         await record(context.run.id, 'note', { kind: 'retry', message: `${error.message}，把失败结果交给编码 agent 修复（第 ${context.run.round + 1} 轮）` });
         return 'next';
       }
@@ -606,7 +638,7 @@ async function deliver(context: Context): Promise<Step> {
       throw new Error(`${describe(action, context)}失败：${message}`);
     }
     if (action.kind === 'code') {
-      await patchRun(context.run.id, { phase: 'work' });
+      await patchRunningRun(context.run.id, { phase: 'work' });
       return 'next';
     }
   }
@@ -674,26 +706,42 @@ async function execute(context: Context, action: Action, actions: Action[]): Pro
   }
 }
 
+async function sleepAbortable(ms: number, signal: AbortSignal) {
+  if (signal.aborted) throw new Error('已停止');
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(new Error('已停止')); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function waitForChecks(context: Context, repo: string, sha: string) {
   const deadline = Date.now() + minutes(45);
+  const noneGraceMs = 30_000;
   let announced = false;
+  let firstNoneAt: number | null = null;
   for (;;) {
+    if (context.signal.aborted) throw new Error('已停止');
     const check = await github.checkState(repo, sha);
-    if (check.state === 'none' || check.state === 'success') return;
+    if (check.state === 'success') return;
+    if (check.state === 'none') {
+      firstNoneAt ??= Date.now();
+      if (Date.now() - firstNoneAt >= noneGraceMs) return;
+      await sleepAbortable(10_000, context.signal);
+      continue;
+    }
+    firstNoneAt = null;
     if (check.state === 'failure') throw new CiFailureError(check.failures);
     if (!announced) { await record(context.run.id, 'note', { kind: 'ci', message: '等待 CI 检查完成' }); announced = true; }
     if (Date.now() > deadline) throw new Error('等待 CI 超过 45 分钟');
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, 15_000);
-      context.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('已停止')); }, { once: true });
-    });
+    await sleepAbortable(15_000, context.signal);
   }
 }
 
 async function finish(context: Context): Promise<Step> {
   for (const memory of context.run.result?.memory ?? []) await addMemory(context.project.id, memory, context.run.id);
   if (context.item.source === 'manual' && !context.run.replayOf) await setItemState(context.item.id, 'closed');
-  await patchRun(context.run.id, { status: 'done', waiting: null, error: null, finished_at: new Date(), lease_owner: null, lease_until: null });
+  if (!await patchRunningRun(context.run.id, { status: 'done', waiting: null, error: null, finished_at: new Date(), lease_owner: null, lease_until: null })) return 'stop';
   await record(context.run.id, 'phase', { phase: 'done' });
   void notifyRun(context.run.id);
   await writeBundle(context.run.id).catch(error => record(context.run.id, 'note', { kind: 'bundle', message: `导出记录失败：${error.message}` }));

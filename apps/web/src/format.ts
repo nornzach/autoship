@@ -49,19 +49,19 @@ export function sourceLabel(item: InboxEntry['item']) {
   return item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`;
 }
 
-const causeLine = /no api key|api key|not logged|login|auth|credential|permission|denied|not found|failed|error|exit code|timeout|ECONN|ENOTFOUND|EACCES|safe\.bareRepository/i;
+const causeLine = /no api key|api key|not logged|\blogin\b|\bauth(?:entication|orization)?\b|\bcredential|\bpermission\b|\bdenied\b|not found|\bfailed\b|\berror\b|exit code|\btimeout\b|ECONN|ENOTFOUND|EACCES|safe\.bareRepository/i;
 
 export function errorBrief(text: string | null | undefined): string {
-  if (!text) return '未知错误';
+  if (!text || !text.trim()) return '未知错误';
   const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
   const meaningful = lines.filter(line => !/^warning:/i.test(line));
-  const cause = meaningful.find(line => causeLine.test(line)) ?? meaningful[0] ?? lines[0]!;
+  const cause = meaningful.find(line => causeLine.test(line)) ?? meaningful[0] ?? lines[0] ?? '未知错误';
   return cause.replace(/^(判断|编码|验证|节点|交付)会话失败：/, '');
 }
 
 export function errorNextStep(text: string | null | undefined): { label: string; to: string } | null {
   if (!text) return null;
   if (/no api key|not logged in|use \/login|api key not found/i.test(text)) return { label: '去接一个模型', to: '/settings' };
-  if (/gh auth|github.*token|bad credentials|401/i.test(text)) return { label: '检查 GitHub 凭据', to: '/settings/github' };
+  if (/gh auth|github.*token|bad credentials|github.*\b401\b|\b401 unauthorized\b/i.test(text)) return { label: '检查 GitHub 凭据', to: '/settings/github' };
   return null;
 }

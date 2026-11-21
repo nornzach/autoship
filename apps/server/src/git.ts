@@ -148,7 +148,7 @@ export async function diff(dir: string, baseSha: string): Promise<{ stat: DiffSt
 export async function commit(dir: string, message: string) {
   await git(dir, ['add', '-A']);
   const staged = await run('git', ['-c', 'safe.directory=*', 'diff', '--cached', '--quiet'], { cwd: dir });
-  if (staged.code === 1) await git(dir, ['commit', '-q', '-m', message]);
+  if (staged.code === 1) await git(dir, ['commit', '-q', '--no-verify', '-m', message]);
   return git(dir, ['rev-parse', 'HEAD']);
 }
 

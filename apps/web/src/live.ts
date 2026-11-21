@@ -7,10 +7,12 @@ type Listener = (event: LiveEvent) => void;
 const listeners = new Set<Listener>();
 const reconnectListeners = new Set<() => void>();
 let source: EventSource | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let everConnected = false;
 
 export function connectLive(client: QueryClient) {
   if (source) return;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   source = new EventSource('/api/stream');
   source.onopen = () => {
     if (everConnected) {
@@ -32,11 +34,15 @@ export function connectLive(client: QueryClient) {
     for (const listener of listeners) listener(event);
   };
   source.onerror = () => {
-    if (source?.readyState === EventSource.CLOSED) { source = null; setTimeout(() => connectLive(client), 3000); }
+    if (source?.readyState === EventSource.CLOSED) {
+      source = null;
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; connectLive(client); }, 3000);
+    }
   };
 }
 
 export function disconnectLive() {
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   source?.close();
   source = null;
   everConnected = false;
@@ -45,17 +51,20 @@ export function disconnectLive() {
 export function useRunEvents(runId: string) {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [streaming, setStreaming] = useState<{ sessionId: string; text: string } | null>(null);
-  const last = useRef(0);
+  const seen = useRef(new Set<number>());
+  const contiguous = useRef(0);
   useEffect(() => {
     let alive = true;
-    last.current = 0;
+    seen.current = new Set();
+    contiguous.current = 0;
     setEvents([]);
     setStreaming(null);
     const merge = (incoming: RunEvent[]) => {
-      const fresh = incoming.filter(event => event.seq > last.current).sort((a, b) => a.seq - b.seq);
+      const fresh = incoming.filter(event => !seen.current.has(event.seq));
       if (!fresh.length) return;
-      last.current = fresh[fresh.length - 1]!.seq;
-      setEvents(current => [...current, ...fresh]);
+      for (const event of fresh) seen.current.add(event.seq);
+      while (seen.current.has(contiguous.current + 1)) contiguous.current++;
+      setEvents(current => [...current, ...fresh].sort((a, b) => a.seq - b.seq));
       if (fresh.some(event => event.type === 'message' || event.type === 'session')) setStreaming(null);
     };
     const pending: RunEvent[] = [];
@@ -66,7 +75,7 @@ export function useRunEvents(runId: string) {
       if (event.kind === 'delta') setStreaming(current => ({ sessionId: event.sessionId, text: (current?.sessionId === event.sessionId ? current.text : '') + event.text }));
     };
     const catchUp = () => {
-      void api<RunEvent[]>(`/runs/${runId}/events?after=${last.current}`).then(missed => { if (alive) merge(missed); }).catch(() => undefined);
+      void api<RunEvent[]>(`/runs/${runId}/events?after=${contiguous.current}`).then(missed => { if (alive) merge(missed); }).catch(() => undefined);
     };
     listeners.add(listener);
     reconnectListeners.add(catchUp);

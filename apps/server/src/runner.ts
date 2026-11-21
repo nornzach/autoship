@@ -38,7 +38,7 @@ export interface SessionOutcome {
   lastMessage: string | null;
 }
 
-const agentPrefixes = ['ANTHROPIC_', 'CLAUDE_', 'CLAUDECODE', 'OPENAI_', 'PI_', 'AUTOSHIP_'];
+const agentPrefixes = ['ANTHROPIC_', 'CLAUDE_', 'CLAUDECODE', 'OPENAI_', 'PI_', 'AUTOSHIP_', 'DATABASE_URL'];
 
 function hostEnv(extra: Record<string, string>) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !agentPrefixes.some(prefix => key.startsWith(prefix))));

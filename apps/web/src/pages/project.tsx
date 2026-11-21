@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Trash } from 'lucide-react';
@@ -102,7 +102,7 @@ function MemoryTab({ project }: { project: Project }) {
     <SettingsGroup title="前置记忆" description="你写的准确事实，每份指令都放在最前面。适合写进沙盒后必须知道的：依赖和版本、测试要启动的服务、环境变量、不能跑的命令。">
       <div className="settings-pad stack">
         <Textarea rows={3} placeholder={'比如：测试需要 MySQL 8，先运行 docker run -d -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
-          onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && draft.trim()) add.mutate(); }} />
+          onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && draft.trim() && !add.isPending) add.mutate(); }} />
         <div className="row"><button className="primary" disabled={!draft.trim() || add.isPending} onClick={() => add.mutate()}>添加</button><span className="faint small"><kbd>⌘</kbd> <kbd>↵</kbd></span>
           {add.error && <span className="error-text">{errorText(add.error)}</span>}</div>
         {pinned.length > 0 && <div className="panel panel-list">{pinned.map(memory => <MemoryRow key={memory.id} project={project} memory={memory} onChange={set} />)}</div>}
@@ -120,14 +120,37 @@ function SettingsTab({ project }: { project: Project }) {
   const initial = { name: project.name, repo: project.repo ?? '', localPath: project.localPath ?? '', baseBranch: project.baseBranch };
   const [form, setForm] = useState(initial);
   const [settings, setSettings] = useState<ProjectSettings>(project.settings);
+  const [touched, setTouched] = useState<Set<keyof ProjectSettings>>(() => new Set());
+  const touchedRef = useRef(touched);
+  touchedRef.current = touched;
+  useEffect(() => {
+    setSettings(current => {
+      const next = { ...current };
+      for (const key of Object.keys(project.settings) as (keyof ProjectSettings)[]) {
+        if (!touchedRef.current.has(key)) (next as any)[key] = project.settings[key];
+      }
+      return next;
+    });
+  }, [project.settings]);
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api<AgentStatus[]>('/agents') }).data ?? [];
   const save = useSave(project);
   const navigate = useNavigate(), queryClient = useQueryClient();
   const remove = useMutation({ mutationFn: () => api(`/projects/${project.id}`, { method: 'DELETE' }), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已删除'); navigate('/'); } });
-  const patch = (next: Partial<ProjectSettings>) => setSettings({ ...settings, ...next });
+  const patch = (next: Partial<ProjectSettings>) => {
+    setSettings(current => ({ ...current, ...next }));
+    setTouched(current => new Set([...current, ...(Object.keys(next) as (keyof ProjectSettings)[])]));
+  };
   const native = settings.execution === 'host';
   const setAgent = (id: AgentId, entry: Partial<ProjectSettings['coding']['agents'][AgentId]>) =>
     patch({ coding: { ...settings.coding, agents: { ...settings.coding.agents, [id]: { ...settings.coding.agents[id], ...entry } } } });
+  const changedSettings = () => {
+    const diff: Partial<ProjectSettings> = {};
+    for (const key of touched) {
+      if (key === 'flow') continue;
+      if (!same(settings[key], project.settings[key])) (diff as any)[key] = settings[key];
+    }
+    return diff;
+  };
   const where = [{ value: 'docker' as const, label: 'Docker 容器' }, { value: 'host' as const, label: '宿主机' }];
   return <div className="settings">
     <SettingsGroup title="仓库">
@@ -177,9 +200,18 @@ function SettingsTab({ project }: { project: Project }) {
         <div><button className="danger" disabled={remove.isPending} onClick={() => { if (confirm(`删除项目「${project.name}」和它的全部运行记录？`)) remove.mutate(); }}><Trash size={14} />删除项目</button></div>
       </Setting>
     </SettingsGroup>
-    <SaveBar dirty={!same(form, initial) || !same(settings, project.settings)} saving={save.isPending} error={save.error}
-      onReset={() => { setForm(initial); setSettings(project.settings); }}
-      onSave={() => save.mutate({ name: form.name, repo: form.repo || null, localPath: form.localPath || null, baseBranch: form.baseBranch, settings })} />
+    <SaveBar dirty={!same(form, initial) || Object.keys(changedSettings()).length > 0} saving={save.isPending} error={save.error}
+      onReset={() => { setForm(initial); setSettings(project.settings); setTouched(new Set()); }}
+      onSave={() => {
+        const settingsPatch = changedSettings();
+        const body: Record<string, unknown> = {};
+        if (form.name !== initial.name) body.name = form.name;
+        if (form.repo !== initial.repo) body.repo = form.repo || null;
+        if (form.localPath !== initial.localPath) body.localPath = form.localPath || null;
+        if (form.baseBranch !== initial.baseBranch) body.baseBranch = form.baseBranch;
+        if (Object.keys(settingsPatch).length) body.settings = settingsPatch;
+        save.mutate(body as Partial<Project>, { onSuccess: () => setTouched(new Set()) });
+      }} />
   </div>;
 }
 

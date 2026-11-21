@@ -15,7 +15,7 @@ import { rows } from './db.js';
 import { detect } from './detect.js';
 import { buildWorkbench, cleanupProjectDocker, imageExists, workbenchImage } from './docker.js';
 import { bus, eventsAfter, record, touched } from './events.js';
-import { stopRun } from './flow.js';
+import { stopRun, waitRunStop } from './flow.js';
 import { cleanupProjectFiles, runDir } from './git.js';
 import * as github from './github.js';
 import { monitor } from './monitor.js';
@@ -25,7 +25,7 @@ import {
   addMemory, addNote, createManualItem, defaultSettings, createProject, createRun, deleteChannel, deleteMemory, deleteProject, deleteProvider, getAction,
   getChannel, getItem, getProject, listChannels, saveChannel,
   getProvider, getRun, getSetting, getSnapshot, listActions, listInbox, listMemories, listProjects, listProviders, listSessions, patchAction, patchRun,
-  refreshSnapshot, retryFailedActions, saveProvider, setSetting, updateMemory, updateProject, verifiedCombos,
+  patchRunningRun, refreshSnapshot, retryFailedActions, saveProvider, setSetting, updateMemory, updateProject, verifiedCombos,
 } from './store.js';
 import type { ChannelInput, ProviderInput } from './store.js';
 import { syncProject } from './worker.js';
@@ -380,8 +380,12 @@ export function registerApi(app: FastifyInstance) {
     await addNote(run.itemId, message);
     if (body?.interrupt && run.status === 'running') {
       stopRun(run.id);
-      await patchRun(run.id, { status: 'queued', lease_owner: null, lease_until: null });
-      await record(run.id, 'note', { kind: 'retry', message: `维护者插话并重跑当前阶段：${message}` });
+      await waitRunStop(run.id, 5000);
+      if (await patchRunningRun(run.id, { status: 'queued', lease_owner: null, lease_until: null })) {
+        await record(run.id, 'note', { kind: 'retry', message: `维护者插话并重跑当前阶段：${message}` });
+      } else {
+        await record(run.id, 'note', { kind: 'info', message: `维护者补充：${message}` });
+      }
     } else {
       await record(run.id, 'note', { kind: 'info', message: `维护者补充（下一轮生效）：${message}` });
     }
@@ -410,7 +414,7 @@ export function registerApi(app: FastifyInstance) {
       await patchRun(run.id, { status: 'queued', phase: 'verify', waiting: null });
       note = message ? note : '重新验证';
     } else if (waiting === 'stuck' || waiting === 'blocked' || waiting === 'no_changes') {
-      await patchRun(run.id, { status: 'queued', phase: 'work', waiting: null, round: run.round + 1 });
+      await patchRun(run.id, { status: 'queued', phase: 'work', waiting: null, step_queue: null, round: run.round + 1 });
     } else if (waiting === 'question') {
       await patchRun(run.id, { status: 'queued', phase: 'triage', waiting: null });
     } else if (waiting === 'step_failed' && queue && body?.skip) {

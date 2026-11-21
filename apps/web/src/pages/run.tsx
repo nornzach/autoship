@@ -236,6 +236,7 @@ function Attention({ detail }: { detail: RunDetail }) {
   });
   const retry = useMutation({ mutationFn: (options: { phase?: 'verify'; skip?: boolean }) => api(`/runs/${run.id}/retry`, { body: { message, ...options } }), onSuccess: () => { setMessage(''); void refresh(); } });
   const cancel = useMutation({ mutationFn: () => api(`/runs/${run.id}/cancel`, { body: {} }), onSuccess: refresh });
+  const busy = retry.isPending || cancel.isPending;
   const error = decide.error ?? retry.error ?? cancel.error;
   const errorLine = error && <p className="error-text">{errorText(error)}</p>;
   if (run.status === 'failed') {
@@ -246,7 +247,7 @@ function Attention({ detail }: { detail: RunDetail }) {
       {next && <Link className="link small" to={next.to}>{next.label} →</Link>}
       <details className="raw-log"><summary><ChevronRight size={12} />查看原始日志</summary><pre className="log">{run.error}</pre></details>
       <Textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />
-      <div className="row"><button className="primary" disabled={retry.isPending} onClick={() => retry.mutate({})}><RotateCcw size={14} />重试</button><button className="ghost" onClick={() => cancel.mutate()}>放弃</button></div>
+      <div className="row"><button className="primary" disabled={busy} onClick={() => retry.mutate({})}><RotateCcw size={14} />重试</button><button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>放弃</button></div>
       {errorLine}
     </div>;
   }
@@ -266,11 +267,11 @@ function Attention({ detail }: { detail: RunDetail }) {
     <div className="attention-title"><CircleAlert size={17} />{question ? '它在问你' : waitingLabel[kind]}</div>
     <Markdown>{run.waiting?.message ?? ''}</Markdown>
     <Textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
-    <div className="row wrap"><button className="primary" disabled={retry.isPending || question && !message.trim()} onClick={() => retry.mutate({})}>
+    <div className="row wrap"><button className="primary" disabled={busy || question && !message.trim()} onClick={() => retry.mutate({})}>
       {question ? '回答并继续' : stepFailed ? (beforeWork ? '重新判断' : '重新检查') : '再来一轮'}</button>
-      {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={retry.isPending} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
-      {stepFailed && <button disabled={retry.isPending} onClick={() => retry.mutate({ skip: true })}>忽略，继续</button>}
-      <button className="ghost" onClick={() => cancel.mutate()}>结束</button></div>
+      {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={busy} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
+      {stepFailed && <button disabled={busy} onClick={() => retry.mutate({ skip: true })}>忽略，继续</button>}
+      <button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>结束</button></div>
     {errorLine}
   </div>;
 }

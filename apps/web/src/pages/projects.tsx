@@ -46,7 +46,7 @@ export function NewProject() {
       <Segmented value={source} onChange={next => { setSource(next); setDraft(null); }} options={[{ value: 'github', label: 'GitHub 仓库' }, { value: 'local', label: '本地目录' }]} />
       <div className="row">
         <input className="code" autoFocus placeholder={source === 'github' ? 'owner/repo' : '/Users/you/code/project'} value={input}
-          onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && input.trim()) detect.mutate(); }} />
+          onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && input.trim() && !detect.isPending) detect.mutate(); }} />
         <button className="primary" disabled={!input.trim() || detect.isPending} onClick={() => detect.mutate()}>{detect.isPending ? '识别中…' : <>识别<ArrowRight size={14} /></>}</button>
       </div>
       {detect.error && <div className="notice bad"><CircleAlert size={15} />{errorText(detect.error)}</div>}

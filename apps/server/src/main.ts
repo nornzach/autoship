@@ -6,7 +6,8 @@ import Fastify from 'fastify';
 import { registerApi } from './api.js';
 import { config } from './config.js';
 import { connect } from './db.js';
-import { activeRuns, stopRun } from './flow.js';
+import { dockerAvailable, removeStaleContainers } from './docker.js';
+import { activeRuns, stopRun, waitAllRuns } from './flow.js';
 import { registerGateway } from './gateway.js';
 import { loadKey } from './secrets.js';
 import { startWorker, stopWorker } from './worker.js';
@@ -40,6 +41,12 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     stopWorker();
     for (const runId of activeRuns()) stopRun(runId);
-    setTimeout(() => process.exit(0), 2000);
+    const force = setTimeout(() => process.exit(0), 10_000);
+    force.unref();
+    void (async () => {
+      await waitAllRuns(8000);
+      if (await dockerAvailable().catch(() => false)) await removeStaleContainers().catch(() => undefined);
+      process.exit(0);
+    })();
   });
 }

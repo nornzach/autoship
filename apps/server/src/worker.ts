@@ -40,9 +40,10 @@ async function claim() {
       `SELECT r.id, r.project_id, r.phase FROM runs r JOIN projects p ON p.id = r.project_id
        WHERE r.status = 'queued' AND p.paused = 0 ORDER BY r.created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
     if (!queued.length) return null;
+    const running = new Set(activeRuns());
     const [busy] = await conn.query<any[]>(`SELECT DISTINCT project_id FROM runs WHERE status = 'running' AND phase IN ('work', 'verify', 'step')`);
     const blocked = new Set(busy.map(entry => entry.project_id));
-    const next = queued.find(run => !['work', 'verify', 'step'].includes(run.phase) || !blocked.has(run.project_id));
+    const next = queued.find(run => !running.has(run.id) && (!['work', 'verify', 'step'].includes(run.phase) || !blocked.has(run.project_id)));
     if (!next) return null;
     await conn.query(`UPDATE runs SET status = 'running', lease_owner = ?, lease_until = ${lease} WHERE id = ?`, [config.workerId, next.id]);
     return { id: next.id as string, projectId: next.project_id as string };
@@ -108,7 +109,7 @@ async function syncItems(projectId: string) {
         await addNote(ownPrRun.itemId, feedbackText);
         const actions = await listActions(ownPrRun.id);
         const pr = actions.find(action => action.kind === 'pr');
-        if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
+        if (pr?.status === 'done') await patchAction(pr.id, { status: pr.level === 'ask' ? 'pending' : 'approved' });
         await resetProposedActions(ownPrRun.id);
         await patchRun(ownPrRun.id, { phase: 'work', status: 'queued', waiting: null, error: null, finished_at: null, round: Math.max(ownPrRun.round, 1) + 1 });
         await record(ownPrRun.id, 'note', { kind: 'retry', message: `收到 PR #${remote.number} 的 ${actionable.length} 条新评审意见，回到编码继续修改` });

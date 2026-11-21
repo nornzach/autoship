@@ -253,6 +253,30 @@ export async function patchRun(id: string, fields: Partial<RunColumns>) {
     [...entries.map(([column, value]) => jsonColumns.has(column) && value !== null ? json(value) : value), id]);
 }
 
+export async function patchRunningRun(id: string, fields: Partial<RunColumns>) {
+  const entries = Object.entries(fields);
+  if (!entries.length) return false;
+  const result = await exec(`UPDATE runs SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ? AND status = 'running'`,
+    [...entries.map(([column, value]) => jsonColumns.has(column) && value !== null ? json(value) : value), id]);
+  return result.affectedRows === 1;
+}
+
+export async function appendProjectEnvironment(projectId: string, additions: { command: string; reason: string }[], runId: string) {
+  return tx(async conn => {
+    const [found] = await conn.query<any[]>('SELECT settings FROM projects WHERE id = ? FOR UPDATE', [projectId]);
+    if (!found.length) return null;
+    const settings = { ...defaultSettings(), ...(found[0].settings ?? {}) } as ProjectSettings;
+    const current = (settings.environment ?? '').trim();
+    const fresh = additions.filter(entry => entry.command && !current.includes(entry.command));
+    if (!fresh.length) return null;
+    const block = fresh.map(entry => `# ${entry.reason || '编码 agent 添加'}（运行 ${runId.slice(0, 8)}）\n${entry.command}`).join('\n\n');
+    const environment = [current, block].filter(Boolean).join('\n\n');
+    const next = { ...settings, environment };
+    await conn.query('UPDATE projects SET settings = ? WHERE id = ?', [json(next), projectId]);
+    return { fresh, environment };
+  });
+}
+
 const toAction = (r: Row): Action => ({
   id: r.id, runId: r.run_id, position: r.position, kind: r.kind, status: r.status, level: r.level, payload: r.payload, result: r.result, error: r.error,
 });

@@ -82,7 +82,7 @@ function Composer({ onClose }: { onClose: () => void }) {
       {projects.length > 1 && <div className="project-chips">{projects.map(project => <button key={project.id} className={project.id === selected?.id ? 'on' : ''} onClick={() => setProjectId(project.id)}>{project.name}</button>)}</div>}
       <Textarea autoFocus rows={6} placeholder={`让 ${selected?.name ?? '它'} 做点什么。比如：给设置页加暗色模式；或者：看看 #42 是不是已经修好了`} value={text}
         onChange={event => setText(event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim()) send.mutate(); }} />
+        onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim() && !send.isPending) send.mutate(); }} />
       {send.error && <p className="error-text">{errorText(send.error)}</p>}
     </div>
   </Modal>;
