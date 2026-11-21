@@ -9,6 +9,12 @@ import { createRun, getProject, getSetting, listProjects, patchRun, upsertRemote
 const lease = 'NOW(3) + INTERVAL 90 SECOND';
 let stopping = false;
 
+export const pollSeconds = 60;
+export const workerStatus = {
+  startedAt: new Date().toISOString(),
+  sources: new Map<string, { at: string; created: number; error: string | null }>(),
+};
+
 async function recover() {
   const stale = await rows<{ id: string; project_id: string }>(
     `SELECT id, project_id FROM runs WHERE status = 'running' AND (lease_until IS NULL OR lease_until < NOW(3))`);
@@ -62,6 +68,17 @@ async function heartbeat() {
 }
 
 export async function syncProject(projectId: string) {
+  try {
+    const result = await syncItems(projectId);
+    workerStatus.sources.set(projectId, { at: new Date().toISOString(), created: result.created, error: null });
+    return result;
+  } catch (error) {
+    workerStatus.sources.set(projectId, { at: new Date().toISOString(), created: 0, error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
+}
+
+async function syncItems(projectId: string) {
   const project = await getProject(projectId);
   if (!project?.repo || project.paused) return { created: 0 };
   const start = project.settings.watch.since === 'all' ? '1970-01-01T00:00:00Z' : project.createdAt;
@@ -98,7 +115,7 @@ async function poll() {
       if (!project.repo || project.paused) continue;
       await syncProject(project.id).catch(error => console.error(`sync ${project.name}`, error instanceof Error ? error.message : error));
     }
-    await new Promise(resolve => setTimeout(resolve, 60_000));
+    await new Promise(resolve => setTimeout(resolve, pollSeconds * 1000));
   }
 }
 

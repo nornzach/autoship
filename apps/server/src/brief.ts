@@ -41,9 +41,10 @@ function deliveryLine(actions: Action[], item: Item) {
 }
 
 function elapsed(run: Run) {
-  const end = run.finishedAt ?? run.updatedAt;
-  const minutes = Math.max(1, Math.round((new Date(end).getTime() - new Date(run.createdAt).getTime()) / 60_000));
-  return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+  const seconds = Math.max(1, Math.round((new Date(run.finishedAt ?? run.updatedAt).getTime() - new Date(run.createdAt).getTime()) / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds / 60) % 60} 分`;
 }
 
 function tokens(count: number) {
@@ -54,19 +55,19 @@ export function composeBrief(run: Run, item: Item, actions: Action[]) {
   const title = run.decision?.title ?? item.title;
   const reference = item.source === 'github' ? `${item.kind === 'pull_request' ? 'PR' : 'Issue'} #${item.number} · ` : '';
   const lines: string[] = [];
-  if (run.decision) lines.push(`判断：${decisionLabel[run.decision.action]}。${run.decision.reason}`);
-  if (run.diff?.files.length) lines.push(`改动：${run.result?.summary ?? ''}（${run.diff.files.length} 个文件，+${run.diff.added} −${run.diff.removed}）`);
+  if (run.decision) lines.push(`**判断**　${decisionLabel[run.decision.action]}。${run.decision.reason}`);
+  if (run.diff?.files.length) lines.push(`**改动**　${run.result?.summary ?? ''}（${run.diff.files.length} 个文件，+${run.diff.added} −${run.diff.removed}）`);
   if (run.verify) {
     const list = run.verify.commands.map(command => `\`${command.command}\` ${command.exitCode === 0 ? '✓' : '✕'}`).join('、');
-    lines.push(`验证：${run.verify.commands.length ? `${run.verify.passed ? '通过' : '没通过'}（第 ${run.verify.round} 轮）${list}` : 'agent 判断不需要命令验证'}`);
+    lines.push(`**验证**　${run.verify.commands.length ? `${run.verify.passed ? '通过' : '没通过'}（第 ${run.verify.round} 轮）${list}` : 'agent 判断不需要命令验证'}`);
   }
   const latest = new Map(run.steps.map(step => [step.stepId, step]));
-  if (latest.size) lines.push(`节点：${[...latest.values()].map(step => `${step.name} ${step.verdict === 'pass' ? '✓' : '✕'} ${step.summary}`).join('；')}`);
+  if (latest.size) lines.push(`**节点**　${[...latest.values()].map(step => `${step.name} ${step.verdict === 'pass' ? '✓' : '✕'} ${step.summary}`).join('；')}`);
   const delivery = deliveryLine(actions, item);
-  if (delivery) lines.push(`交付：${delivery}`);
-  if (run.status === 'waiting' && run.waiting) lines.push(`需要你：${run.waiting.message.split('\n')[0]}`);
-  if (run.status === 'failed' && run.error) lines.push(`错误：${run.error.split('\n')[0]}`);
+  if (delivery) lines.push(`**交付**　${delivery}`);
+  if (run.status === 'waiting' && run.waiting) lines.push(`**需要你**　${run.waiting.message.split('\n')[0]}`);
+  if (run.status === 'failed' && run.error) lines.push(`**错误**　${run.error.split('\n')[0]}`);
   const usage = run.usage.inputTokens + run.usage.outputTokens;
-  lines.push(`用时 ${elapsed(run)}${run.round > 1 ? ` · ${run.round} 轮` : ''}${usage ? ` · ${tokens(usage)} tokens` : ''}${run.usage.costUsd ? ` · $${run.usage.costUsd.toFixed(2)}` : ''}`);
+  lines.push(`**用时**　${elapsed(run)}${run.round > 1 ? ` · ${run.round} 轮` : ''}${usage ? ` · ${tokens(usage)} tokens` : ''}${run.usage.costUsd ? ` · $${run.usage.costUsd.toFixed(2)}` : ''}`);
   return `**${reference}${title}** — ${runStateLabel(run)}\n\n${lines.map(line => `- ${line}`).join('\n')}\n`;
 }

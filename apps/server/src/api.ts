@@ -18,13 +18,14 @@ import { bus, eventsAfter, record, touched } from './events.js';
 import { stopRun } from './flow.js';
 import { runDir } from './git.js';
 import * as github from './github.js';
+import { monitor } from './monitor.js';
 import { defaultPublicUrl, sendTest } from './notify.js';
 import { seal } from './secrets.js';
 import {
   addMemory, addNote, createManualItem, defaultSettings, createProject, createRun, deleteChannel, deleteMemory, deleteProject, deleteProvider, getAction,
   getChannel, getItem, getProject, listChannels, saveChannel,
   getProvider, getRun, getSetting, getSnapshot, listActions, listInbox, listMemories, listProjects, listProviders, listSessions, patchAction, patchRun,
-  refreshSnapshot, saveProvider, setSetting, updateMemory, updateProject, verifiedCombos,
+  refreshSnapshot, retryFailedActions, saveProvider, setSetting, updateMemory, updateProject, verifiedCombos,
 } from './store.js';
 import type { ChannelInput, ProviderInput } from './store.js';
 import { syncProject } from './worker.js';
@@ -86,6 +87,7 @@ function validSettings(input: unknown, current: ProjectSettings): ProjectSetting
     coding,
     ...(value.triage ? { triage: { agent: agentIds.includes(value.triage.agent) ? value.triage.agent : current.triage.agent, model: validModel(value.triage.model) } } : {}),
     ...(Array.isArray(value.flow) ? { flow: validFlow(value.flow) } : {}),
+    ...(typeof value.environment === 'string' ? { environment: value.environment.length > 20_000 ? fail(400, '环境初始化脚本太长') : value.environment.trim() } : {}),
     ...(typeof value.language === 'string' && value.language.trim() ? { language: value.language.trim() } : {}),
     ...(value.watch ? { watch: { issues: Boolean(value.watch.issues), pulls: Boolean(value.watch.pulls),
       labels: (value.watch.labels ?? []).map(String).map(label => label.trim()).filter(Boolean), since: value.watch.since === 'all' ? 'all' : 'connected' } } : {}),
@@ -246,6 +248,7 @@ export function registerApi(app: FastifyInstance) {
   });
 
   app.get('/api/stream', stream);
+  app.get('/api/monitor', async () => monitor());
   app.get<{ Querystring: { projectId?: string } }>('/api/inbox', async request => listInbox({ ...(request.query.projectId ? { projectId: request.query.projectId } : {}) }));
 
   app.get('/api/projects', async () => listProjects());
@@ -375,6 +378,7 @@ export function registerApi(app: FastifyInstance) {
     const queue = run.stepQueue;
     let note = message ? `维护者：${message}` : '重新开始当前阶段';
     if (run.status === 'failed') {
+      await retryFailedActions(run.id);
       await patchRun(run.id, { status: 'queued', error: null });
     } else if (waiting === 'stuck' && body?.phase === 'verify') {
       await patchRun(run.id, { status: 'queued', phase: 'verify', waiting: null });

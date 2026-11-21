@@ -72,6 +72,8 @@ export function taskMarkdown(context: TaskContext) {
       .filter(step => step.at === 'after_triage' && step.verdict === 'fail').map(step => `- ${step.name}：${step.summary}\n${step.issues.map(issue => `  - ${issue}`).join('\n')}`).join('\n')}`) : '',
     stage !== 'triage' && run?.decision ? section('已做出的判断', decisionText(run.decision)) : '',
     stage === 'work' ? section('上一轮的问题', context.feedback ?? '') : '',
+    stage === 'work' && run?.result && context.feedback ? section('上一轮写的说明（这一轮结束时更新它们，让它们描述相对基线的完整改动，而不只是这一轮的修复）',
+      `- 提交说明：${run.result.commitMessage}\n- PR 标题：${run.result.prTitle}\n- 总结：${run.result.summary}`) : '',
     reviewing && run ? section('这次的改动', changeText(run)) : '',
     reviewing && run ? section('独立验证', verifyText(run)) : '',
     stage !== 'triage' && stage !== 'work' ? section('前面节点的结论', steps) : '',
@@ -85,9 +87,11 @@ export function taskMarkdown(context: TaskContext) {
   ].filter(Boolean).join('\n');
 }
 
+const toolchains = 'node 24 with npm, pnpm and yarn, go 1.26, rust 1.100 with cargo, java 21 with maven, python 3 with pip and uv, gcc and make';
+
 function verifyEnvironment(project: Project) {
   return project.settings.verifyExecution === 'docker'
-    ? `in a fresh container of the image ${project.settings.image} (node, go and python are preinstalled), from the repository root, with sh -c`
+    ? `in a fresh container of the project's environment image (${toolchains}, plus the project's environment setup), as root, from the repository root, with sh -c`
     : 'on the maintainer\'s machine, from the repository root, with sh -c';
 }
 
@@ -139,7 +143,8 @@ Read .autoship/task.md first: it holds the item, the decided plan and verificati
 
 Implement the change completely and carefully, following the project's conventions. You may run any commands: install dependencies, build, run tests.
 Before you finish, run the verification commands yourself and fix what fails.${project.settings.execution === 'host' ? `
-You are running directly on the maintainer's machine: do not install system-wide software or change global configuration. If a toolchain is missing, skip that check; autoship runs the checks independently afterwards.` : ''}
+You are running directly on the maintainer's machine: do not install system-wide software or change global configuration. If a toolchain is missing, skip that check; autoship runs the checks independently afterwards.` : `
+You run as root in a container of the project's environment image (${toolchains}). Install whatever you need, including system packages with apt-get.`}
 Do not push, open pull requests or comment on GitHub; autoship delivers the change after verifying it independently. Committing locally is optional.
 
 When done, write .autoship/result.json containing a single JSON object:
@@ -150,10 +155,13 @@ When done, write .autoship/result.json containing a single JSON object:
   "pr_body": "pull request description in markdown",
   "reply": "a short message to the item author in their language describing the change; a link to the pull request is appended automatically, so do not claim it is merged or released",
   "verify": ["the commands autoship should run to verify the change"],
+  "environment": [{ "command": "apt-get update && apt-get install -y libpq-dev", "reason": "why the project needs it" }],
   "blocked": null,
   "memory": ["durable facts about this project you learned, or an empty array"]
 }
+summary, commit_message, pr_title, pr_body and reply describe the complete change against the base commit, including earlier rounds, not only what you fixed in this round.
 verify: autoship runs these ${verifyEnvironment(project)}, and delivers only if all of them exit 0. Start from the planned commands; add checks for what you built; drop a planned command only if it is wrong for this repository, and say why in summary.
+environment: system-level setup that verification and every future task in this project need (apt packages, global tools, language runtimes not listed above). autoship adds these commands to the project's environment image before verifying, running them as root at image build time. Dependencies declared in the repository (package.json, go.mod, Cargo.toml, requirements, pom.xml) do not belong here, and neither do services that need to keep running. Use an empty array when nothing is needed.
 blocked: set it to the reason, instead of guessing, when you cannot finish: the problem is outside the code, it needs a decision from the maintainer, or you cannot make the checks pass. autoship then stops and shows the reason to the maintainer.
 Only .autoship/result.json may be written inside .autoship/.`;
 }

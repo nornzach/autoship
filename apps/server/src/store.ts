@@ -33,6 +33,7 @@ export const defaultSettings = (): ProjectSettings => ({
   },
   triage: { agent: 'pi', model: { providerId: null, model: '' } },
   flow: [],
+  environment: '',
   language: '中文',
   watch: { issues: true, pulls: true, labels: [], since: 'connected' },
   mergeMethod: 'squash',
@@ -260,6 +261,10 @@ export async function addActions(runId: string, list: { kind: ActionKind; level:
   }
 }
 
+export async function retryFailedActions(runId: string) {
+  await exec(`UPDATE actions SET status = 'pending', error = NULL WHERE run_id = ? AND status = 'failed'`, [runId]);
+}
+
 export async function requiredKind(actionId: string) {
   return (await row('SELECT requires_kind FROM actions WHERE id = ?', [actionId]))?.requires_kind as ActionKind | null;
 }
@@ -394,6 +399,37 @@ export async function listInbox(filter: { projectId?: string; limit?: number } =
     item: items.find(item => item.id === run.itemId) as InboxEntry['item'],
     pending: pending.filter(action => action.run_id === run.id).map(toAction)[0] ?? null,
   }));
+}
+
+export async function codingElsewhere(projectId: string, runId: string) {
+  return Boolean(await row(`SELECT id FROM runs WHERE project_id = ? AND id <> ? AND status = 'running' AND phase IN ('work', 'verify', 'step') LIMIT 1`, [projectId, runId]));
+}
+
+export async function liveRuns() {
+  const runs = (await rows(`${runSelect} WHERE r.status IN ('queued', 'running') ORDER BY r.created_at`)).map(toRun);
+  if (!runs.length) return [];
+  const [items, leases, sessions] = await Promise.all([
+    rows('SELECT id, title FROM items WHERE id IN (?)', [runs.map(run => run.itemId)]),
+    rows('SELECT id, lease_until FROM runs WHERE id IN (?)', [runs.map(run => run.id)]),
+    rows(`SELECT * FROM sessions WHERE run_id IN (?) AND status = 'running'`, [runs.map(run => run.id)]),
+  ]);
+  const activity = await Promise.all(runs.map(run => row(`SELECT type, data, created_at FROM run_events WHERE run_id = ?
+    AND type IN ('tool', 'command', 'phase', 'message', 'note', 'action') ORDER BY seq DESC LIMIT 1`, [run.id])));
+  const started = await Promise.all(runs.map(run => row(`SELECT data FROM run_events WHERE run_id = ? AND type = 'session' ORDER BY seq DESC LIMIT 1`, [run.id])));
+  return runs.map((run, index) => ({
+    run,
+    title: run.decision?.title ?? items.find(item => item.id === run.itemId)?.title ?? '',
+    leaseUntil: iso(leases.find(lease => lease.id === run.id)?.lease_until ?? null),
+    session: sessions.filter(session => session.run_id === run.id).map(toSession).at(-1) ?? null,
+    label: (started[index]?.data?.label as string | undefined) ?? null,
+    activity: activity[index] ? { type: activity[index]!.type as string, data: activity[index]!.data as Record<string, any>, at: iso(activity[index]!.created_at)! } : null,
+  }));
+}
+
+export async function waitingCount() {
+  const found = await row(`SELECT COUNT(*) AS count FROM runs WHERE status IN ('waiting', 'failed') AND replay_of IS NULL
+    AND id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC) AS position FROM runs) latest WHERE position = 1)`);
+  return Number(found?.count ?? 0);
 }
 
 export async function lastPassedVerify(projectId: string) {

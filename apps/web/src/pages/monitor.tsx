@@ -1,0 +1,118 @@
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Activity, Boxes, CircleAlert, Clock, Cpu, GitPullRequest, Hammer, HeartPulse, Layers, MemoryStick } from 'lucide-react';
+import type { AgentId, Monitor, MonitorActive, MonitorQueued } from '../../../../packages/contracts/src/index.js';
+import { api, errorText } from '../api.js';
+import { ago, duration, phaseLabel } from '../format.js';
+import { Badge, Empty, GithubMark, Skeleton, StatusIcon } from '../ui.js';
+
+const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
+
+export const gigabytes = (value: number) => value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(1)} GB` : `${Math.round(value / 1024 ** 2)} MB`;
+
+function useNow(interval = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), interval); return () => clearInterval(timer); }, [interval]);
+  return now;
+}
+
+export function useMonitor(enabled = true) {
+  return useQuery({ queryKey: ['monitor'], queryFn: () => api<Monitor>('/monitor'), refetchInterval: enabled ? 3000 : false, enabled });
+}
+
+function Meter({ value, max, tone }: { value: number; max: number; tone?: 'signal' | 'bad' }) {
+  const percent = max > 0 ? Math.min(100, (value / max) * 100) : 0;
+  return <span className="meter"><span className={tone ?? (percent > 90 ? 'bad' : percent > 70 ? 'signal' : '')} style={{ width: `${percent}%` }} /></span>;
+}
+
+export function Containers({ containers, cpus }: { containers: MonitorActive['containers']; cpus: number | null }) {
+  if (!containers.length) return null;
+  return <div className="containers">{containers.map(container => <div key={container.name} className="container-row">
+    <span className="mono tiny faint ellipsis" title={container.name}>{container.role}</span>
+    <span className="usage"><Cpu size={12} /><Meter value={container.cpu} max={(cpus ?? 1) * 100} /><span className="tiny">{container.cpu.toFixed(0)}%</span></span>
+    <span className="usage"><MemoryStick size={12} /><Meter value={container.memoryBytes} max={container.memoryLimitBytes} /><span className="tiny">{gigabytes(container.memoryBytes)}</span></span>
+  </div>)}</div>;
+}
+
+function ActiveCard({ entry, now, cpus }: { entry: MonitorActive; now: number; cpus: number | null }) {
+  const { run, session, activity } = entry;
+  const heartbeat = entry.heartbeatAt ? Math.max(0, Math.round((now - new Date(entry.heartbeatAt).getTime()) / 1000)) : null;
+  const stale = heartbeat !== null && heartbeat > 60;
+  return <Link to={`/runs/${run.id}`} className="monitor-card">
+    <div className="row"><StatusIcon run={run} /><strong className="grow ellipsis">{entry.title}</strong>
+      <span className="faint small">{duration(now - new Date(run.createdAt).getTime())}</span></div>
+    <div className="monitor-meta">
+      <span>{run.projectName}</span><span className="sep" />
+      <span>{run.phase === 'step' ? `节点 · ${session?.label ?? ''}` : `${phaseLabel[run.phase]}${run.phase === 'work' ? ` · 第 ${Math.max(run.round, 1)} 轮` : ''}`}</span>
+      {session && <><span className="sep" /><span>{agentName[session.agent]}{session.model ? ` · ${session.model}` : ''}</span></>}
+      <span className="sep" /><span className={`row ${stale ? 'tone-bad' : ''}`} style={{ gap: 4 }}><HeartPulse size={12} />{heartbeat === null ? '—' : `${heartbeat} 秒前`}</span>
+    </div>
+    {activity && <div className="monitor-activity"><Activity size={13} /><span className="mono ellipsis grow">{activity.text}</span><span className="faint tiny">{ago(activity.at)}</span></div>}
+    <Containers containers={entry.containers} cpus={cpus} />
+  </Link>;
+}
+
+const reasonText = (entry: MonitorQueued, data: Monitor) => entry.reason === 'capacity' ? `并发已满（${data.worker.active}/${data.worker.capacity}）`
+  : entry.reason === 'project_busy' ? '同项目有任务在编码，等它结束' : '马上开始';
+
+export function MonitorPage() {
+  const monitor = useMonitor();
+  const now = useNow();
+  const data = monitor.data;
+  if (monitor.error) return <div className="page"><div className="notice bad"><CircleAlert size={15} />{errorText(monitor.error)}</div></div>;
+  if (!data) return <div className="page"><Skeleton rows={6} /></div>;
+  return <div className="page">
+    <header className="page-head"><div className="title"><h1>运行台</h1>
+      <div className="sub"><span>执行中 {data.worker.active}/{data.worker.capacity}</span><span className="sep" /><span>排队 {data.queued.length}</span>
+        <span className="sep" /><span className={data.waiting ? 'tone-signal' : ''}>需要你 {data.waiting}</span>
+        <span className="sep" />{data.docker.available ? <span>Docker {data.docker.version} · {data.docker.cpus} 核 · {gigabytes(data.docker.memoryBytes ?? 0)}</span> : <span className="tone-bad">Docker 不可用</span>}</div></div>
+    </header>
+    <div className="stat-strip">
+      <div className="stat"><span className="faint small">进程</span><strong className="mono small ellipsis" title={data.worker.id}>{data.worker.id}</strong><span className="faint tiny">启动于 {ago(data.worker.startedAt)}</span></div>
+      <div className="stat"><span className="faint small">并发</span><strong>{data.worker.active} / {data.worker.capacity}</strong><Meter value={data.worker.active} max={data.worker.capacity} /></div>
+      <div className="stat"><span className="faint small">每个容器上限</span><strong>{data.docker.limits ? `${data.docker.limits.cpus} 核 · ${gigabytes(data.docker.limits.memoryBytes)}` : '—'}</strong><span className="faint tiny">按 Docker 资源自动设置</span></div>
+      <div className="stat"><span className="faint small">GitHub 拉取</span><strong>每 {data.worker.pollSeconds} 秒</strong><span className="faint tiny">{data.sources.length} 个仓库</span></div>
+    </div>
+
+    <section className="group">
+      <div className="group-title">执行中<span className="num">{data.active.length}</span></div>
+      {data.active.length ? <div className="monitor-grid">{data.active.map(entry => <ActiveCard key={entry.run.id} entry={entry} now={now} cpus={data.docker.cpus} />)}</div>
+        : <p className="faint small" style={{ padding: '0 10px' }}>现在没有任务在执行。</p>}
+    </section>
+
+    {data.queued.length > 0 && <section className="group">
+      <div className="group-title">排队<span className="num">{data.queued.length}</span></div>
+      <div className="rows">{data.queued.map(entry => <Link key={entry.run.id} to={`/runs/${entry.run.id}`} className="entry">
+        <span className="entry-icon"><Clock size={16} className="faint" /></span>
+        <div className="entry-title"><span className="ellipsis">{entry.title}</span></div>
+        <span className="entry-side">{ago(entry.run.updatedAt)}</span>
+        <div className="entry-meta"><span>{entry.run.projectName}</span><span>·</span><span>等{phaseLabel[entry.run.phase]}</span><span>·</span>
+          <span className={entry.reason === 'next' ? '' : 'tone-signal'}>{reasonText(entry, data)}</span></div>
+      </Link>)}</div>
+    </section>}
+
+    <section className="group">
+      <div className="group-title">来源</div>
+      {data.sources.length ? <div className="rows">{data.sources.map(source => <Link key={source.projectId} to={`/projects/${source.projectId}`} className="entry">
+        <span className="entry-icon"><GithubMark size={15} /></span>
+        <div className="entry-title">{source.projectName}</div>
+        <span className="entry-side">{source.at ? ago(source.at) : '还没拉取'}</span>
+        <div className="entry-meta">{source.error ? <span className="tone-bad ellipsis">{source.error}</span> : <span>{source.at ? `上次新增 ${source.created} 条` : `启动后 ${data.worker.pollSeconds} 秒内拉取`}</span>}</div>
+      </Link>)}</div> : <p className="faint small" style={{ padding: '0 10px' }}>没有接入 GitHub 的项目。</p>}
+    </section>
+
+    <section className="group">
+      <div className="group-title">环境</div>
+      {data.builds.map(build => <div key={build.image} className="calm" style={{ marginBottom: 6 }}><Hammer size={15} className="tone-run" />正在构建 {build.projectName} 的环境 <span className="mono small">{build.image}</span> · {duration(now - new Date(build.startedAt).getTime())}</div>)}
+      {data.images.length ? <div className="rows">{data.images.map(image => <div key={image.name} className="entry" style={{ cursor: 'default' }}>
+        <span className="entry-icon">{image.name.startsWith('autoship/env-') ? <Layers size={15} className="faint" /> : <Boxes size={15} className="faint" />}</span>
+        <div className="entry-title mono small">{image.name}</div>
+        <span className="entry-side">{gigabytes(image.sizeBytes)}</span>
+        <div className="entry-meta">{image.name.startsWith('autoship/env-') ? '项目环境' : '工作镜像'} · 构建于 {ago(image.createdAt)}</div>
+      </div>)}</div> : <Empty icon={Boxes} title="还没有镜像"><p className="muted">到「设置 → Agents」构建工作镜像。</p></Empty>}
+    </section>
+    {data.active.length === 0 && data.queued.length === 0 && <p className="faint small row" style={{ gap: 6 }}><GitPullRequest size={13} />新的 issue、PR 和消息进来后会出现在这里。</p>}
+    {data.waiting > 0 && <Link className="link small" to="/"><Badge tone="signal">{data.waiting} 件需要你</Badge> 去收件箱处理</Link>}
+  </div>;
+}

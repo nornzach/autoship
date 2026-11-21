@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { AgentId, Execution, ModelChoice, Session, Usage } from '../../../packages/contracts/src/index.js';
 import { adapter, hostBinary } from './agents.js';
 import { config } from './config.js';
 import type { ResolvedProvider } from './agents.js';
-import { containerUrl, instanceLabel, removeContainer } from './docker.js';
+import { containerArgs, containerUrl, removeContainer, restoreOwnership } from './docker.js';
 import { publish, record } from './events.js';
 import { openGateway } from './gateway.js';
 import { runDir } from './git.js';
@@ -21,6 +20,7 @@ export interface SessionRequest {
   choice: ModelChoice;
   execution: Execution;
   image: string;
+  cache: string | null;
   workspace: string;
   prompt: string;
   system: string;
@@ -38,17 +38,11 @@ export interface SessionOutcome {
   lastMessage: string | null;
 }
 
-const user = () => `${os.userInfo().uid}:${os.userInfo().gid}`;
 const agentPrefixes = ['ANTHROPIC_', 'CLAUDE_', 'CLAUDECODE', 'OPENAI_', 'PI_', 'AUTOSHIP_'];
 
 function hostEnv(extra: Record<string, string>) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !agentPrefixes.some(prefix => key.startsWith(prefix))));
   return { ...inherited, ...extra };
-}
-
-function dockerArgs(name: string, image: string, mounts: [string, string][], env: string[], command: string[]) {
-  return ['run', '--rm', '--name', name, '--label', instanceLabel, '--user', user(), '--add-host', 'host.docker.internal:host-gateway', '-e', 'HOME=/tmp/home',
-    ...mounts.flatMap(([source, target]) => ['-v', `${source}:${target}`]), ...env.flatMap(key => ['-e', key]), '-w', '/workspace', image, ...command];
 }
 
 async function resolveModel(agentId: AgentId, choice: ModelChoice, execution: Execution) {
@@ -111,11 +105,15 @@ export async function runSession(request: SessionRequest): Promise<SessionOutcom
     const onAbort = () => { if (request.execution === 'docker') void removeContainer(name); };
     request.signal.addEventListener('abort', onAbort, { once: true });
     const result = request.execution === 'docker'
-      ? await run('docker', dockerArgs(name, request.image, [[request.workspace, '/workspace'], [sessionDir, '/autoship/session']], Object.keys(env),
-        [agent.bin, ...launch.args]), { env: hostEnv(env), signal: request.signal, timeoutMs: request.timeoutMs, onLine })
+      ? await run('docker', await containerArgs({ name, image: request.image, runId: request.runId, role: request.label ?? request.role, cache: request.cache,
+        mounts: [[request.workspace, '/workspace'], [sessionDir, '/autoship/session']], env: Object.keys(env), command: [agent.bin, ...launch.args] }),
+      { env: hostEnv(env), signal: request.signal, timeoutMs: request.timeoutMs, onLine })
       : await run(await hostCommand(request.agent), launch.args, { cwd: request.workspace, env: hostEnv(env), signal: request.signal, timeoutMs: request.timeoutMs, onLine });
     request.signal.removeEventListener('abort', onAbort);
-    if (result.timedOut && request.execution === 'docker') await removeContainer(name);
+    if (request.execution === 'docker') {
+      if (result.timedOut) await removeContainer(name);
+      await restoreOwnership(request.image, [request.workspace, sessionDir]);
+    }
     await writes;
     if (result.aborted) error = '已停止';
     else if (result.timedOut) error = `超过 ${Math.round(request.timeoutMs / 60_000)} 分钟未完成，已终止`;
@@ -139,18 +137,22 @@ async function hostCommand(agentId: AgentId) {
   return binary.path;
 }
 
-export async function runCommand(input: { command: string; execution: Execution; image: string; workspace: string; env: Record<string, string>;
-  signal: AbortSignal; timeoutMs: number; onLine: (line: string) => void }) {
+export async function runCommand(input: { command: string; execution: Execution; image: string; cache: string | null; runId: string; workspace: string;
+  env: Record<string, string>; signal: AbortSignal; timeoutMs: number; onLine: (line: string) => void }) {
   const started = Date.now();
   const name = `autoship-${config.instance}-${randomUUID().slice(0, 12)}`;
   const onAbort = () => { if (input.execution === 'docker') void removeContainer(name); };
   input.signal.addEventListener('abort', onAbort, { once: true });
   const options = { env: hostEnv(input.env), signal: input.signal, timeoutMs: input.timeoutMs, onLine: (line: string) => input.onLine(line) };
   const result = input.execution === 'docker'
-    ? await run('docker', dockerArgs(name, input.image, [[input.workspace, '/workspace']], Object.keys(input.env), ['sh', '-c', input.command]), options)
+    ? await run('docker', await containerArgs({ name, image: input.image, runId: input.runId, role: 'verify', cache: input.cache,
+      mounts: [[input.workspace, '/workspace']], env: Object.keys(input.env), command: ['sh', '-c', input.command] }), options)
     : await run('sh', ['-lc', input.command], { ...options, cwd: input.workspace });
   input.signal.removeEventListener('abort', onAbort);
-  if (result.timedOut && input.execution === 'docker') await removeContainer(name);
+  if (input.execution === 'docker') {
+    if (result.timedOut) await removeContainer(name);
+    await restoreOwnership(input.image, [input.workspace]);
+  }
   return {
     exitCode: result.timedOut ? null : result.code,
     durationMs: Date.now() - started,

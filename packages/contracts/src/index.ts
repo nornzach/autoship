@@ -80,6 +80,7 @@ export interface ProjectSettings {
   coding: { default: AgentId; agents: Record<AgentId, { enabled: boolean; model: ModelChoice }> };
   triage: { agent: AgentId; model: ModelChoice };
   flow: FlowStep[];
+  environment: string;
   language: string;
   watch: { issues: boolean; pulls: boolean; labels: string[]; since: 'connected' | 'all' };
   mergeMethod: 'squash' | 'merge' | 'rebase';
@@ -166,6 +167,7 @@ export interface WorkResult {
   prBody: string;
   reply: string;
   verify: string[];
+  environment: { command: string; reason: string }[];
   blocked: string | null;
   memory: string[];
 }
@@ -340,3 +342,37 @@ export type LiveEvent =
   | { kind: 'event'; runId: string; event: RunEvent }
   | { kind: 'delta'; runId: string; sessionId: string; text: string }
   | { kind: 'run'; runId: string; projectId: string };
+
+export interface MonitorContainer {
+  name: string;
+  role: string;
+  cpu: number;
+  memoryBytes: number;
+  memoryLimitBytes: number;
+}
+
+export interface MonitorActive {
+  run: Run;
+  title: string;
+  session: { role: Session['role']; label: string | null; agent: AgentId; model: string | null; startedAt: string } | null;
+  activity: { text: string; at: string } | null;
+  heartbeatAt: string | null;
+  containers: MonitorContainer[];
+}
+
+export interface MonitorQueued {
+  run: Run;
+  title: string;
+  reason: 'capacity' | 'project_busy' | 'next';
+}
+
+export interface Monitor {
+  worker: { id: string; capacity: number; active: number; startedAt: string; pollSeconds: number };
+  docker: { available: boolean; version: string | null; cpus: number | null; memoryBytes: number | null; limits: { cpus: number; memoryBytes: number } | null };
+  sources: { projectId: string; projectName: string; at: string | null; created: number; error: string | null }[];
+  active: MonitorActive[];
+  queued: MonitorQueued[];
+  waiting: number;
+  builds: { image: string; projectName: string; startedAt: string }[];
+  images: { name: string; sizeBytes: number; createdAt: string }[];
+}

@@ -1,6 +1,7 @@
 import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { composeBrief } from './brief.js';
+import { environmentDockerfile } from './docker.js';
 import { eventsAfter } from './events.js';
 import { readText, runDir } from './git.js';
 import { output } from './process.js';
@@ -41,9 +42,12 @@ export async function writeBundle(runId: string) {
   }));
   await write(path.join(bundle, 'task', 'tests', 'verify.sh'),
     `#!/bin/sh\nset -e\ncd "\${1:-.}"\n${verify.map(command => `${command}\n`).join('') || 'echo "no verify commands"\n'}`);
-  if (run.execution === 'docker') {
-    await mkdir(path.join(bundle, 'task', 'environment'), { recursive: true });
-    await copyFile(path.resolve('images/workbench/Dockerfile'), path.join(bundle, 'task', 'environment', 'Dockerfile')).catch(() => undefined);
+  if (run.execution === 'docker' || project.settings.verifyExecution === 'docker') {
+    const environment = path.join(bundle, 'task', 'environment');
+    const setup = project.settings.environment.trim();
+    await write(path.join(environment, 'Dockerfile'), setup ? environmentDockerfile(project.settings.image) : `FROM ${project.settings.image}\n`);
+    if (setup) await write(path.join(environment, 'setup.sh'), `${setup}\n`);
+    await copyFile(path.resolve('images/workbench/Dockerfile'), path.join(environment, 'workbench.Dockerfile')).catch(() => undefined);
   }
 
   await write(path.join(bundle, 'trajectory', 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
@@ -81,7 +85,7 @@ const readme = (runId: string) => `# autoship 运行记录 ${runId}
 
 - \`task/instruction.md\`：交给 agent 的完整指令（条目、项目说明、规则、记忆、判断）。
 - \`task/task.json\`：仓库与基线提交、执行环境、agent 与模型、验证命令、流程节点。
-- \`task/environment/Dockerfile\`：执行环境。
+- \`task/environment/\`：项目环境（Dockerfile 和 setup.sh，基于 workbench.Dockerfile 构建的镜像）。
 - \`task/tests/verify.sh\`：独立验证脚本，参数是仓库目录。
 - \`trajectory/\`：统一事件流、每个阶段交给 agent 的指令、各 agent 会话的原始输出。
 - \`result/\`：判断、改动（diff.patch）、验证日志、节点结论、对外动作、用量和简报。

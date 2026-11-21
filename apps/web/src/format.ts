@@ -15,7 +15,8 @@ export function duration(ms: number) {
   if (ms < 1000) return `${ms} ms`;
   const seconds = Math.round(ms / 1000);
   if (seconds < 60) return `${seconds} 秒`;
-  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds / 60) % 60} 分`;
 }
 
 export const tokens = (count: number) => count >= 1000 ? `${(count / 1000).toFixed(count >= 100_000 ? 0 : 1)}k` : String(count);
@@ -29,16 +30,6 @@ export const pointLabel: Record<StepPoint, string> = { after_triage: '判断之�
 export const waitingLabel = {
   approval: '等你确认', question: '等你回答', stuck: '卡住了', blocked: 'agent 停下了', no_changes: '没有改动', step_failed: '节点没通过',
 } as const;
-
-export type Tone = 'blue' | 'amber' | 'green' | 'red' | 'gray';
-
-export function runTone(run: Run): Tone {
-  if (run.status === 'running' || run.status === 'queued') return 'blue';
-  if (run.status === 'waiting') return 'amber';
-  if (run.status === 'failed') return 'red';
-  if (run.status === 'done' && run.decision?.action !== 'ignore') return 'green';
-  return 'gray';
-}
 
 export function runState(run: Run) {
   if (run.status === 'queued') return run.phase === 'triage' && !run.decision ? '排队中' : `等待${phaseLabel[run.phase]}`;

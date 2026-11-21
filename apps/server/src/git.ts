@@ -75,6 +75,40 @@ export async function discardChanges(dir: string, sha: string) {
   await git(dir, ['clean', '-fdq', '-e', '.autoship']);
 }
 
+export async function latestBase(project: Project) {
+  const mirror = await refreshMirror(project);
+  const found = await run('git', ['-c', 'safe.directory=*', 'rev-parse', '-q', '--verify', `refs/heads/${project.baseBranch}`], { cwd: mirror });
+  return found.code === 0 ? found.stdout.trim() : null;
+}
+
+export async function moveToBase(project: Project, dir: string, branch: string, oldBase: string, newBase: string) {
+  await git(dir, ['fetch', '-q', mirrorDir(project), `+refs/heads/${project.baseBranch}:refs/autoship/base`]);
+  await git(dir, ['add', '-A']);
+  await git(dir, ['reset', '-q', '--soft', oldBase]);
+  const staged = await run('git', ['-c', 'safe.directory=*', 'diff', '--cached', '--quiet'], { cwd: dir });
+  if (staged.code === 0) {
+    await git(dir, ['reset', '-q', '--hard', newBase]);
+    return { conflicts: [] as string[] };
+  }
+  await git(dir, ['commit', '-q', '--no-verify', '-m', 'autoship: work in progress']);
+  const rebased = await run('git', ['-c', 'safe.directory=*', 'rebase', '-q', '--onto', newBase, oldBase], { cwd: dir });
+  if (rebased.code === 0) {
+    await git(dir, ['reset', '-q', '--soft', newBase]);
+    return { conflicts: [] as string[] };
+  }
+  const conflicts = (await git(dir, ['diff', '--name-only', '--diff-filter=U'])).split('\n').filter(Boolean);
+  await git(dir, ['rebase', '--quit']);
+  await git(dir, ['reset', '-q']);
+  await git(dir, ['checkout', '-q', '-B', branch]);
+  return { conflicts };
+}
+
+export async function conflictFiles(dir: string, baseSha: string) {
+  await git(dir, ['add', '-A']);
+  const found = await git(dir, ['diff', '--cached', '--name-only', '-G', '^(<<<<<<<|>>>>>>>) ', baseSha]);
+  return found.split('\n').filter(Boolean);
+}
+
 export async function snapshot(dir: string) {
   await git(dir, ['add', '-A']);
   const head = await git(dir, ['rev-parse', 'HEAD']);
@@ -108,8 +142,9 @@ export async function commit(dir: string, message: string) {
   return git(dir, ['rev-parse', 'HEAD']);
 }
 
-export async function push(project: Project, dir: string, ref: string) {
-  await git(dir, ['push', 'origin', `HEAD:refs/heads/${ref}`], await authArgs(project));
+export async function push(project: Project, dir: string, ref: string, options: { force?: boolean } = {}) {
+  const checkedOut = project.repo ? [] : ['--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack'];
+  await git(dir, ['push', ...(options.force ? ['--force'] : []), ...checkedOut, 'origin', `HEAD:refs/heads/${ref}`], await authArgs(project));
 }
 
 export async function pushTag(project: Project, dir: string, tag: string, sha: string) {

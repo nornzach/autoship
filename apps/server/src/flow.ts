@@ -1,11 +1,12 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
-  Action, ActionKind, AgentId, Autonomy, Decision, FlowStep, Item, ModelChoice, Phase, Project, Run, StepPoint, StepResult, VerifyResult, WorkResult,
+  Action, ActionKind, AgentId, Autonomy, Decision, Execution, FlowStep, Item, ModelChoice, Phase, Project, Run, StepPoint, StepResult, VerifyResult, WorkResult,
 } from '../../../packages/contracts/src/index.js';
 import { decisionActions } from '../../../packages/contracts/src/index.js';
 import { adapters } from './agents.js';
 import { writeBundle } from './bundle.js';
+import { cacheVolume, projectImage } from './docker.js';
 import { record, touched } from './events.js';
 import * as git from './git.js';
 import * as github from './github.js';
@@ -16,8 +17,8 @@ import type { TaskContext } from './prompts.js';
 import { runCommand, runSession } from './runner.js';
 import type { SessionRequest } from './runner.js';
 import {
-  addActions, addMemory, addUsage, getItem, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun, recentDecisions, requiredKind,
-  setItemState,
+  addActions, addMemory, addUsage, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun, recentDecisions,
+  refreshSnapshot, requiredKind, setItemState, updateProject,
 } from './store.js';
 import type { RunSnapshot } from './store.js';
 
@@ -50,6 +51,12 @@ export async function processRun(runId: string) {
       const snapshot: RunSnapshot = await getSnapshot(runId);
       const item = await getItem(run.itemId);
       if (!item) throw new Error('条目已被删除');
+      if (['work', 'verify', 'step'].includes(run.phase) && await codingElsewhere(run.projectId, run.id)) {
+        await patchRun(runId, { status: 'queued', lease_owner: null, lease_until: null });
+        await record(runId, 'note', { kind: 'queued', message: '同项目有任务在编码，排队等它结束' });
+        touched(runId, run.projectId);
+        return;
+      }
       const context: Context = { run, project: snapshot.project, pinned: snapshot.pinned, memories: snapshot.memories, item, signal: controller.signal };
       const step = await phases[run.phase](context);
       touched(runId, run.projectId);
@@ -85,6 +92,19 @@ async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'],
 async function env(project: Project): Promise<Record<string, string>> {
   const token = project.repo ? await github.githubToken() : null;
   return token ? { GH_TOKEN: token, GITHUB_TOKEN: token } : {};
+}
+
+async function sandbox(context: Context, execution: Execution) {
+  const settings = context.project.settings;
+  if (execution !== 'docker') return { image: settings.image, cache: null };
+  let log = '', started = 0, label = '';
+  const finish = (exitCode: number) => record(context.run.id, 'command', { command: label, purpose: 'environment', exitCode, durationMs: Date.now() - started, tail: log });
+  const result = await projectImage(context.project, {
+    start: image => { label = `构建项目环境 ${image}`; started = Date.now(); void record(context.run.id, 'command', { command: label, state: 'running', purpose: 'environment' }); },
+    line: text => { log = tail(`${log}${text}\n`, 6000); },
+  }).catch(async (error: Error) => { if (started) await finish(1); throw error; });
+  if (result.built) await finish(0);
+  return { image: result.image, cache: cacheVolume(context.project) };
 }
 
 async function workspace(context: Context) {
@@ -181,7 +201,7 @@ async function triage(context: Context): Promise<Step> {
   const { triage: config } = context.project.settings;
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'triage', readOnly: true, agent: config.agent, choice: config.model, execution: context.project.settings.execution,
-    image: context.project.settings.image, workspace: dir, system: triageSystem(context.project, context.item), env: await env(context.project),
+    ...await sandbox(context, context.project.settings.execution), workspace: dir, system: triageSystem(context.project, context.item), env: await env(context.project),
     signal: context.signal, timeoutMs: minutes(30),
   }, triagePrompt, raw => toDecision(raw, context.item), () => git.discardChanges(dir, context.run.baseSha!))
     .catch((error: Error) => { throw new Error(`判断会话失败：${error.message}`); });
@@ -247,7 +267,7 @@ async function after(context: Context, at: StepPoint): Promise<Step> {
 
 async function proceed(context: Context, at: StepPoint): Promise<Step> {
   if (at === 'after_triage') await planDecision(context);
-  if (at === 'after_verify') await planDelivery(context);
+  if (at === 'after_verify' && !(await listActions(context.run.id)).some(action => action.kind === 'pr')) await planDelivery(context);
   await patchRun(context.run.id, { phase: at === 'after_deliver' ? 'done' : 'deliver', step_queue: null });
   return 'next';
 }
@@ -304,7 +324,7 @@ async function runStep(context: Context, step: FlowStep): Promise<StepResult | n
   const agent = step.agent ?? settings.triage.agent;
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'step', label: step.name, readOnly: !editable, agent, choice: step.agent ? step.model : settings.triage.model,
-    execution: settings.execution, image: settings.image, workspace: dir, system: stepSystem(context.project, step, editable, context.run.baseSha),
+    execution: settings.execution, ...await sandbox(context, settings.execution), workspace: dir, system: stepSystem(context.project, step, editable, context.run.baseSha),
     env: await env(context.project), signal: context.signal, timeoutMs: minutes(45),
   }, stepPrompt, toStepResult, async () => { if (!editable) await git.restore(dir, saved); })
     .catch((error: Error) => { throw new Error(`「${step.name}」会话失败：${error.message}`); });
@@ -339,6 +359,35 @@ function codingChoice(context: Context): { agent: AgentId; choice: ModelChoice }
   return { agent, choice: coding.agents[agent]?.model ?? { providerId: null, model: '' } };
 }
 
+async function syncBase(context: Context): Promise<'same' | 'moved' | 'conflict'> {
+  if (context.run.replayOf || !context.run.baseSha || context.run.decision?.action !== 'implement') return 'same';
+  const latest = await git.latestBase(context.project);
+  if (!latest || latest === context.run.baseSha) return 'same';
+  const dir = git.workspaceDir(context.run.id);
+  const { conflicts } = await git.moveToBase(context.project, dir, context.run.branch!, context.run.baseSha, latest);
+  const { stat, patch } = await git.diff(dir, latest);
+  await writeFile(path.join(git.runDir(context.run.id), 'diff.patch'), patch);
+  await patchRun(context.run.id, { base_sha: latest, diff: stat });
+  context.run = { ...context.run, baseSha: latest, diff: stat };
+  await record(context.run.id, 'note', { kind: 'sync', conflicts, message: conflicts.length
+    ? `${context.project.baseBranch} 有新提交（${latest.slice(0, 7)}），合并时 ${conflicts.length} 个文件冲突：${conflicts.join('、')}`
+    : `${context.project.baseBranch} 有新提交（${latest.slice(0, 7)}），已合入这次的改动` });
+  return conflicts.length ? 'conflict' : 'moved';
+}
+
+async function addEnvironment(context: Context, additions: WorkResult['environment']) {
+  const project = await getProject(context.project.id);
+  if (!project || !additions.length) return;
+  const current = project.settings.environment.trim();
+  const fresh = additions.filter(entry => !current.includes(entry.command));
+  if (!fresh.length) return;
+  const environment = [current, ...fresh.map(entry => `# ${entry.reason || '编码 agent 添加'}（运行 ${context.run.id.slice(0, 8)}）\n${entry.command}`)].filter(Boolean).join('\n\n');
+  await updateProject(project.id, { settings: { ...project.settings, environment } });
+  await refreshSnapshot(context.run.id, project.id);
+  context.project = { ...context.project, settings: { ...context.project.settings, environment } };
+  await record(context.run.id, 'note', { kind: 'environment', message: `agent 给项目环境加了 ${fresh.length} 条：${fresh.map(entry => entry.command).join('；')}` });
+}
+
 function feedback(run: Run) {
   const failed = run.steps.filter(step => step.round < run.round && step.verdict === 'fail');
   const verifyRound = run.verify && !run.verify.passed && run.verify.round < run.round ? run.verify.round : 0;
@@ -360,7 +409,10 @@ async function work(context: Context): Promise<Step> {
   await enter(context, 'work');
   const dir = await workspace(context);
   const settings = context.project.settings;
-  const problems = feedback(context.run);
+  await syncBase(context);
+  const conflicts = context.run.baseSha ? await git.conflictFiles(dir, context.run.baseSha) : [];
+  const problems = [conflicts.length ? `合并 ${context.project.baseBranch} 的最新代码时，这些文件有冲突，冲突标记还在文件里，先解决冲突：\n\n${conflicts.map(file => `- ${file}`).join('\n')}` : '',
+    feedback(context.run) ?? ''].filter(Boolean).join('\n\n') || null;
   await writeTask(context, dir, 'work', { feedback: problems });
   const resultFile = path.join(dir, '.autoship', 'result.json');
   await rm(resultFile, { force: true });
@@ -369,7 +421,7 @@ async function work(context: Context): Promise<Step> {
     await patchRun(context.run.id, { agent, provider_id: choice.providerId, model: choice.model });
   }
   const outcome = await runSession({
-    runId: context.run.id, role: 'work', readOnly: false, agent, choice, execution: settings.execution, image: settings.image, workspace: dir,
+    runId: context.run.id, role: 'work', readOnly: false, agent, choice, execution: settings.execution, ...await sandbox(context, settings.execution), workspace: dir,
     system: workSystem(context.project), prompt: workPrompt, env: await env(context.project), signal: context.signal, timeoutMs: minutes(90),
   });
   await addRunUsage(context, outcome.usage);
@@ -384,6 +436,9 @@ async function work(context: Context): Promise<Step> {
     prBody: nullableText(raw.pr_body) ?? nullableText(raw.summary) ?? '',
     reply: nullableText(raw.reply) ?? nullableText(raw.summary) ?? '',
     verify: strings(raw.verify),
+    environment: Array.isArray(raw.environment) ? raw.environment.map((entry: any) => ({
+      command: String(typeof entry === 'string' ? entry : entry?.command ?? '').trim(), reason: String(entry?.reason ?? '').trim(),
+    })).filter((entry: { command: string }) => entry.command) : [],
     blocked: nullableText(raw.blocked),
     memory: strings(raw.memory),
   };
@@ -394,6 +449,7 @@ async function work(context: Context): Promise<Step> {
   await patchRun(context.run.id, { result, diff: stat });
   context.run = { ...context.run, result, diff: stat };
   await record(context.run.id, 'note', { kind: 'diff', diff: stat, summary: result.summary });
+  if (settings.verifyExecution === 'docker' || settings.execution === 'docker') await addEnvironment(context, result.environment);
   if (result.blocked) return wait(context, 'blocked', result.blocked);
   if (!stat.files.length) return wait(context, 'no_changes', result.summary === title ? 'agent 结束了，但没有改动任何文件。' : `agent 没有改动任何文件：${result.summary}`);
   if (problems && patch === previousPatch) {
@@ -412,15 +468,21 @@ function verifyCommands(run: Run) {
 async function verify(context: Context): Promise<Step> {
   await enter(context, 'verify');
   const dir = git.workspaceDir(context.run.id);
+  const synced = await syncBase(context);
+  if (synced === 'conflict' || context.run.baseSha && (await git.conflictFiles(dir, context.run.baseSha)).length) {
+    await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1 });
+    return 'next';
+  }
   const settings = context.project.settings;
   const commands = verifyCommands(context.run);
   const result: VerifyResult = { round: context.run.round, passed: true, commands: [] };
   if (!commands.length) await record(context.run.id, 'note', { kind: 'verify_skipped', message: 'agent 判断这次改动不需要命令验证' });
   const logs = path.join(git.runDir(context.run.id), 'verify');
   await mkdir(logs, { recursive: true });
+  const box = commands.length ? await sandbox(context, settings.verifyExecution) : null;
   for (const [index, command] of commands.entries()) {
     await record(context.run.id, 'command', { command, state: 'running', purpose: 'verify' });
-    const outcome = await runCommand({ command, execution: settings.verifyExecution, image: settings.image, workspace: dir, env: await env(context.project),
+    const outcome = await runCommand({ command, execution: settings.verifyExecution, ...box!, runId: context.run.id, workspace: dir, env: await env(context.project),
       signal: context.signal, timeoutMs: minutes(30), onLine: () => undefined });
     if (context.signal.aborted) return 'stop';
     await writeFile(path.join(logs, `round-${context.run.round}-${index + 1}.log`), outcome.output);
@@ -474,6 +536,15 @@ async function deliver(context: Context): Promise<Step> {
       await record(context.run.id, 'action', { kind: action.kind, status: 'proposed', summary: describe(action, context) });
       return wait(context, 'approval', describe(action, context));
     }
+    if ((action.kind === 'pr' || action.kind === 'merge' && !action.payload.number) && context.run.decision?.action === 'implement') {
+      const synced = await syncBase(context);
+      if (synced !== 'same') {
+        const pr = actions.find(other => other.kind === 'pr');
+        if (pr?.status === 'done') await patchAction(pr.id, { status: 'pending' });
+        await patchRun(context.run.id, synced === 'conflict' ? { phase: 'work', round: context.run.round + 1 } : { phase: 'verify' });
+        return 'next';
+      }
+    }
     try {
       const result = await execute(context, action, actions);
       await patchAction(action.id, { status: 'done', result });
@@ -521,7 +592,7 @@ async function execute(context: Context, action: Action, actions: Action[]): Pro
       const result = run.result!;
       const head = await git.commit(dir, result.commitMessage);
       await patchRun(run.id, { head_sha: head });
-      await git.push(project, dir, run.branch!);
+      await git.push(project, dir, run.branch!, { force: true });
       if (!project.repo) return { branch: run.branch, sha: head };
       const refs = item.source === 'github' && item.number ? `\n\nRefs #${item.number}` : '';
       const opened = await github.openPullRequest(project.repo, { branch: run.branch!, base: project.baseBranch, title: result.prTitle,
