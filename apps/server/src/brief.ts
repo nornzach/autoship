@@ -56,6 +56,7 @@ export function composeBrief(run: Run, item: Item, actions: Action[]) {
   const reference = item.source === 'github' ? `${item.kind === 'pull_request' ? 'PR' : 'Issue'} #${item.number} · ` : '';
   const lines: string[] = [];
   if (run.decision) lines.push(`**判断**　${decisionLabel[run.decision.action]}。${run.decision.reason}`);
+  else if (run.result?.summary) lines.push(`**结论**　${run.result.summary}`);
   if (run.diff?.files.length) lines.push(`**改动**　${run.result?.summary ?? ''}（${run.diff.files.length} 个文件，+${run.diff.added} −${run.diff.removed}）`);
   if (run.verify) {
     const list = run.verify.commands.map(command => `\`${command.command}\` ${command.exitCode === 0 ? '✓' : '✕'}`).join('、');

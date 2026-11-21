@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Archive, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, FileDiff, FileText, Globe,
   GitMerge, GitPullRequest, Hourglass, Info, ListChecks, MessageSquare, PackageCheck, PenLine, Repeat, RotateCcw, RotateCw, Search, ShieldAlert,
-  ShieldCheck, Signpost, Square, Tag, Terminal, Wrench, X,
+  ShieldCheck, Signpost, Sparkles, Square, Tag, Terminal, Wrench, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { Action, ActionKind, AgentId, AgentStatus, ModelChoice, Phase, RunDetail, RunEvent, StepPoint } from '../../../../packages/contracts/src/index.js';
@@ -19,15 +19,21 @@ const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Co
 const after: Partial<Record<Phase, StepPoint>> = { triage: 'after_triage', verify: 'after_verify', deliver: 'after_deliver' };
 
 function Rail({ detail }: { detail: RunDetail }) {
-  const { run, flow } = detail;
+  const { run, item, flow } = detail;
   const skipsCode = run.decision && run.decision.action !== 'implement';
   const nodes: { key: string; label: string; phase: Phase; stepId?: string }[] = [];
-  for (const phase of ['triage', 'work', 'verify', 'deliver', 'done'] as Phase[]) {
-    if (skipsCode && (phase === 'work' || phase === 'verify')) continue;
-    nodes.push({ key: phase, label: phase === 'work' && run.round > 1 ? `编码 · 第 ${run.round} 轮` : phaseLabel[phase], phase });
-    const point = after[phase];
-    if (point && !(skipsCode && point === 'after_verify') && !run.replayOf) {
-      for (const step of flow.filter(entry => entry.enabled && entry.at === point)) nodes.push({ key: step.id, label: step.name, phase: 'step', stepId: step.id });
+  if (item.kind === 'onboarding') {
+    nodes.push({ key: 'analyze', label: '深度分析', phase: 'analyze' }, { key: 'review', label: '交叉审查', phase: 'review' }, { key: 'done', label: '完成', phase: 'done' });
+  } else if (item.kind === 'consolidate') {
+    nodes.push({ key: 'analyze', label: '整理记忆', phase: 'analyze' }, { key: 'done', label: '完成', phase: 'done' });
+  } else {
+    for (const phase of ['triage', 'work', 'verify', 'deliver', 'done'] as Phase[]) {
+      if (skipsCode && (phase === 'work' || phase === 'verify')) continue;
+      nodes.push({ key: phase, label: phase === 'work' && run.round > 1 ? `编码 · 第 ${run.round} 轮` : phaseLabel[phase], phase });
+      const point = after[phase];
+      if (point && !(skipsCode && point === 'after_verify') && !run.replayOf) {
+        for (const step of flow.filter(entry => entry.enabled && entry.at === point)) nodes.push({ key: step.id, label: step.name, phase: 'step', stepId: step.id });
+      }
     }
   }
   const index = run.phase === 'step' && run.stepQueue
@@ -152,7 +158,7 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
   const who = (sessionId: string | null) => {
     const session = sessions.get(sessionId);
     if (!session) return null;
-    const role = String(session.label ?? { triage: '判断', work: '编码', step: '节点' }[String(session.role)] ?? '');
+    const role = String(session.label ?? { triage: '判断', work: '编码', step: '节点', analyze: '深度分析', review: '交叉审查', reflect: '反思沉淀' }[String(session.role)] ?? '');
     return <div className="who"><Bot size={12} />{agentName[session.agent as AgentId] ?? String(session.agent)} · {role}</div>;
   };
   interface PhaseGroup { key: string; label: string | null; isNode: boolean; time: string | null; items: ReactNode[] }
@@ -174,7 +180,7 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
           {data.state === 'done' ? '结束' : data.state === 'interrupted' ? '中断' : '失败'}{data.model ? ` · ${data.model}` : ''}
           {data.usage ? ` · ${tokens(data.usage.inputTokens + data.usage.outputTokens)} tokens` : ''}{data.usage?.costUsd ? ` · ${money(data.usage.costUsd)}` : ''}{data.error ? ` · ${errorBrief(String(data.error))}` : ''}</div>);
     } else if (event.type === 'message') {
-      const verdict = ['triage', 'step'].includes(String(sessions.get(event.sessionId)?.role)) ? splitVerdict(String(data.text)) : null;
+      const verdict = ['triage', 'step', 'analyze', 'review', 'reflect'].includes(String(sessions.get(event.sessionId)?.role)) ? splitVerdict(String(data.text)) : null;
       if (verdict?.prose || !verdict) pushItem(<div key={event.seq} className="t-message">{who(event.sessionId)}<Markdown>{verdict ? verdict.prose : String(data.text)}</Markdown></div>);
       if (verdict) pushItem(<details key={`${event.seq}-json`} className="t-thinking"><summary><ChevronRight size={12} />结论 JSON</summary><pre className="log">{verdict.json}</pre></details>);
     } else if (event.type === 'thinking') {
@@ -428,7 +434,7 @@ function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void
         {run.baseSha && <><dt>基线</dt><dd className="mono small">{run.baseSha.slice(0, 10)}</dd></>}
         <dt>用量</dt><dd>{tokens(run.usage.inputTokens)} 入 · {tokens(run.usage.outputTokens)} 出{run.usage.cacheReadTokens ? ` · ${tokens(run.usage.cacheReadTokens)} 缓存` : ''}{run.usage.costUsd ? ` · ${money(run.usage.costUsd)}` : ''}</dd>
         <dt>开始</dt><dd>{ago(run.createdAt)}</dd>
-        <dt>会话</dt><dd>{sessions.length ? sessions.map(session => <div key={session.id}>{session.role === 'triage' ? '判断' : session.role === 'work' ? '编码' : run.steps.find(step => step.sessionId === session.id)?.name ?? '节点'}
+        <dt>会话</dt><dd>{sessions.length ? sessions.map(session => <div key={session.id}>{{ triage: '判断', work: '编码', analyze: '深度分析', review: '交叉审查', reflect: '反思沉淀', step: run.steps.find(step => step.sessionId === session.id)?.name ?? '节点' }[session.role]}
           <span className="faint"> · {agentName[session.agent]} · {{ running: '进行中', done: '完成', failed: '失败', interrupted: '中断' }[session.status]}</span></div>) : '—'}</dd>
       </dl>
       {containers.length > 0 && <div style={{ marginTop: 12 }}><div className="faint small" style={{ marginBottom: 4 }}>容器</div><Containers containers={containers} cpus={monitor?.docker.cpus ?? null} /></div>}
@@ -479,6 +485,8 @@ export function RunPage() {
         <h1 title={run.decision?.title ?? item.title}>{run.decision?.title ?? item.title}</h1>
         <div className="sub"><Status run={run} />
           <span className="sep" />{item.url ? <a className="row" style={{ gap: 4 }} href={item.url} target="_blank" rel="noreferrer"><GithubMark size={12} />{item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}</a>
+            : item.kind === 'onboarding' ? <span className="row" style={{ gap: 4 }}><Sparkles size={12} />项目分析</span>
+            : item.kind === 'consolidate' ? <span className="row" style={{ gap: 4 }}><Sparkles size={12} />记忆整理</span>
             : <span className="row" style={{ gap: 4 }}><MessageSquare size={12} />消息</span>}
           {run.agent && <><span className="sep" /><span>{agentName[run.agent]}</span></>}
           {!live && <><span className="sep" /><span>{duration(elapsed)}</span></>}

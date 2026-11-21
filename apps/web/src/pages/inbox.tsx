@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, X } from 'lucide-react';
+import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, Sparkles, X } from 'lucide-react';
 import type { AgentStatus, InboxEntry, Project } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { ago, decisionLabel, errorBrief, runState } from '../format.js';
@@ -29,6 +29,8 @@ function Setup() {
 }
 
 function Source({ item }: { item: InboxEntry['item'] }) {
+  if (item.kind === 'onboarding') return <><Sparkles size={12} />项目分析</>;
+  if (item.kind === 'consolidate') return <><Sparkles size={12} />记忆整理</>;
   if (item.source === 'manual') return <><MessageSquare size={12} />消息</>;
   return <><GithubMark size={12} />{item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}</>;
 }

@@ -27,6 +27,9 @@ export function connectLive(client: QueryClient) {
     if (event.kind === 'run') {
       void client.invalidateQueries({ queryKey: ['inbox'] });
       void client.invalidateQueries({ queryKey: ['run', event.runId] });
+      void client.invalidateQueries({ queryKey: ['project', event.projectId] });
+      void client.invalidateQueries({ queryKey: ['onboarding', event.projectId] });
+      void client.invalidateQueries({ queryKey: ['memories', event.projectId] });
     }
     if (event.kind === 'event' && ['action', 'phase', 'session', 'note', 'error'].includes(event.event.type)) {
       void client.invalidateQueries({ queryKey: ['run', event.runId] });

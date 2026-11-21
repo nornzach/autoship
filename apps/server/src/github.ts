@@ -213,3 +213,89 @@ export async function createRelease(repo: string, tag: string, target: string, b
     return { url: data.html_url };
   }
 }
+
+const clip = (value: string | null | undefined, max = 320) => {
+  const cleaned = (value ?? '').replace(markerPattern, '').replace(/\s+/g, ' ').trim();
+  return cleaned.length > max ? `${cleaned.slice(0, max)}…` : cleaned;
+};
+
+export async function archaeology(repo: string): Promise<string> {
+  const token = await githubToken();
+  if (!token) return '';
+  const gh = await client();
+  const target = split(repo);
+  const [info, labelsRes, releasesRes, closedIssuesRes, closedPrsRes] = await Promise.all([
+    gh.repos.get(target).then(res => res.data).catch(() => null),
+    gh.issues.listLabelsForRepo({ ...target, per_page: 50 }).then(res => res.data).catch(() => []),
+    gh.repos.listReleases({ ...target, per_page: 8 }).then(res => res.data).catch(() => []),
+    gh.issues.listForRepo({ ...target, state: 'closed', sort: 'updated', direction: 'desc', per_page: 40 }).then(res => res.data).catch(() => []),
+    gh.pulls.list({ ...target, state: 'closed', sort: 'updated', direction: 'desc', per_page: 30 }).then(res => res.data).catch(() => []),
+  ]);
+
+  const sections: string[] = [];
+  if (info) {
+    sections.push(`### GitHub 仓库信息\n- 描述：${info.description || '（无）'}\n- 主语言：${info.language || '未知'}\n- Topics：${info.topics?.join(', ') || '（无）'}`);
+  }
+  if (labelsRes.length) {
+    sections.push(`### 仓库标签体系\n${labelsRes.slice(0, 40).map(label => `- \`${label.name}\`${label.description ? `：${label.description}` : ''}`).join('\n')}`);
+  }
+  if (releasesRes.length) {
+    sections.push(`### 最近 Releases\n${releasesRes.map(rel => `- **${rel.tag_name}**（${(rel.published_at ?? rel.created_at).slice(0, 10)}）${rel.name && rel.name !== rel.tag_name ? ` ${rel.name}` : ''}${rel.body ? `：${clip(rel.body, 260)}` : ''}`).join('\n')}`);
+  }
+
+  const pureIssues = closedIssuesRes.filter(issue => !issue.pull_request);
+  const rejectedIssues = pureIssues.filter(issue => issue.state_reason === 'not_planned' || issue.labels.some(l => /wontfix|invalid|duplicate|declined/i.test(typeof l === 'string' ? l : l.name ?? ''))).slice(0, 12);
+  const completedIssues = pureIssues.filter(issue => !rejectedIssues.includes(issue)).slice(0, 15);
+
+  if (rejectedIssues.length) {
+    const withReason = await Promise.all(rejectedIssues.slice(0, 8).map(async issue => {
+      const comments = issue.comments
+        ? await gh.issues.listComments({ ...target, issue_number: issue.number, per_page: 20 }).then(res => res.data).catch(() => [])
+        : [];
+      const maintainerReply = [...comments].reverse().find(c => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association ?? '')) ?? comments.at(-1);
+      const tags = issue.labels.map(l => typeof l === 'string' ? l : l.name).filter(Boolean).join(', ');
+      return `- #${issue.number} ${issue.title}${tags ? ` [${tags}]` : ''}${maintainerReply ? `\n  维护者回复：${clip(maintainerReply.body, 280)}` : ''}`;
+    }));
+    sections.push(`### 近期被关闭/拒绝的 Issue（体现项目边界与“不做什么”）\n${withReason.join('\n')}`);
+  }
+  if (completedIssues.length) {
+    sections.push(`### 近期完成的 Issue\n${completedIssues.map(issue => {
+      const tags = issue.labels.map(l => typeof l === 'string' ? l : l.name).filter(Boolean).join(', ');
+      return `- #${issue.number} ${issue.title}${tags ? ` [${tags}]` : ''}`;
+    }).join('\n')}`);
+  }
+
+  const unmergedPrs = closedPrsRes.filter(pr => !pr.merged_at).slice(0, 10);
+  const mergedPrs = closedPrsRes.filter(pr => Boolean(pr.merged_at)).slice(0, 15);
+  if (unmergedPrs.length) {
+    sections.push(`### 近期未合并而关闭的 PR\n${unmergedPrs.map(pr => `- PR #${pr.number} ${pr.title}（by ${pr.user?.login ?? 'ghost'}）`).join('\n')}`);
+  }
+  if (mergedPrs.length) {
+    sections.push(`### 近期已合并的 PR\n${mergedPrs.map(pr => `- PR #${pr.number} ${pr.title}（by ${pr.user?.login ?? 'ghost'}，${pr.merged_at?.slice(0, 10)}）`).join('\n')}`);
+  }
+
+  const reviewTargets = [...unmergedPrs.slice(0, 5), ...mergedPrs.slice(0, 8)];
+  if (reviewTargets.length) {
+    const notes: string[] = [];
+    await Promise.all(reviewTargets.map(async pr => {
+      const [reviews, comments] = await Promise.all([
+        gh.pulls.listReviews({ ...target, pull_number: pr.number, per_page: 20 }).then(res => res.data).catch(() => []),
+        gh.pulls.listReviewComments({ ...target, pull_number: pr.number, per_page: 30 }).then(res => res.data).catch(() => []),
+      ]);
+      const trusted = (assoc?: string) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc ?? '');
+      for (const review of reviews) {
+        if (trusted(review.author_association) && review.body?.trim() && !markerPattern.test(review.body)) {
+          notes.push(`- PR #${pr.number}（${pr.merged_at ? '已合并' : '未合并'} · ${review.state} · ${review.user?.login}）：${clip(review.body, 280)}`);
+        }
+      }
+      for (const comment of comments.slice(0, 6)) {
+        if (trusted(comment.author_association) && comment.body?.trim() && !markerPattern.test(comment.body)) {
+          notes.push(`- PR #${pr.number} \`${comment.path}\`（${comment.user?.login}）：${clip(comment.body, 240)}`);
+        }
+      }
+    }));
+    if (notes.length) sections.push(`### 维护者历史 PR 评审意见样本（体现代码品味与红线）\n${notes.slice(0, 35).join('\n')}`);
+  }
+
+  return sections.join('\n\n');
+}

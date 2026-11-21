@@ -14,7 +14,7 @@ function describe(type: string, data: Record<string, any>) {
     return short(`${data.name} ${typeof argument === 'string' ? argument : ''}`);
   }
   if (type === 'command') return short(`${data.purpose === 'environment' ? '' : '验证 $ '}${data.command}`);
-  if (type === 'phase') return data.phase === 'step' ? `节点：${data.step}` : `进入${{ triage: '判断', work: '编码', verify: '验证', deliver: '交付', done: '完成' }[String(data.phase)] ?? data.phase}`;
+  if (type === 'phase') return data.phase === 'step' ? `节点：${data.step}` : `进入${{ analyze: '深度分析', review: '交叉审查', triage: '判断', work: '编码', verify: '验证', deliver: '交付', done: '完成' }[String(data.phase)] ?? data.phase}`;
   if (type === 'message') return short(String(data.text ?? ''));
   return short(String(data.message ?? data.summary ?? ''));
 }

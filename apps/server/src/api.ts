@@ -23,9 +23,9 @@ import { defaultPublicUrl, sendTest } from './notify.js';
 import { seal } from './secrets.js';
 import {
   addMemory, addNote, createManualItem, defaultSettings, createProject, createRun, deleteChannel, deleteMemory, deleteProject, deleteProvider, getAction,
-  getChannel, getItem, getProject, listChannels, saveChannel,
+  getChannel, getItem, getProject, latestOnboardingRun, listChannels, saveChannel,
   getProvider, getRun, getSetting, getSnapshot, listActions, listInbox, listMemories, listProjects, listProviders, listSessions, patchAction, patchRun,
-  patchRunningRun, refreshSnapshot, retryFailedActions, saveProvider, setSetting, updateMemory, updateProject, verifiedCombos,
+  patchRunningRun, refreshSnapshot, retryFailedActions, saveProvider, setSetting, triggerSystemRun, updateMemory, updateProject, verifiedCombos,
 } from './store.js';
 import type { ChannelInput, ProviderInput } from './store.js';
 import { syncProject } from './worker.js';
@@ -272,9 +272,28 @@ export function registerApi(app: FastifyInstance) {
       name, repo: body.repo?.trim() || null, localPath: body.localPath?.trim() || null, baseBranch: text(body.baseBranch, '基础分支', 200),
       brief: typeof body.brief === 'string' ? body.brief : '',
     }, base).catch((error: Error) => { if (error.message.includes('Duplicate')) fail(409, '项目名称已存在'); throw error; });
-    return getProject(id);
+    const created = (await getProject(id))!;
+    const onboard = await triggerSystemRun(created, 'onboarding', '项目历史深度分析与初始化', '自动分析仓库 Git 历史、维护记录、代码架构与习惯，生成项目说明、规则与专有记忆。');
+    touched(onboard.runId, created.id);
+    return { ...created, onboardingRunId: onboard.runId };
   });
   app.get<{ Params: { id: string } }>('/api/projects/:id', async request => need(await getProject(request.params.id), '项目不存在'));
+  app.get<{ Params: { id: string } }>('/api/projects/:id/onboarding', async request => {
+    need(await getProject(request.params.id), '项目不存在');
+    return latestOnboardingRun(request.params.id);
+  });
+  app.post<{ Params: { id: string } }>('/api/projects/:id/onboard', async request => {
+    const project = need(await getProject(request.params.id), '项目不存在');
+    const triggered = await triggerSystemRun(project, 'onboarding', '重新深度分析项目历史与规范', '重新分析仓库近期提交、维护记录与代码结构，更新项目说明、规则与专有记忆。');
+    touched(triggered.runId, project.id);
+    return triggered;
+  });
+  app.post<{ Params: { id: string } }>('/api/projects/:id/memories/consolidate', async request => {
+    const project = need(await getProject(request.params.id), '项目不存在');
+    const triggered = await triggerSystemRun(project, 'consolidate', '整理与校验项目记忆', '由 agent 对照当前代码库合并重复记忆、清理过时记忆。');
+    touched(triggered.runId, project.id);
+    return triggered;
+  });
   app.patch<{ Params: { id: string } }>('/api/projects/:id', async request => {
     const project = need(await getProject(request.params.id), '项目不存在');
     const body = request.body as Partial<Project>;
@@ -398,7 +417,8 @@ export function registerApi(app: FastifyInstance) {
     if (message) await addNote(run.itemId, message);
     if (['done', 'cancelled'].includes(run.status)) {
       const project = need(await getProject(run.projectId), '项目不存在');
-      const runId = await createRun(project, run.itemId);
+      const item = need(await getItem(run.itemId), '条目不存在');
+      const runId = await createRun(project, run.itemId, { phase: ['onboarding', 'consolidate'].includes(item.kind) ? 'analyze' : 'triage' });
       touched(runId, run.projectId);
       return { runId };
     }
@@ -447,7 +467,12 @@ export function registerApi(app: FastifyInstance) {
     const action = need(await getAction(request.params.id), '动作不存在');
     if (action.status !== 'proposed') fail(409, '这个动作不在等待确认');
     const replyText = (request.body as any)?.text;
-    await patchAction(action.id, { status: 'approved', ...(typeof replyText === 'string' ? { payload: { ...action.payload, text: replyText } } : {}) });
+    const original = typeof action.payload.text === 'string' ? action.payload.text : null;
+    const edited = typeof replyText === 'string' && original !== null && replyText.trim() !== original.trim();
+    await patchAction(action.id, {
+      status: 'approved',
+      ...(typeof replyText === 'string' ? { payload: { ...action.payload, ...(edited ? { originalText: original } : {}), text: replyText } } : {}),
+    });
     await patchRun(action.runId, { status: 'queued', waiting: null });
     await record(action.runId, 'action', { kind: action.kind, status: 'approved', summary: '维护者已批准' });
     const run = await getRun(action.runId);

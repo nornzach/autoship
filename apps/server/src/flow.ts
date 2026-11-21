@@ -7,19 +7,23 @@ import { decisionActions } from '../../../packages/contracts/src/index.js';
 import { adapters } from './agents.js';
 import { writeBundle } from './bundle.js';
 import { cacheVolume, projectImage } from './docker.js';
-import { record, touched } from './events.js';
+import { eventsAfter, record, touched } from './events.js';
 import * as git from './git.js';
 import * as github from './github.js';
 import type { CheckFailure } from './github.js';
 import { notifyRun } from './notify.js';
 import { tail } from './process.js';
-import { stepPrompt, stepSystem, taskMarkdown, triagePrompt, triageSystem, workPrompt, workSystem } from './prompts.js';
+import {
+  analyzePrompt, analyzeSystem, consolidatePrompt, consolidateSystem, reflectPrompt, reflectSystem, reviewProfilePrompt, reviewProfileSystem,
+  stepPrompt, stepSystem, taskMarkdown, triagePrompt, triageSystem, workPrompt, workSystem,
+} from './prompts.js';
 import type { TaskContext } from './prompts.js';
 import { runCommand, runSession } from './runner.js';
 import type { SessionRequest } from './runner.js';
 import {
-  addActions, addMemory, addUsage, appendProjectEnvironment, codingElsewhere, getItem, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun,
-  patchRunningRun, recentDecisions, refreshSnapshot, requiredKind, setItemState,
+  addActions, addMemory, addUsage, appendProjectEnvironment, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastEvolutionAnchor,
+  lastPassedVerify, listActions, listMemories, patchAction, patchRun, patchRunningRun, recentDecisions, refreshSnapshot, replaceLearnedMemories,
+  requiredKind, setItemState, shouldAutoConsolidate, triggerSystemRun, updateProject,
 } from './store.js';
 import type { RunSnapshot } from './store.js';
 
@@ -101,7 +105,7 @@ export function processRun(runId: string): Promise<void> {
   return task;
 }
 
-const phases: Record<Phase, (context: Context) => Promise<Step>> = { triage, work, verify, step: steps, deliver, done: finish };
+const phases: Record<Phase, (context: Context) => Promise<Step>> = { analyze, review: reviewProfile, triage, work, verify, step: steps, deliver, done: finish };
 
 async function enter(context: Context, phase: Phase) {
   if (context.run.phase !== phase) await patchRun(context.run.id, { phase });
@@ -222,6 +226,11 @@ async function plan(context: Context, decision: Decision, kinds: { kind: ActionK
 
 async function triage(context: Context): Promise<Step> {
   await enter(context, 'triage');
+  if (!context.run.replayOf) {
+    await refreshSnapshot(context.run.id, context.project.id);
+    const fresh = await getSnapshot(context.run.id);
+    if (fresh) { context.project = fresh.project; context.pinned = fresh.pinned; context.memories = fresh.memories; }
+  }
   const dir = await workspace(context);
   await writeTask(context, dir, 'triage', { lastVerify: await lastPassedVerify(context.project.id) });
   const { triage: config } = context.project.settings;
@@ -738,12 +747,267 @@ async function waitForChecks(context: Context, repo: string, sha: string) {
   }
 }
 
+interface ProfileMemory { content: string; evidence: string }
+interface ProfileDraft { brief: string; rules: string; memories: ProfileMemory[]; changes: string[]; summary: string }
+
+function toProfile(raw: Record<string, any>): ProfileDraft | null {
+  const brief = nullableText(raw.brief);
+  const rules = typeof raw.rules === 'string' ? raw.rules.trim() : '';
+  if (!brief && !rules) return null;
+  const memories: ProfileMemory[] = Array.isArray(raw.memories)
+    ? raw.memories.map((entry: any) => typeof entry === 'string'
+      ? { content: entry.trim(), evidence: '' }
+      : { content: String(entry?.content ?? '').trim(), evidence: String(entry?.evidence ?? '').trim() })
+      .filter(entry => entry.content)
+    : [];
+  return {
+    brief: brief ?? '',
+    rules,
+    memories,
+    changes: strings(raw.changes),
+    summary: nullableText(raw.summary) ?? '已完成项目深度分析。',
+  };
+}
+
+function profileMarkdown(profile: ProfileDraft) {
+  const mem = profile.memories.map(entry => `- ${entry.content}${entry.evidence ? `（依据：${entry.evidence}）` : ''}`).join('\n');
+  return [
+    `# 项目画像草案\n`,
+    `## 摘要\n\n${profile.summary}\n`,
+    `## 项目说明（brief）\n\n${profile.brief || '（空）'}\n`,
+    `## 项目规则（rules）\n\n${profile.rules || '（空）'}\n`,
+    `## 专有记忆（memories）\n\n${mem || '（无）'}\n`,
+  ].join('\n');
+}
+
+function formatProfileMemory(entry: ProfileMemory) {
+  return entry.evidence && !entry.content.includes(entry.evidence) ? `${entry.content}（依据：${entry.evidence}）` : entry.content;
+}
+
+function emptyWorkResult(summary: string): WorkResult {
+  return { summary, commitMessage: '', prTitle: '', prBody: '', reply: '', verify: [], environment: [], blocked: null, memory: [] };
+}
+
+async function analyze(context: Context): Promise<Step> {
+  if (context.item.kind === 'consolidate') return consolidate(context);
+  await enter(context, 'analyze');
+  const dir = await workspace(context);
+  await record(context.run.id, 'note', { kind: 'info', message: '正在采集 Git 提交历史与 GitHub 维护记录…' });
+  const [gitReport, ghReport, existingMemories] = await Promise.all([
+    git.archaeology(dir),
+    context.project.repo ? github.archaeology(context.project.repo).catch(() => '') : Promise.resolve(''),
+    listMemories(context.project.id),
+  ]);
+  const existingPinned = existingMemories.filter(m => m.pinned).map(m => `- ${m.content}`).join('\n');
+  const existingLearned = existingMemories.filter(m => !m.pinned).map(m => `- ${m.content}`).join('\n');
+  const doc = [
+    `# 项目深度摸底线索：${context.project.name}\n`,
+    `- 仓库：${context.project.repo ?? context.project.localPath}`,
+    `- 基础分支：${context.project.baseBranch}\n`,
+    context.project.brief.trim() ? `## 现有项目说明（如已有维护者手写意图请保留并完善）\n\n${context.project.brief.trim()}\n` : '',
+    context.project.rules.trim() ? `## 现有项目规则\n\n${context.project.rules.trim()}\n` : '',
+    existingPinned ? `## 维护者已置顶的前置记忆（权威事实）\n\n${existingPinned}\n` : '',
+    existingLearned ? `## 已有学到的记忆\n\n${existingLearned}\n` : '',
+    gitReport ? `## Git 演化历史\n\n${gitReport}\n` : '',
+    ghReport ? `## GitHub 维护记录\n\n${ghReport}\n` : '',
+  ].filter(Boolean).join('\n');
+
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  await writeFile(path.join(dir, '.autoship', 'archaeology.md'), doc);
+  const kept = path.join(git.runDir(context.run.id), 'instructions');
+  await mkdir(kept, { recursive: true });
+  await writeFile(path.join(kept, 'analyze.md'), doc);
+
+  const { triage: cfg } = context.project.settings;
+  await patchRun(context.run.id, { agent: cfg.agent, provider_id: cfg.model.providerId, model: cfg.model.model || null });
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'analyze', label: '深度分析', readOnly: true, agent: cfg.agent, choice: cfg.model,
+    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    workspace: dir, system: analyzeSystem(context.project), env: await env(context.project),
+    signal: context.signal, timeoutMs: minutes(30),
+  }, analyzePrompt, toProfile, () => git.discardChanges(dir, context.run.baseSha!))
+    .catch((error: Error) => { throw new Error(`项目深度分析失败：${error.message}`); });
+  if (outcome.aborted) return 'stop';
+  const draft = outcome.value;
+  if (!draft) throw new Error('agent 没有给出有效的项目分析结果');
+  await writeFile(path.join(git.runDir(context.run.id), 'draft-profile.json'), JSON.stringify(draft, null, 2));
+  await record(context.run.id, 'note', { kind: 'info', message: `第 1 轮深度分析完成：提炼出 ${draft.memories.length} 条记忆，进入第 2 轮交叉核查。${draft.summary}` });
+  await patchRunningRun(context.run.id, { phase: 'review' });
+  return 'next';
+}
+
+async function reviewProfile(context: Context): Promise<Step> {
+  await enter(context, 'review');
+  const dir = await workspace(context);
+  const draftRaw = await git.readText(path.join(git.runDir(context.run.id), 'draft-profile.json'));
+  const draftParsed = parseJson(draftRaw);
+  const draft = draftParsed ? toProfile(draftParsed) : null;
+  if (!draft) {
+    await patchRunningRun(context.run.id, { phase: 'analyze' });
+    return 'next';
+  }
+  const archBackup = await git.readText(path.join(git.runDir(context.run.id), 'instructions', 'analyze.md'));
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  if (archBackup) await writeFile(path.join(dir, '.autoship', 'archaeology.md'), archBackup);
+  const draftMd = profileMarkdown(draft);
+  await writeFile(path.join(dir, '.autoship', 'draft-profile.md'), draftMd);
+  await writeFile(path.join(git.runDir(context.run.id), 'instructions', 'review.md'), draftMd);
+
+  const { triage: cfg } = context.project.settings;
+  let finalProfile = draft;
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'review', label: '交叉审查', readOnly: true, agent: cfg.agent, choice: cfg.model,
+    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    workspace: dir, system: reviewProfileSystem(context.project), env: await env(context.project),
+    signal: context.signal, timeoutMs: minutes(30),
+  }, reviewProfilePrompt, toProfile, () => git.discardChanges(dir, context.run.baseSha!))
+    .catch((error: Error) => {
+      void record(context.run.id, 'note', { kind: 'info', message: `交叉审查会话异常（${error.message}），采用第 1 轮分析结果` });
+      return { aborted: false as const, value: null, sessionId: null };
+    });
+  if (outcome.aborted) return 'stop';
+  if (outcome.value) finalProfile = outcome.value;
+
+  await updateProject(context.project.id, {
+    ...(finalProfile.brief ? { brief: finalProfile.brief } : {}),
+    ...(finalProfile.rules ? { rules: finalProfile.rules } : {}),
+  });
+  await replaceLearnedMemories(context.project.id, finalProfile.memories.map(formatProfileMemory), context.run.id);
+  const summaryLines = [
+    finalProfile.summary,
+    `已自动写入项目说明、项目规则与 ${finalProfile.memories.length} 条项目记忆（均可直接编辑与审查）。`,
+    ...(finalProfile.changes.length ? [`交叉审查修正：${finalProfile.changes.join('；')}`] : []),
+  ].join('\n\n');
+  await patchRunningRun(context.run.id, { result: emptyWorkResult(summaryLines), phase: 'done' });
+  await record(context.run.id, 'note', { kind: 'info', message: `项目画像已自动落地：更新项目说明与规则，写入 ${finalProfile.memories.length} 条记忆。${finalProfile.changes.length ? `（审查修正 ${finalProfile.changes.length} 处）` : ''}` });
+  return 'next';
+}
+
+async function consolidate(context: Context): Promise<Step> {
+  await enter(context, 'analyze');
+  const dir = await workspace(context);
+  const [all, anchor] = await Promise.all([listMemories(context.project.id), lastEvolutionAnchor(context.project.id)]);
+  const pinned = all.filter(m => m.pinned);
+  const learned = all.filter(m => !m.pinned);
+  const commitRange = anchor?.baseSha ? `${anchor.baseSha}..HEAD` : null;
+  const recentCommits = (commitRange ? await git.git(dir, ['log', '-n', '40', '--no-merges', '--date=short', '--pretty=format:%h %ad %an | %s', commitRange]).catch(() => '') : '')
+    || await git.git(dir, ['log', '-n', '25', '--no-merges', '--date=short', '--pretty=format:%h %ad %an | %s']).catch(() => '');
+  if (!learned.length && !recentCommits.trim()) {
+    await patchRunningRun(context.run.id, { result: emptyWorkResult('暂无需要演进的记忆或新提交。'), phase: 'done' });
+    return 'next';
+  }
+  const doc = [
+    `# 项目认知演进与记忆整理：${context.project.name}\n`,
+    context.project.brief.trim() ? `## 当前项目说明（brief）\n\n${context.project.brief.trim()}\n` : '',
+    context.project.rules.trim() ? `## 当前项目规则（rules）\n\n${context.project.rules.trim()}\n` : '',
+    pinned.length ? `## 前置记忆（由维护者置顶，不可删除，用于去重参考）\n\n${pinned.map(m => `- ${m.content}`).join('\n')}\n` : '',
+    learned.length ? `## 当前学到的记忆（共 ${learned.length} 条）\n\n${learned.map((m, i) => `${i + 1}. ${m.content}`).join('\n')}\n` : '',
+    recentCommits.trim() ? `## ${commitRange ? `自上次演进（${anchor!.baseSha!.slice(0, 7)}）以来的新提交` : '近期提交'}\n\n${recentCommits.split('\n').filter(Boolean).map(line => `- ${line}`).join('\n')}\n` : '',
+  ].filter(Boolean).join('\n');
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  await writeFile(path.join(dir, '.autoship', 'consolidate.md'), doc);
+  await mkdir(path.join(git.runDir(context.run.id), 'instructions'), { recursive: true });
+  await writeFile(path.join(git.runDir(context.run.id), 'instructions', 'analyze.md'), doc);
+  const { triage: cfg } = context.project.settings;
+  await patchRun(context.run.id, { agent: cfg.agent, provider_id: cfg.model.providerId, model: cfg.model.model || null });
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'review', label: '认知演进', readOnly: true, agent: cfg.agent, choice: cfg.model,
+    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    workspace: dir, system: consolidateSystem(context.project), env: await env(context.project),
+    signal: context.signal, timeoutMs: minutes(20),
+  }, consolidatePrompt, raw => Array.isArray(raw.memories) ? {
+    memories: strings(raw.memories),
+    brief: nullableText(raw.brief),
+    rules: nullableText(raw.rules),
+    changes: strings(raw.changes),
+    removed: strings(raw.removed),
+    summary: nullableText(raw.summary) ?? '',
+  } : null, () => git.discardChanges(dir, context.run.baseSha!))
+    .catch((error: Error) => { throw new Error(`记忆整理失败：${error.message}`); });
+  if (outcome.aborted) return 'stop';
+  if (!outcome.value) throw new Error('agent 没有给出有效的记忆整理结果');
+  await replaceLearnedMemories(context.project.id, outcome.value.memories, context.run.id);
+  const projectPatch: Partial<Pick<Project, 'brief' | 'rules'>> = {};
+  if (outcome.value.brief && outcome.value.brief !== context.project.brief.trim()) projectPatch.brief = outcome.value.brief;
+  if (outcome.value.rules && outcome.value.rules !== context.project.rules.trim()) projectPatch.rules = outcome.value.rules;
+  if (Object.keys(projectPatch).length) await updateProject(context.project.id, projectPatch);
+  const evolvedParts = [
+    `记忆 ${learned.length} 条 → ${outcome.value.memories.length} 条`,
+    ...(projectPatch.brief ? ['同步更新项目说明'] : []),
+    ...(projectPatch.rules ? ['晋升/更新项目规则'] : []),
+  ];
+  const msg = [
+    `认知演进完成（${evolvedParts.join('，')}）。${outcome.value.summary}`,
+    ...(outcome.value.changes.length ? [`演进项：\n${outcome.value.changes.map(c => `- ${c}`).join('\n')}`] : []),
+    ...(outcome.value.removed.length ? [`已合并/淘汰：\n${outcome.value.removed.map(r => `- ${r}`).join('\n')}`] : []),
+  ].join('\n\n');
+  await patchRunningRun(context.run.id, { result: emptyWorkResult(msg), phase: 'done' });
+  await record(context.run.id, 'note', { kind: 'info', message: `认知演进完成（${evolvedParts.join('，')}）。${outcome.value.summary}` });
+  return 'next';
+}
+
+async function maybeReflect(context: Context) {
+  if (context.run.replayOf || context.item.source === 'system') return;
+  const actions = await listActions(context.run.id);
+  const editedReplies = actions.filter(a => a.kind === 'reply' && typeof a.payload.originalText === 'string' && a.payload.originalText !== a.payload.text);
+  const rejected = actions.filter(a => a.status === 'rejected');
+  const failedSteps = context.run.steps.filter(s => s.verdict === 'fail');
+  const hasCorrection = context.item.notes.length > 0 || rejected.length > 0 || editedReplies.length > 0 || context.run.round >= 2 || failedSteps.length > 0;
+  if (!hasCorrection) return;
+  const dir = git.workspaceDir(context.run.id);
+  const hasRepo = await git.readText(path.join(dir, '.git', 'HEAD')).then(Boolean);
+  if (!hasRepo) return;
+  const events = await eventsAfter(context.run.id, 0);
+  const failedCommands = events
+    .filter(e => e.type === 'command' && e.data.exitCode !== undefined && e.data.exitCode !== 0)
+    .map(e => `- \`${String(e.data.command)}\`（退出码 ${e.data.exitCode ?? '超时'}）：\n\`\`\`\n${tail(String(e.data.tail ?? ''), 1500)}\n\`\`\``);
+  const rejectedText = rejected.map(a => {
+    const detail = typeof a.payload.text === 'string' ? a.payload.text : typeof a.payload.plan === 'string' ? a.payload.plan : JSON.stringify(a.payload);
+    return `- 拒绝了「${a.kind}」：${detail.slice(0, 800)}`;
+  }).join('\n');
+  const editedText = editedReplies.map(a => `原草稿：\n${String(a.payload.originalText)}\n\n维护者修改后发出：\n${String(a.payload.text)}`).join('\n\n---\n\n');
+  const changedFiles = context.run.diff?.files.map(f => `- ${f.path} (+${f.added} -${f.removed})`).join('\n') ?? '';
+  const doc = [
+    `# 运行反思：${context.run.decision?.title ?? context.item.title}\n`,
+    context.run.decision ? `## 初始判断\n\n- 动作：${context.run.decision.action}\n- 理由：${context.run.decision.reason}${context.run.decision.plan ? `\n- 计划：${context.run.decision.plan}` : ''}\n` : '',
+    editedText ? `## 维护者改写了回复草稿（重点学习沟通语气与边界）\n\n${editedText}\n` : '',
+    rejectedText ? `## 维护者拒绝的动作与原方案\n\n${rejectedText}\n` : '',
+    context.item.notes.length ? `## 维护者补充 / 纠偏 / PR 评审意见\n\n${context.item.notes.map(n => `- ${n.at}：${n.body}`).join('\n')}\n` : '',
+    failedCommands.length ? `## 过程中失败过的验证/环境命令（重点总结踩坑原因）\n\n${failedCommands.slice(-4).join('\n\n')}\n` : '',
+    failedSteps.length ? `## 未通过的审查节点\n\n${failedSteps.map(s => `- ${s.name}（第 ${s.round} 轮）：${s.summary}\n${s.issues.map(i => `  - ${i}`).join('\n')}`).join('\n')}\n` : '',
+    context.run.result?.summary ? `## 最终改动与解决方式（共 ${context.run.round} 轮）\n\n${context.run.result.summary}${changedFiles ? `\n\n改动文件：\n${changedFiles}` : ''}\n` : '',
+    context.pinned.length ? `## 已有前置记忆\n\n${context.pinned.map(m => `- ${m}`).join('\n')}\n` : '',
+    context.memories.length ? `## 已有学到的记忆\n\n${context.memories.map(m => `- ${m}`).join('\n')}\n` : '',
+  ].filter(Boolean).join('\n');
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  await writeFile(path.join(dir, '.autoship', 'reflect.md'), doc);
+  const { triage: cfg } = context.project.settings;
+  const saved = await git.snapshot(dir);
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'reflect', label: '反思沉淀', readOnly: true, agent: cfg.agent, choice: cfg.model,
+    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    workspace: dir, system: reflectSystem(context.project), env: await env(context.project),
+    signal: context.signal, timeoutMs: minutes(10),
+  }, reflectPrompt, raw => Array.isArray(raw.memories) ? strings(raw.memories) : null, () => git.restore(dir, saved)).catch(() => null);
+  if (!outcome || outcome.aborted || !outcome.value?.length) return;
+  for (const memory of outcome.value.slice(0, 3)) await addMemory(context.project.id, memory, context.run.id, false);
+  await record(context.run.id, 'note', { kind: 'info', message: `从本次纠偏与返工中沉淀了 ${Math.min(3, outcome.value.length)} 条项目记忆` });
+}
+
 async function finish(context: Context): Promise<Step> {
   for (const memory of context.run.result?.memory ?? []) await addMemory(context.project.id, memory, context.run.id);
-  if (context.item.source === 'manual' && !context.run.replayOf) await setItemState(context.item.id, 'closed');
+  await maybeReflect(context).catch(() => undefined);
+  if ((context.item.source === 'manual' || context.item.source === 'system') && !context.run.replayOf) await setItemState(context.item.id, 'closed');
   if (!await patchRunningRun(context.run.id, { status: 'done', waiting: null, error: null, finished_at: new Date(), lease_owner: null, lease_until: null })) return 'stop';
   await record(context.run.id, 'phase', { phase: 'done' });
   void notifyRun(context.run.id);
   await writeBundle(context.run.id).catch(error => record(context.run.id, 'note', { kind: 'bundle', message: `导出记录失败：${error.message}` }));
+  if (context.item.kind !== 'consolidate' && !context.run.replayOf && await shouldAutoConsolidate(context.project.id).catch(() => false)) {
+    const project = await getProject(context.project.id);
+    if (project && !project.paused) {
+      const triggered = await triggerSystemRun(project, 'consolidate', '自动整理项目记忆', '学到的记忆已积累较多，由 agent 核对代码库去重与清理过时记忆。');
+      if (!triggered.reused) touched(triggered.runId, project.id);
+    }
+  }
   return 'stop';
 }

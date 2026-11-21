@@ -36,7 +36,7 @@ export function NewProject() {
     mutationFn: () => api<Project>('/projects', { body: { ...draft, settings: {
       execution, coding: { default: agent, agents: { [agent]: { enabled: true, model } } }, triage: { agent, model },
     } } }),
-    onSuccess: project => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已创建'); navigate(`/projects/${project.id}`); },
+    onSuccess: project => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已创建，正在后台自动深度分析仓库历史…'); navigate(`/projects/${project.id}`); },
   });
   const status = agents.find(entry => entry.id === agent);
   const agentReady = execution === 'docker' ? status?.image.built : status?.host.installed;
@@ -71,7 +71,7 @@ export function NewProject() {
       </SettingsGroup>
       <div className="row" style={{ marginTop: -14 }}>
         <button className="primary" disabled={create.isPending || !draft.name.trim()} onClick={() => create.mutate()}>{create.isPending ? '创建中…' : '创建项目'}</button>
-        <span className="faint small">默认：回复、打标签、编码、开 PR 自动；关闭问你；合并和发布不做。之后可以改。</span>
+        <span className="faint small">创建后自动启动两轮 agent 历史分析与交叉审查，自动生成项目说明、规则与记忆。</span>
       </div>
       {create.error && <p className="error-text" style={{ marginTop: 10 }}>{errorText(create.error)}</p>}
     </div>}

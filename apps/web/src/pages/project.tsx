@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Trash } from 'lucide-react';
-import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Policy, Project, ProjectSettings } from '../../../../packages/contracts/src/index.js';
+import { CircleAlert, Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Sparkles, Trash } from 'lucide-react';
+import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Phase, Policy, Project, ProjectSettings, RunStatus } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { actionLabel, ago } from '../format.js';
+import { actionLabel, ago, errorBrief, phaseLabel } from '../format.js';
 import { Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, Textarea, toast } from '../ui.js';
 import { FlowTab } from './flow.js';
 import { EntryGroups } from './inbox.js';
@@ -33,16 +33,32 @@ function Runs({ project, compose }: { project: Project; compose: () => void }) {
   return <EntryGroups entries={entries.data} showProject={false} />;
 }
 
-function Brief({ project }: { project: Project }) {
+interface OnboardingInfo { id: string; status: RunStatus; phase: Phase; error: string | null; updatedAt: string; finishedAt: string | null }
+
+function Brief({ project, onboarding, onAnalyze, analyzing }: { project: Project; onboarding: OnboardingInfo | null; onAnalyze: () => void; analyzing: boolean }) {
   const [brief, setBrief] = useState(project.brief), [rules, setRules] = useState(project.rules);
+  const editedRef = useRef({ brief: false, rules: false });
+  useEffect(() => { if (!editedRef.current.brief) setBrief(project.brief); }, [project.brief]);
+  useEffect(() => { if (!editedRef.current.rules) setRules(project.rules); }, [project.rules]);
   const save = useSave(project);
   return <div className="settings">
-    <SettingsGroup title="项目上下文" description="说明和规则会作为上下文提供给判断、编码与流程节点。">
-      <Setting label="项目说明" description="背景、目标、用户是谁、不做什么。判断、编码和每个节点都会读。"><Textarea rows={6} value={brief} onChange={event => setBrief(event.target.value)} /></Setting>
-      <Setting label="规则" description="必须遵守的约束。比如：不接受新依赖；破坏性 API 变更一律问我。"><Textarea rows={4} value={rules} onChange={event => setRules(event.target.value)} /></Setting>
+    <SettingsGroup title="项目上下文" description="由 agent 从提交历史、维护记录与代码结构中自动提炼，你可以随时补充、修改或重新分析。">
+      {onboarding?.status === 'done' && <div className="settings-pad" style={{ paddingBottom: 0 }}>
+        <div className="row wrap small muted">
+          <Sparkles size={13} className="tone-run" />
+          <span>最近一次自动深度分析完成于 {ago(onboarding.finishedAt ?? onboarding.updatedAt)}</span>
+          <Link className="link" to={`/runs/${onboarding.id}`}>审查分析过程 →</Link>
+          <button className="ghost small" style={{ marginLeft: 'auto' }} disabled={analyzing} onClick={onAnalyze}>重新分析</button>
+        </div>
+      </div>}
+      <Setting label="项目说明" description="定位、核心模块、架构习惯、配置与发布方式。判断、编码和每个节点都会读。">
+        <Textarea rows={6} value={brief} onChange={event => { editedRef.current.brief = true; setBrief(event.target.value); }} /></Setting>
+      <Setting label="规则" description="必须遵守的约束与边界。比如：不接受新依赖；破坏性 API 变更一律问我。">
+        <Textarea rows={4} value={rules} onChange={event => { editedRef.current.rules = true; setRules(event.target.value); }} /></Setting>
     </SettingsGroup>
     <SaveBar dirty={brief !== project.brief || rules !== project.rules} saving={save.isPending} error={save.error}
-      onSave={() => save.mutate({ brief, rules })} onReset={() => { setBrief(project.brief); setRules(project.rules); }} />
+      onSave={() => save.mutate({ brief, rules }, { onSuccess: () => { editedRef.current = { brief: false, rules: false }; } })}
+      onReset={() => { editedRef.current = { brief: false, rules: false }; setBrief(project.brief); setRules(project.rules); }} />
   </div>;
 }
 
@@ -91,11 +107,16 @@ function MemoryRow({ project, memory, onChange }: { project: Project; memory: Me
 }
 
 function MemoryTab({ project }: { project: Project }) {
-  const queryClient = useQueryClient();
+  const queryClient = useQueryClient(), navigate = useNavigate();
   const memories = useQuery({ queryKey: ['memories', project.id], queryFn: () => api<Memory[]>(`/projects/${project.id}/memories`) });
   const [draft, setDraft] = useState('');
   const set = (list: Memory[]) => queryClient.setQueryData(['memories', project.id], list);
   const add = useMutation({ mutationFn: () => api<Memory[]>(`/projects/${project.id}/memories`, { body: { content: draft, pinned: true } }), onSuccess: list => { set(list); setDraft(''); toast('已添加'); } });
+  const consolidate = useMutation({
+    mutationFn: () => api<{ runId: string; reused: boolean }>(`/projects/${project.id}/memories/consolidate`, { body: {} }),
+    onSuccess: ({ runId }) => { toast('已开始整理记忆'); navigate(`/runs/${runId}`); },
+    onError: error => toast(errorText(error), true),
+  });
   const list = memories.data ?? [];
   const pinned = list.filter(memory => memory.pinned), learned = list.filter(memory => !memory.pinned);
   return <div className="settings">
@@ -108,10 +129,14 @@ function MemoryTab({ project }: { project: Project }) {
         {pinned.length > 0 && <div className="panel panel-list">{pinned.map(memory => <MemoryRow key={memory.id} project={project} memory={memory} onChange={set} />)}</div>}
       </div>
     </SettingsGroup>
-    <SettingsGroup title="agent 学到的" description="处理条目时记下的约定和偏好，可能过时。确认无误的可以设为前置。">
-      <div className="settings-pad">{memories.isPending ? <Skeleton rows={3} /> : learned.length
-        ? <div className="panel panel-list">{learned.map(memory => <MemoryRow key={memory.id} project={project} memory={memory} onChange={set} />)}</div>
-        : <p className="faint small">还没有学到的记忆。</p>}</div>
+    <SettingsGroup title="agent 学到的" description="从初始化历史分析与每次任务处理中自动沉淀的习惯与约束。确认无误的可以设为前置，累计较多时会自动整理。">
+      <div className="settings-pad stack">
+        {learned.length >= 2 && <div className="row"><span className="faint small grow">共 {learned.length} 条学到的记忆</span>
+          <button className="small" disabled={consolidate.isPending} onClick={() => consolidate.mutate()}><Sparkles size={13} />{consolidate.isPending ? '启动中…' : '由 agent 整理演进'}</button></div>}
+        {memories.isPending ? <Skeleton rows={3} /> : learned.length
+          ? <div className="panel panel-list">{learned.map(memory => <MemoryRow key={memory.id} project={project} memory={memory} onChange={set} />)}</div>
+          : <p className="faint small">还没有学到的记忆。</p>}
+      </div>
     </SettingsGroup>
   </div>;
 }
@@ -217,16 +242,27 @@ function SettingsTab({ project }: { project: Project }) {
 
 export function ProjectPage({ compose }: { compose: () => void }) {
   const { projectId = '', tab = '' } = useParams();
-  const queryClient = useQueryClient();
+  const queryClient = useQueryClient(), navigate = useNavigate();
   const query = useQuery({ queryKey: ['project', projectId], queryFn: () => api<Project>(`/projects/${projectId}`) });
+  const onboarding = useQuery({ queryKey: ['onboarding', projectId], queryFn: () => api<OnboardingInfo | null>(`/projects/${projectId}/onboarding`) }).data ?? null;
   const project = query.data;
   const sync = useMutation({ mutationFn: () => api<{ created: number }>(`/projects/${projectId}/sync`, { body: {} }),
     onSuccess: result => { toast(result.created ? `新增 ${result.created} 条` : '没有新内容'); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
     onError: error => toast(errorText(error), true) });
+  const analyze = useMutation({
+    mutationFn: () => api<{ runId: string; reused: boolean }>(`/projects/${projectId}/onboard`, { body: {} }),
+    onSuccess: ({ runId, reused }) => {
+      toast(reused ? '已有深度分析正在进行中' : '已启动两轮深度分析');
+      void queryClient.invalidateQueries({ queryKey: ['onboarding', projectId] });
+      navigate(`/runs/${runId}`);
+    },
+    onError: error => toast(errorText(error), true),
+  });
   const pause = useMutation({ mutationFn: (paused: boolean) => api<Project>(`/projects/${projectId}`, { method: 'PATCH', body: { paused } }),
     onSuccess: updated => { queryClient.setQueryData(['project', projectId], updated); void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast(updated.paused ? '已暂停' : '已恢复'); } });
   if (query.error) return <div className="page"><div className="notice bad">{errorText(query.error)}</div></div>;
   if (!project) return <div className="page"><Skeleton rows={6} /></div>;
+  const analyzing = onboarding?.status === 'queued' || onboarding?.status === 'running';
   return <div className="page">
     <header className="page-head">
       <div className="title"><h1>{project.name}</h1>
@@ -235,13 +271,24 @@ export function ProjectPage({ compose }: { compose: () => void }) {
           <span className="sep" /><span className="row" style={{ gap: 4 }}><GitBranch size={13} />{project.baseBranch}</span>
           {project.paused && <><span className="sep" /><span className="tone-signal">已暂停</span></>}</div></div>
       <div className="row">
+        <button className="ghost" disabled={analyze.isPending || analyzing} onClick={() => analyze.mutate()}><Sparkles size={15} />{analyzing ? '分析中…' : '深度分析'}</button>
         {project.repo && <button className="ghost" disabled={sync.isPending} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'spin' : ''} />拉取</button>}
         <button className="ghost" onClick={() => pause.mutate(!project.paused)}>{project.paused ? <><Play size={15} />恢复</> : <><Pause size={15} />暂停</>}</button>
       </div>
     </header>
+    {analyzing && onboarding && <div className="notice" style={{ marginBottom: 18 }}>
+      <span className="live-dot" style={{ marginTop: 6 }} />
+      <span className="grow">正在自动分析仓库历史与维护习惯（{phaseLabel[onboarding.phase]}），完成后将自动填充项目说明、规则与记忆。</span>
+      <Link className="link nowrap" to={`/runs/${onboarding.id}`}>查看过程 →</Link>
+    </div>}
+    {onboarding?.status === 'failed' && <div className="notice signal" style={{ marginBottom: 18 }}>
+      <CircleAlert size={15} />
+      <span className="grow">自动初始化分析失败：{errorBrief(onboarding.error)}</span>
+      <Link className="link nowrap" to={`/runs/${onboarding.id}`}>查看与重试 →</Link>
+    </div>}
     <nav className="tabs">{tabs.map(entry => <Link key={entry.id} to={`/projects/${project.id}${entry.id ? `/${entry.id}` : ''}`} className={`tab ${tab === entry.id ? 'active' : ''}`}>{entry.label}</Link>)}</nav>
     {tab === '' && <Runs project={project} compose={compose} />}
-    {tab === 'brief' && <Brief key={project.id} project={project} />}
+    {tab === 'brief' && <Brief key={project.id} project={project} onboarding={onboarding} onAnalyze={() => analyze.mutate()} analyzing={analyze.isPending || analyzing} />}
     {tab === 'memory' && <MemoryTab project={project} />}
     {tab === 'flow' && <FlowTab key={project.id} project={project} />}
     {tab === 'policy' && <PolicyTab key={project.id} project={project} />}

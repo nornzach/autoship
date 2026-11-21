@@ -24,7 +24,9 @@ export const money = (usd: number) => usd ? `$${usd < 0.01 ? usd.toFixed(4) : us
 
 export const levelLabel: Record<Autonomy, string> = { auto: '自动', ask: '问我', off: '不做' };
 
-export const phaseLabel: Record<Phase, string> = { triage: '判断', work: '编码', verify: '验证', step: '节点', deliver: '交付', done: '完成' };
+export const phaseLabel: Record<Phase, string> = {
+  analyze: '深度分析', review: '交叉审查', triage: '判断', work: '编码', verify: '验证', step: '节点', deliver: '交付', done: '完成',
+};
 export const pointLabel: Record<StepPoint, string> = { after_triage: '判断之后', after_verify: '验证通过之后', after_deliver: '交付之后' };
 
 export const waitingLabel = {
@@ -32,7 +34,7 @@ export const waitingLabel = {
 } as const;
 
 export function runState(run: Run) {
-  if (run.status === 'queued') return run.phase === 'triage' && !run.decision ? '排队中' : `等待${phaseLabel[run.phase]}`;
+  if (run.status === 'queued') return run.phase === 'analyze' ? '等待分析' : run.phase === 'triage' && !run.decision ? '排队中' : `等待${phaseLabel[run.phase]}`;
   if (run.status === 'running') {
     if (run.phase === 'work') return `编码中 · 第 ${run.round || 1} 轮`;
     if (run.phase === 'step') return '节点运行中';
@@ -45,6 +47,8 @@ export function runState(run: Run) {
 }
 
 export function sourceLabel(item: InboxEntry['item']) {
+  if (item.kind === 'onboarding') return '项目分析';
+  if (item.kind === 'consolidate') return '记忆整理';
   if (item.source === 'manual') return '消息';
   return item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`;
 }

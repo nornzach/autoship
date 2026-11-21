@@ -162,6 +162,32 @@ export async function createManualItem(projectId: string, text: string, author: 
   return id;
 }
 
+export async function createSystemItem(projectId: string, kind: 'onboarding' | 'consolidate', title: string, body: string) {
+  const id = randomUUID();
+  await exec(`INSERT INTO items (id, project_id, source, kind, title, body, author, trust, thread, notes)
+    VALUES (?, ?, 'system', ?, ?, ?, 'autoship', 'owner', '[]', '[]')`, [id, projectId, kind, title, body]);
+  return id;
+}
+
+export async function triggerSystemRun(project: Project, kind: 'onboarding' | 'consolidate', title: string, body = ''): Promise<{ runId: string; reused: boolean }> {
+  const existing = await row<{ id: string }>(
+    `SELECT r.id FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.project_id = ? AND i.kind = ? AND r.status IN ('queued', 'running')
+     ORDER BY r.created_at DESC LIMIT 1`, [project.id, kind]);
+  if (existing) return { runId: existing.id, reused: true };
+  const itemId = await createSystemItem(project.id, kind, title, body);
+  const runId = await createRun(project, itemId, { phase: 'analyze' });
+  return { runId, reused: false };
+}
+
+export async function latestOnboardingRun(projectId: string) {
+  const found = await row<{ id: string; status: RunStatus; phase: Run['phase']; error: string | null; updated_at: Date; finished_at: Date | null }>(
+    `SELECT r.id, r.status, r.phase, r.error, r.updated_at, r.finished_at FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.project_id = ? AND i.kind = 'onboarding' ORDER BY r.created_at DESC LIMIT 1`, [projectId]);
+  if (!found) return null;
+  return { id: found.id, status: found.status, phase: found.phase, error: found.error, updatedAt: iso(found.updated_at)!, finishedAt: iso(found.finished_at) };
+}
+
 export interface RemoteItem {
   externalId: string; kind: 'issue' | 'pull_request'; number: number; title: string; body: string; author: string;
   trust: Item['trust']; url: string; state: 'open' | 'closed'; thread: Comment[]; updatedAt: string;
@@ -228,11 +254,12 @@ export async function refreshSnapshot(runId: string, projectId: string) {
   await exec('UPDATE runs SET snapshot = ?, execution = ? WHERE id = ?', [json(await snapshotOf(project)), project.settings.execution, runId]);
 }
 
-export async function createRun(project: Project, itemId: string, options: { replayOf?: Run; decision?: Decision; agent?: string; providerId?: string | null; model?: string } = {}) {
+export async function createRun(project: Project, itemId: string, options: { replayOf?: Run; decision?: Decision; agent?: string; providerId?: string | null; model?: string; phase?: Run['phase'] } = {}) {
   const id = randomUUID();
   const replay = options.replayOf;
+  const phase = options.phase ?? (replay ? 'work' : 'triage');
   await exec(`INSERT INTO runs (id, project_id, item_id, replay_of, phase, status, decision, agent, provider_id, model, execution, base_sha, usage_stats, snapshot)
-    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, [id, project.id, itemId, replay?.id ?? null, replay ? 'work' : 'triage',
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, [id, project.id, itemId, replay?.id ?? null, phase,
     options.decision ? json(options.decision) : null, options.agent ?? null, options.providerId ?? null, options.model ?? null,
     project.settings.execution, replay?.baseSha ?? null, json(emptyUsage()), json(await snapshotOf(project))]);
   return id;
@@ -368,6 +395,42 @@ export async function updateMemory(projectId: string, id: string, patch: { conte
 
 export async function deleteMemory(projectId: string, id: string) {
   await exec('DELETE FROM memories WHERE id = ? AND project_id = ?', [id, projectId]);
+}
+
+export async function replaceLearnedMemories(projectId: string, items: string[], sourceRunId: string) {
+  const cleaned = [...new Set(items.map(item => item.trim()).filter(Boolean))];
+  await tx(async conn => {
+    const [pinnedRows] = await conn.query<any[]>('SELECT content FROM memories WHERE project_id = ? AND pinned = 1', [projectId]);
+    const pinnedSet = new Set(pinnedRows.map(entry => String(entry.content).trim()));
+    await conn.query('DELETE FROM memories WHERE project_id = ? AND pinned = 0', [projectId]);
+    for (const content of cleaned) {
+      if (pinnedSet.has(content)) continue;
+      await conn.query('INSERT INTO memories (id, project_id, content, pinned, source_run_id) VALUES (?, ?, ?, 0, ?)', [randomUUID(), projectId, content, sourceRunId]);
+    }
+  });
+}
+
+export async function lastEvolutionAnchor(projectId: string): Promise<{ baseSha: string | null; finishedAt: string } | null> {
+  const found = await row<{ base_sha: string | null; finished_at: Date }>(
+    `SELECT r.base_sha, r.finished_at FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.project_id = ? AND i.kind IN ('onboarding', 'consolidate') AND r.status = 'done' AND r.finished_at IS NOT NULL
+     ORDER BY r.finished_at DESC LIMIT 1`, [projectId]);
+  return found ? { baseSha: found.base_sha, finishedAt: iso(found.finished_at)! } : null;
+}
+
+export async function shouldAutoConsolidate(projectId: string, memoryThreshold = 25, runThreshold = 15) {
+  const recent = await row<{ id: string }>(
+    `SELECT r.id FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.project_id = ? AND i.kind IN ('consolidate', 'onboarding') AND r.created_at > NOW(3) - INTERVAL 24 HOUR LIMIT 1`, [projectId]);
+  if (recent) return false;
+  const count = Number((await row<{ count: number }>('SELECT COUNT(*) AS count FROM memories WHERE project_id = ? AND pinned = 0', [projectId]))?.count ?? 0);
+  if (count >= memoryThreshold) return true;
+  const anchor = await lastEvolutionAnchor(projectId);
+  const since = anchor ? new Date(anchor.finishedAt) : new Date(0);
+  const completed = Number((await row<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.project_id = ? AND r.replay_of IS NULL AND i.source <> 'system' AND r.status = 'done' AND r.finished_at > ?`, [projectId, since]))?.count ?? 0);
+  return completed >= runThreshold;
 }
 
 const secretKeys = (kind: ChannelKind) => channelKinds[kind].fields.filter(field => field.secret).map(field => field.key);

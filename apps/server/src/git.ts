@@ -178,3 +178,65 @@ export async function cleanupProjectFiles(projectId: string, runIds: string[]) {
     ...runIds.map(runId => rm(runDir(runId), { recursive: true, force: true }).catch(() => undefined)),
   ]);
 }
+
+export async function archaeology(dir: string): Promise<string> {
+  const safe = (args: string[]) => git(dir, args).catch(() => '');
+  const [total, dates, authors, recentLog, tags, notable, rootFiles, workflows, rawChanges] = await Promise.all([
+    safe(['rev-list', '--count', 'HEAD']),
+    safe(['log', '--date=short', '--format=%ad', '--reverse']),
+    safe(['shortlog', '-sn', '--no-merges', 'HEAD']),
+    safe(['log', '-n', '60', '--no-merges', '--date=short', '--pretty=format:%h %ad %an | %s']),
+    safe(['tag', '--sort=-creatordate', '--format=%(refname:short) (%(creatordate:short)) %(contents:subject)']),
+    safe(['log', '-n', '20', '--no-merges', '-i', '--grep=revert\\|refactor\\|migrat\\|breaking\\|rewrite\\|deprecat\\|remove\\|drop', '--date=short', '--pretty=format:%h %ad | %s']),
+    safe(['ls-tree', '--name-only', 'HEAD']),
+    safe(['ls-tree', '--name-only', 'HEAD:.github/workflows']),
+    safe(['log', '-n', '300', '--no-merges', '--name-only', '--pretty=format:---COMMIT---']),
+  ]);
+
+  const dateLines = dates.split('\n').filter(Boolean);
+  const firstDate = dateLines[0] ?? '未知';
+  const lastDate = dateLines.at(-1) ?? '未知';
+
+  const fileCounts = new Map<string, number>();
+  const dirCounts = new Map<string, number>();
+  const pairCounts = new Map<string, number>();
+  for (const block of rawChanges.split('---COMMIT---')) {
+    const files = [...new Set(block.split('\n').map(line => line.trim()).filter(Boolean))];
+    for (const file of files) {
+      fileCounts.set(file, (fileCounts.get(file) ?? 0) + 1);
+      const parts = file.split('/');
+      const area = parts.length >= 2 ? parts.slice(0, Math.min(2, parts.length - 1)).join('/') : '(root)';
+      dirCounts.set(area, (dirCounts.get(area) ?? 0) + 1);
+    }
+    if (files.length >= 2 && files.length <= 8) {
+      const sorted = files.sort();
+      for (let i = 0; i < sorted.length; i++) {
+        for (let j = i + 1; j < sorted.length; j++) {
+          const pair = `${sorted[i]} <-> ${sorted[j]}`;
+          pairCounts.set(pair, (pairCounts.get(pair) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  const top = (map: Map<string, number>, limit: number, min = 1) =>
+    [...map.entries()].filter(([, count]) => count >= min).sort((a, b) => b[1] - a[1]).slice(0, limit);
+
+  const sections: string[] = [
+    `### Git 概览\n- 总提交数：${total || '0'}\n- 时间跨度：${firstDate} ~ ${lastDate}\n- 顶层目录与文件：${rootFiles.split('\n').filter(Boolean).join(', ')}`,
+  ];
+  if (workflows.trim()) sections.push(`### GitHub Workflows\n${workflows.split('\n').filter(Boolean).map(file => `- .github/workflows/${file}`).join('\n')}`);
+  const topAuthors = authors.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 6);
+  if (topAuthors.length) sections.push(`### 主要贡献者\n${topAuthors.map(line => `- ${line}`).join('\n')}`);
+  const hotDirs = top(dirCounts, 15);
+  if (hotDirs.length) sections.push(`### 高频改动目录（最近 300 次提交）\n${hotDirs.map(([area, count]) => `- ${area}（${count} 次）`).join('\n')}`);
+  const hotFiles = top(fileCounts, 25);
+  if (hotFiles.length) sections.push(`### 高频改动文件（最近 300 次提交）\n${hotFiles.map(([file, count]) => `- ${file}（${count} 次）`).join('\n')}`);
+  const coChanged = top(pairCounts, 15, 2);
+  if (coChanged.length) sections.push(`### 高频共变文件对（常在同一次提交里一起修改）\n${coChanged.map(([pair, count]) => `- ${pair}（${count} 次）`).join('\n')}`);
+  const tagLines = tags.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 15);
+  if (tagLines.length) sections.push(`### 最近发布 Tag\n${tagLines.map(line => `- ${line}`).join('\n')}`);
+  if (notable.trim()) sections.push(`### 历史重构 / 回滚 / 破坏性变更记录\n${notable.split('\n').filter(Boolean).map(line => `- ${line}`).join('\n')}`);
+  if (recentLog.trim()) sections.push(`### 最近 60 条非 Merge 提交\n${recentLog.split('\n').filter(Boolean).map(line => `- ${line}`).join('\n')}`);
+
+  return sections.join('\n\n');
+}

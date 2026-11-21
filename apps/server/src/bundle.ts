@@ -25,7 +25,7 @@ export async function writeBundle(runId: string) {
   const { project } = snapshot;
   const provider = run.providerId ? await getProvider(run.providerId) : null;
   const instructions = path.join(root, 'instructions');
-  const instruction = await readText(path.join(instructions, 'work-1.md')) ?? await readText(path.join(instructions, 'triage.md'));
+  const instruction = await readText(path.join(instructions, 'work-1.md')) ?? await readText(path.join(instructions, 'triage.md')) ?? await readText(path.join(instructions, 'analyze.md'));
   const verify = run.verify?.commands.map(command => command.command) ?? run.decision?.verify ?? [];
 
   await write(path.join(bundle, 'task', 'instruction.md'), instruction ?? `# ${item?.title}\n\n${item?.body}\n`);

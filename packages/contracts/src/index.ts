@@ -122,8 +122,8 @@ export interface Comment {
 export interface Item {
   id: string;
   projectId: string;
-  source: 'github' | 'manual';
-  kind: 'issue' | 'pull_request' | 'message';
+  source: 'github' | 'manual' | 'system';
+  kind: 'issue' | 'pull_request' | 'message' | 'onboarding' | 'consolidate';
   number: number | null;
   title: string;
   body: string;
@@ -172,7 +172,7 @@ export interface WorkResult {
   memory: string[];
 }
 
-export type Phase = 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
+export type Phase = 'analyze' | 'review' | 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
 export type RunStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
 
 export interface Waiting {
@@ -243,7 +243,7 @@ export interface Action {
 
 export interface Session {
   id: string;
-  role: 'triage' | 'work' | 'step';
+  role: 'triage' | 'work' | 'step' | 'analyze' | 'review' | 'reflect';
   agent: AgentId;
   model: string | null;
   execution: Execution;

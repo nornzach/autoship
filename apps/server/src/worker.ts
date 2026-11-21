@@ -37,13 +37,18 @@ async function claim() {
   if (activeRuns().length >= capacity) return null;
   return tx(async conn => {
     const [queued] = await conn.query<any[]>(
-      `SELECT r.id, r.project_id, r.phase FROM runs r JOIN projects p ON p.id = r.project_id
-       WHERE r.status = 'queued' AND p.paused = 0 ORDER BY r.created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
+      `SELECT r.id, r.project_id, r.phase, i.kind FROM runs r JOIN projects p ON p.id = r.project_id JOIN items i ON i.id = r.item_id
+       WHERE r.status = 'queued' AND p.paused = 0 ORDER BY (i.kind = 'onboarding') DESC, r.created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
     if (!queued.length) return null;
     const running = new Set(activeRuns());
     const [busy] = await conn.query<any[]>(`SELECT DISTINCT project_id FROM runs WHERE status = 'running' AND phase IN ('work', 'verify', 'step')`);
+    const [onboarding] = await conn.query<any[]>(
+      `SELECT DISTINCT r.project_id FROM runs r JOIN items i ON i.id = r.item_id WHERE i.kind = 'onboarding' AND r.status IN ('queued', 'running')`);
     const blocked = new Set(busy.map(entry => entry.project_id));
-    const next = queued.find(run => !running.has(run.id) && (!['work', 'verify', 'step'].includes(run.phase) || !blocked.has(run.project_id)));
+    const initializing = new Set(onboarding.map(entry => entry.project_id));
+    const next = queued.find(run => !running.has(run.id)
+      && (run.kind === 'onboarding' || !initializing.has(run.project_id))
+      && (!['work', 'verify', 'step'].includes(run.phase) || !blocked.has(run.project_id)));
     if (!next) return null;
     await conn.query(`UPDATE runs SET status = 'running', lease_owner = ?, lease_until = ${lease} WHERE id = ?`, [config.workerId, next.id]);
     return { id: next.id as string, projectId: next.project_id as string };
