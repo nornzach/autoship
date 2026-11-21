@@ -1,5 +1,0 @@
-{
-  "extends": "./tsconfig.server.json",
-  "compilerOptions": { "noEmit": true, "allowImportingTsExtensions": true },
-  "include": ["tests/**/*.ts", "apps/control/src/**/*.ts", "packages/**/*.ts"]
-}

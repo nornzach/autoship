@@ -1,6 +1,0 @@
-SET @sql = IF(EXISTS(SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
-  AND TABLE_NAME = 'unit_runs' AND COLUMN_NAME = 'archived_at'), 'SELECT 1',
-  'ALTER TABLE unit_runs ADD COLUMN archived_at DATETIME(6) NULL');
-PREPARE stmt FROM @sql;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;

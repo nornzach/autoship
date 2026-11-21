@@ -1,5 +1,0 @@
-{
-  "name": "autoship-pi-runtime",
-  "private": true,
-  "dependencies": { "@mariozechner/pi-coding-agent": "0.73.1" }
-}

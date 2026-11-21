@@ -1,0 +1,123 @@
+import { access, appendFile, mkdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { DiffStat, Item, Project } from '../../../packages/contracts/src/index.js';
+import { config } from './config.js';
+import { githubToken } from './github.js';
+import { output, run } from './process.js';
+import { getSetting } from './store.js';
+
+const exists = (target: string) => access(target).then(() => true, () => false);
+
+function remoteUrl(project: Project) {
+  if (project.repo) return `https://github.com/${project.repo}.git`;
+  if (project.localPath) return path.resolve(project.localPath);
+  throw new Error('项目没有配置仓库地址或本地路径');
+}
+
+async function authArgs(project: Project) {
+  if (!project.repo) return [];
+  const token = await githubToken();
+  if (!token) return [];
+  const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
+  return ['-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
+}
+
+export async function git(cwd: string, args: string[], extra: string[] = [], timeoutMs = 10 * 60_000) {
+  return output('git', ['-c', 'safe.directory=*', ...extra, ...args], { cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+}
+
+export const mirrorDir = (project: Project) => path.join(config.reposDir, project.id);
+export const runDir = (runId: string) => path.join(config.runsDir, runId);
+export const workspaceDir = (runId: string) => path.join(runDir(runId), 'repo');
+
+export async function refreshMirror(project: Project) {
+  const dir = mirrorDir(project);
+  const auth = await authArgs(project);
+  if (!await exists(dir)) {
+    await mkdir(config.reposDir, { recursive: true });
+    await git(config.reposDir, ['clone', '--bare', remoteUrl(project), dir], auth);
+  }
+  await git(dir, ['fetch', '--prune', remoteUrl(project), '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'], auth);
+  return dir;
+}
+
+export function branchFor(runId: string, item: Item) {
+  const prefix = item.kind === 'pull_request' ? 'pr' : item.number ? 'issue' : 'task';
+  return `autoship/${prefix}${item.number ? `-${item.number}` : ''}-${runId.slice(0, 8)}`;
+}
+
+export async function prepareWorkspace(project: Project, runId: string, item: Item, pinnedSha: string | null) {
+  const dir = workspaceDir(runId);
+  const branch = branchFor(runId, item);
+  if (await exists(path.join(dir, '.git'))) {
+    return { dir, branch, baseSha: pinnedSha ?? await git(dir, ['rev-parse', 'HEAD']) };
+  }
+  const mirror = await refreshMirror(project);
+  await mkdir(runDir(runId), { recursive: true });
+  await git(runDir(runId), ['clone', '--no-checkout', mirror, dir]);
+  await git(dir, ['remote', 'set-url', 'origin', remoteUrl(project)]);
+  let baseSha = pinnedSha ?? await git(mirror, ['rev-parse', `refs/heads/${project.baseBranch}`]);
+  if (item.kind === 'pull_request' && item.number && !pinnedSha) {
+    await git(dir, ['fetch', 'origin', `+refs/pull/${item.number}/head:refs/remotes/origin/pr-${item.number}`], await authArgs(project));
+    baseSha = await git(dir, ['rev-parse', `refs/remotes/origin/pr-${item.number}`]);
+  }
+  await git(dir, ['checkout', '-q', '-b', branch, baseSha]);
+  const author = await getSetting('gitAuthor', { name: 'autoship', email: 'autoship@users.noreply.github.com' });
+  await git(dir, ['config', 'user.name', author.name]);
+  await git(dir, ['config', 'user.email', author.email]);
+  await appendFile(path.join(dir, '.git', 'info', 'exclude'), '\n.autoship/\n');
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  return { dir, branch, baseSha };
+}
+
+export async function discardChanges(dir: string, sha: string) {
+  await git(dir, ['reset', '-q', '--hard', sha]);
+  await git(dir, ['clean', '-fdq', '-e', '.autoship']);
+}
+
+export async function snapshot(dir: string) {
+  await git(dir, ['add', '-A']);
+  const head = await git(dir, ['rev-parse', 'HEAD']);
+  const commit = await git(dir, ['commit-tree', await git(dir, ['write-tree']), '-p', head, '-m', 'autoship snapshot']);
+  return { head, commit };
+}
+
+export async function restore(dir: string, saved: { head: string; commit: string }) {
+  await discardChanges(dir, saved.commit);
+  await git(dir, ['reset', '-q', '--soft', saved.head]);
+}
+
+export async function diff(dir: string, baseSha: string): Promise<{ stat: DiffStat; patch: string }> {
+  await git(dir, ['add', '-A']);
+  const numstat = await git(dir, ['diff', '--cached', '--numstat', baseSha]);
+  const files = numstat.split('\n').filter(Boolean).map(line => {
+    const [added, removed, ...rest] = line.split('\t');
+    return { path: rest.join('\t'), added: Number(added) || 0, removed: Number(removed) || 0 };
+  });
+  const patch = files.length ? await git(dir, ['diff', '--cached', baseSha]) : '';
+  return {
+    stat: { files, added: files.reduce((sum, file) => sum + file.added, 0), removed: files.reduce((sum, file) => sum + file.removed, 0) },
+    patch,
+  };
+}
+
+export async function commit(dir: string, message: string) {
+  await git(dir, ['add', '-A']);
+  const staged = await run('git', ['-c', 'safe.directory=*', 'diff', '--cached', '--quiet'], { cwd: dir });
+  if (staged.code === 1) await git(dir, ['commit', '-q', '-m', message]);
+  return git(dir, ['rev-parse', 'HEAD']);
+}
+
+export async function push(project: Project, dir: string, ref: string) {
+  await git(dir, ['push', 'origin', `HEAD:refs/heads/${ref}`], await authArgs(project));
+}
+
+export async function pushTag(project: Project, dir: string, tag: string, sha: string) {
+  const existing = await run('git', ['-c', 'safe.directory=*', 'rev-parse', '-q', '--verify', `refs/tags/${tag}`], { cwd: dir });
+  if (existing.code !== 0) await git(dir, ['tag', tag, sha]);
+  await git(dir, ['push', 'origin', `refs/tags/${tag}`], await authArgs(project));
+}
+
+export async function readText(file: string) {
+  return readFile(file, 'utf8').catch(() => null);
+}

@@ -1,3 +1,0 @@
-services:
-  web:
-    ports: !override ['${AUTOSHIP_BIND_ADDRESS:-127.0.0.1}:${AUTOSHIP_WEB_PORT:-4100}:8080']

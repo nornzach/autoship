@@ -1,103 +1,141 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createHashRouter, RouterProvider, Navigate, NavLink, Route, Routes, useNavigate, useParams, useMatch, Link } from 'react-router-dom';
-import { QueryClient, QueryClientProvider, useIsMutating, useMutation, useQuery } from '@tanstack/react-query';
-import type { Project } from '../../../packages/contracts/src/index.js';
-import { useSubmission } from './forms.js';
-import { Login, Account } from './auth.js';
-import type { Session } from './auth.js';
-import { Compose } from './compose.js';
-import { Tasks } from './tasks.js';
-import { ExecutionPanel } from './execution.js';
-import { Monitor } from './monitor.js';
-import { Projects } from './projects.js';
-import { ProjectWizard } from './project-wizard.js';
-import { Connections } from './connections.js';
-import { ProjectOnboarding } from './onboarding.js';
-import { ProfileEditor } from './profile-editor.js';
-import { Settings } from './settings.js';
-import type { SettingsLeaveGuard } from './use-configuration.js';
+import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { InboxEntry, Project } from '../../../packages/contracts/src/index.js';
 import { api, errorText } from './api.js';
-import { useProjectEvents } from './events.js';
-import { Icon, Mark } from './icons.js';
-import './style.css';
-import './setup.css';
-import './settings.css';
-import './polish.css';
+import { connectLive, disconnectLive } from './live.js';
+import { Inbox } from './pages/inbox.js';
+import { ProjectPage } from './pages/project.js';
+import { NewProject, Projects } from './pages/projects.js';
+import { RunPage } from './pages/run.js';
+import { SettingsPage } from './pages/settings.js';
+import { Modal } from './ui.js';
+import './styles.css';
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 3000 }, mutations: { retry: false } } });
+const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000, refetchOnWindowFocus: true } } });
 
-function Workspace({ token, projects, pending, error, refresh, leaveGuard }: { token: string; projects: Project[]; pending: boolean; error: unknown; refresh: () => void; leaveGuard: SettingsLeaveGuard }) {
-  const { projectId = '' } = useParams();
-  if (pending) return <div className="empty-state" role="status">正在读取项目…</div>;
-  if (!projects.some(project => project.id === projectId)) return <div className="empty-state"><h1>无法打开此项目</h1><p>{error ? errorText(error) : '项目不存在或无权访问'}</p><code>{projectId}</code><div className="form-actions"><button className="quiet" onClick={refresh}>重新读取项目</button><Link className="primary" to="/projects">返回项目管理</Link></div></div>;
-  return <Routes>
-    <Route path="tasks/:runId?" element={<Tasks key={projectId} token={token} projectId={projectId} />} />
-    <Route path="new" element={<Tasks key={projectId} token={token} projectId={projectId} />} />
-    <Route path="monitor" element={<div className="standalone-page"><Monitor token={token} projectId={projectId} /></div>} />
-    <Route path="settings/*" element={<Settings key={projectId} token={token} projectId={projectId} projectName={projects.find(project => project.id === projectId)!.name} leaveGuard={leaveGuard}
-      overview={<ProjectOnboarding key={`ready-${projectId}`} token={token} projectId={projectId} />}
-      execution={<ExecutionPanel key={projectId} token={token} projectId={projectId} />}
-      repository={<ProfileEditor key={`profile-${projectId}`} token={token} projectId={projectId} />} />} />
-    <Route path="*" element={<Navigate to={`/projects/${projectId}/tasks`} replace />} />
-  </Routes>;
+function Auth({ initialized, done }: { initialized: boolean; done: () => void }) {
+  const [password, setPassword] = useState(''), [confirm, setConfirm] = useState(''), [error, setError] = useState('');
+  const submit = useMutation({
+    mutationFn: () => api(initialized ? '/auth/login' : '/auth/setup', { body: { password } }),
+    onSuccess: done,
+    onError: failure => setError(errorText(failure)),
+  });
+  const onSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!initialized && password !== confirm) { setError('两次输入的密码不一致'); return; }
+    submit.mutate();
+  };
+  return <div className="auth"><form className="card" onSubmit={onSubmit}>
+    <div className="brand" style={{ padding: 0 }}><Mark />autoship</div>
+    <div><h1>{initialized ? '登录' : '设置访问密码'}</h1><p className="subtle" style={{ marginTop: 4 }}>{initialized ? '输入访问密码。' : '第一次使用：设置一个访问密码（至少 8 位）。'}</p></div>
+    <input type="password" autoFocus placeholder="密码" value={password} onChange={event => setPassword(event.target.value)} />
+    {!initialized && <input type="password" placeholder="再输入一次" value={confirm} onChange={event => setConfirm(event.target.value)} />}
+    {error && <p className="error-text">{error}</p>}
+    <button className="primary" disabled={submit.isPending || password.length < (initialized ? 1 : 8)}>{initialized ? '登录' : '开始使用'}</button>
+  </form></div>;
 }
 
-function Dashboard({ session, signedOut }: { session: Session; signedOut: (message: string) => void }) {
-  const { token } = session, submission = useSubmission(token), navigate = useNavigate();
-  const settingsLeaveGuard = useRef<(() => boolean) | null>(null);
-  const projectMatch = useMatch('/projects/:projectId/*');
-  const query = useQuery({ queryKey: ['projects'], queryFn: () => api<{ projects: Project[] }>(token, '/projects') });
-  const projects = query.data?.projects ?? [];
-  const projectId = projectMatch?.params.projectId ?? '';
-  const project = projects.find(item => item.id === projectId);
-  const stream = useProjectEvents(token, project?.id ?? '');
-  const creating = useIsMutating({ mutationKey: ['project-create'] }) > 0;
-  const savingConfiguration = useIsMutating({ mutationKey: ['configuration-write'] }) > 0;
-  const logout = useMutation({ mutationFn: () => api(token, '/auth/logout', { method: 'POST' }), onSuccess: () => signedOut('已退出登录') });
-  const busy = submission.isPending || creating || logout.isPending || savingConfiguration;
-  const guard = (event: React.MouseEvent) => { if (busy) event.preventDefault(); };
-  const exit = () => { if (!submission.isSubmitting() && !creating && !logout.isPending && settingsLeaveGuard.current?.() !== false) logout.mutate(); };
-  return <div className="shell">
-    <aside className="app-rail"><Link className="brand-symbol" to="/projects" onClick={guard} title="autoship 项目管理" aria-label="autoship 项目管理"><Mark /></Link>
-      <nav className="global-navigation" aria-label="全局导航">
-        <NavLink to="/projects" onClick={guard} title="项目管理"><Icon name="projects" /><span>项目</span></NavLink>
-        <NavLink to="/connections" onClick={guard} title="连接管理"><Icon name="connections" /><span>连接</span></NavLink>
-        <NavLink to="/settings" onClick={guard} title="全局设置"><Icon name="settings" /><span>设置</span></NavLink>
-        <NavLink to="/account" onClick={guard} title="账号"><Icon name="account" /><span>账号</span></NavLink>
-      </nav>
-      {project && <nav className="project-navigation" aria-label="项目导航"><NavLink to={`/projects/${projectId}/tasks`} onClick={guard} title="任务工作区"><Icon name="tasks" /><span>任务</span></NavLink><NavLink to={`/projects/${projectId}/monitor`} onClick={guard} title="运行监控"><Icon name="activity" /><span>监控</span></NavLink><NavLink to={`/projects/${projectId}/settings`} onClick={guard} title="项目设置"><Icon name="settings" /><span>设置</span></NavLink></nav>}
-      <button className="rail-logout" title="退出登录" aria-label="退出登录" disabled={busy} onClick={exit}><Icon name="logout" size={18} /></button>
-    </aside>
-    <div className="workspace-shell"><header className="workspace-top"><div className="workspace-brand"><strong>autoship</strong><span className="header-divider">/</span>
-      <label className="sr-only" htmlFor="project">切换项目</label><select id="project" value={project?.id ?? ''} disabled={busy || query.isPending} onChange={event => navigate(event.target.value ? `/projects/${event.target.value}/tasks` : '/projects')}><option value="">项目管理</option>{projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
-    </div><div className="workspace-top-right">{project && <span className={`connection ${stream}`} role="status"><i />{{ live: '实时连接', connecting: '连接中', reconnecting: '重连中', unauthorized: '会话已失效' }[stream]}</span>}<Link className="account-link" to="/account" onClick={guard} title={`账号：${session.user.username}`}><Icon name="account" size={15} /><span>{session.user.username}</span></Link></div></header>
-      {logout.error && <div className="inline-error" role="alert">退出未确认 · {errorText(logout.error)} <button className="text-button" onClick={exit}>重试服务端退出</button></div>}
-      <Routes>
-        <Route path="/projects" element={<div className="standalone-page"><Projects projects={projects} pending={query.isPending} fetching={query.isFetching} error={query.error} refresh={() => void query.refetch()} /></div>} />
-        <Route path="/projects/new" element={<div className="standalone-page"><ProjectWizard token={token} /></div>} />
-        <Route path="/connections" element={<div className="standalone-page"><Connections token={token} /></div>} />
-        <Route path="/settings/*" element={<Settings key="global" token={token} leaveGuard={settingsLeaveGuard} />} />
-        <Route path="/account" element={<div className="standalone-page"><Account token={token} user={session.user} expiresAt={session.expiresAt} signedOut={signedOut} logout={exit} loggingOut={busy} /></div>} />
-        <Route path="/projects/:projectId/*" element={<Workspace token={token} projects={projects} pending={query.isPending} error={query.error} refresh={() => void query.refetch()} leaveGuard={settingsLeaveGuard} />} />
-        <Route path="/" element={<Navigate to="/projects" replace />} />
-        <Route path="*" element={<div className="empty-state"><h1>页面不存在</h1><Link to="/projects">返回项目管理</Link></div>} />
-      </Routes>
+export const Mark = () => <span className="brand-mark"><svg width="14" height="14" viewBox="0 0 32 32"><path d="M7 21l9-12 9 12" stroke="white" strokeWidth="4" fill="none" strokeLinecap="round" strokeLinejoin="round" /></svg></span>;
+
+function Composer({ onClose }: { onClose: () => void }) {
+  const projects = useQuery({ queryKey: ['projects'], queryFn: () => api<Project[]>('/projects') }).data ?? [];
+  const [projectId, setProjectId] = useState(() => localStorage.getItem('autoship:last-project') ?? '');
+  const [text, setText] = useState('');
+  const navigate = useNavigate(), queryClient = useQueryClient();
+  const selected = projects.find(project => project.id === projectId) ?? projects[0];
+  const send = useMutation({
+    mutationFn: () => api<{ runId: string }>('/items', { body: { projectId: selected!.id, text } }),
+    onSuccess: ({ runId }) => {
+      localStorage.setItem('autoship:last-project', selected!.id);
+      void queryClient.invalidateQueries({ queryKey: ['inbox'] });
+      onClose();
+      navigate(`/runs/${runId}`);
+    },
+  });
+  if (!projects.length) return <Modal title="发一条消息" onClose={onClose}><p className="subtle">先添加一个项目。</p></Modal>;
+  return <Modal title="发一条消息" onClose={onClose} footer={<>
+    <span className="faint small-text grow">⌘ Enter 发送</span>
+    <button onClick={onClose}>取消</button>
+    <button className="primary" disabled={!text.trim() || send.isPending} onClick={() => send.mutate()}>发送</button>
+  </>}>
+    <div className="stack">
+      <select value={selected?.id} onChange={event => setProjectId(event.target.value)}>
+        {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <textarea autoFocus rows={6} placeholder="想让它做什么？比如：给设置页加暗色模式；或者：看看 #42 是不是已经修好了" value={text}
+        onChange={event => setText(event.target.value)}
+        onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim()) send.mutate(); }} />
+      {send.error && <p className="error-text">{errorText(send.error)}</p>}
     </div>
-    <Compose submission={submission} projectIds={projects.map(item => item.id)} />
+  </Modal>;
+}
+
+function Sidebar({ open, compose, close }: { open: boolean; compose: () => void; close: () => void }) {
+  const projects = useQuery({ queryKey: ['projects'], queryFn: () => api<Project[]>('/projects') }).data ?? [];
+  const inbox = useQuery({ queryKey: ['inbox', 'all'], queryFn: () => api<InboxEntry[]>('/inbox') }).data ?? [];
+  const waiting = inbox.filter(entry => entry.run.status === 'waiting' || entry.run.status === 'failed').length;
+  const active = (projectId: string) => inbox.filter(entry => entry.run.projectId === projectId && ['queued', 'running'].includes(entry.run.status)).length;
+  const logout = useMutation({ mutationFn: () => api('/auth/logout', { body: {} }), onSuccess: () => window.dispatchEvent(new Event('autoship:unauthorized')) });
+  return <aside className={`sidebar ${open ? 'open' : ''}`} onClick={event => { if ((event.target as HTMLElement).closest('a')) close(); }}>
+    <div className="brand"><Mark />autoship</div>
+    <button className="compose-button" onClick={compose}>＋ 发消息<kbd>⌘K</kbd></button>
+    <NavLink className="nav-link" to="/" end>收件箱{waiting > 0 && <span className="count">{waiting}</span>}</NavLink>
+    <div className="nav-label">项目</div>
+    {projects.map(project => <NavLink key={project.id} className="nav-link" to={`/projects/${project.id}`}>
+      <span className="ellipsis">{project.name}</span>{project.paused ? <span className="muted">已暂停</span> : active(project.id) > 0 && <span className="muted">{active(project.id)} 进行中</span>}
+    </NavLink>)}
+    <NavLink className="nav-link" to="/projects/new"><span className="faint">＋ 添加项目</span></NavLink>
+    <div className="sidebar-foot">
+      <NavLink className="nav-link" to="/settings">设置</NavLink>
+      <button className="ghost" style={{ justifyContent: 'flex-start' }} onClick={() => logout.mutate()}>退出</button>
+    </div>
+  </aside>;
+}
+
+function Shell() {
+  const [composing, setComposing] = useState(false), [menu, setMenu] = useState(false);
+  const location = useLocation();
+  useEffect(() => setMenu(false), [location.pathname]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'k' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); setComposing(true); } };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  return <div className="app">
+    <Sidebar open={menu} compose={() => setComposing(true)} close={() => setMenu(false)} />
+    <main className="main">
+      <div className="mobile-bar"><button className="ghost icon" onClick={() => setMenu(!menu)} aria-label="菜单">☰</button><Mark /><strong className="grow">autoship</strong><button className="small" onClick={() => setComposing(true)}>＋ 消息</button></div>
+      <Routes>
+        <Route path="/" element={<Inbox compose={() => setComposing(true)} />} />
+        <Route path="/runs/:runId" element={<RunPage />} />
+        <Route path="/projects" element={<Projects />} />
+        <Route path="/projects/new" element={<NewProject />} />
+        <Route path="/projects/:projectId/:tab?" element={<ProjectPage />} />
+        <Route path="/settings/:tab?" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </main>
+    {composing && <Composer onClose={() => setComposing(false)} />}
   </div>;
 }
+
 function App() {
-  const [session, setSession] = useState<Session | null>(null), [message, setMessage] = useState('');
-  const signedOut = (reason: string) => { setSession(null); setMessage(reason); queryClient.clear(); };
+  const state = useQuery({ queryKey: ['auth'], queryFn: () => api<{ initialized: boolean; authenticated: boolean }>('/auth/state') });
   useEffect(() => {
-    if (!session) return;
-    const expired = (event: Event) => { if ((event as CustomEvent<string>).detail === session.token) signedOut('会话已失效 · 请重新登录'); };
-    window.addEventListener('autoship:session-expired', expired);
-    return () => window.removeEventListener('autoship:session-expired', expired);
-  }, [session]);
-  return <QueryClientProvider client={queryClient}>{session ? <Dashboard session={session} signedOut={signedOut} /> : <Login message={message} connect={value => { queryClient.clear(); setMessage(''); setSession(value); }} />}</QueryClientProvider>;
+    const onUnauthorized = () => { disconnectLive(); client.removeQueries({ predicate: query => query.queryKey[0] !== 'auth' }); void state.refetch(); };
+    window.addEventListener('autoship:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('autoship:unauthorized', onUnauthorized);
+  }, [state]);
+  useEffect(() => { if (state.data?.authenticated) connectLive(client); }, [state.data?.authenticated]);
+  if (state.isPending) return null;
+  if (state.error) return <div className="auth"><p className="error-text">连不上 autoship 服务：{errorText(state.error)}</p></div>;
+  if (!state.data.authenticated) return <Auth initialized={state.data.initialized} done={() => void state.refetch()} />;
+  return <Shell />;
 }
-// The data-router variant preserves hash URLs and supports blocking SPA navigation with dirty drafts.
-const router = createHashRouter([{ path: '*', element: <App /> }]);
-createRoot(document.getElementById('root')!).render(<React.StrictMode><RouterProvider router={router} /></React.StrictMode>);
+
+createRoot(document.getElementById('root')!).render(<StrictMode>
+  <QueryClientProvider client={client}><BrowserRouter><App /></BrowserRouter></QueryClientProvider>
+</StrictMode>);

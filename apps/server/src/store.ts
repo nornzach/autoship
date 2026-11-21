@@ -1,0 +1,408 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  Action, ActionKind, Autonomy, Channel, ChannelKind, Comment, Decision, InboxEntry, Item, Memory, NotifyEvent, Policy, Project, ProjectDraft,
+  ProjectSettings, Provider, Protocol, Run, RunStatus, Session, Usage,
+} from '../../../packages/contracts/src/index.js';
+import { channelKinds } from '../../../packages/contracts/src/index.js';
+import { exec, iso, json, row, rows, tx } from './db.js';
+import type { Row } from './db.js';
+import { seal, unseal } from './secrets.js';
+
+export const emptyUsage = (): Usage => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 });
+export const addUsage = (a: Usage, b: Usage): Usage => ({
+  inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
+  cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens, costUsd: Math.round((a.costUsd + b.costUsd) * 1e6) / 1e6,
+});
+
+export const defaultPolicy = (): Policy => ({
+  levels: { code: 'auto', reply: 'auto', label: 'auto', close: 'ask', pr: 'auto', merge: 'off', release: 'off' },
+  codeTrustedOnly: true,
+  askBeforeReplyingStrangers: false,
+});
+
+export const defaultSettings = (): ProjectSettings => ({
+  execution: 'docker',
+  verifyExecution: 'docker',
+  image: 'autoship/workbench:latest',
+  coding: {
+    default: 'pi',
+    agents: {
+      pi: { enabled: true, model: { providerId: null, model: '' } },
+      'claude-code': { enabled: false, model: { providerId: null, model: '' } },
+    },
+  },
+  triage: { agent: 'pi', model: { providerId: null, model: '' } },
+  flow: [],
+  language: '中文',
+  watch: { issues: true, pulls: true, labels: [], since: 'connected' },
+  mergeMethod: 'squash',
+  tagPrefix: 'autoship-',
+});
+
+export async function getSetting<T>(name: string, fallback: T): Promise<T> {
+  const found = await row('SELECT value FROM settings WHERE name = ?', [name]);
+  return found ? found.value as T : fallback;
+}
+
+export async function setSetting(name: string, value: unknown) {
+  await exec('INSERT INTO settings (name, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)', [name, json(value)]);
+}
+
+const toProvider = (r: Row): Provider => ({
+  id: r.id, name: r.name, protocol: r.protocol, baseUrl: r.base_url, models: r.models, hasKey: Boolean(r.api_key), createdAt: iso(r.created_at)!,
+});
+
+export async function listProviders() {
+  return (await rows('SELECT * FROM providers ORDER BY created_at')).map(toProvider);
+}
+
+export async function getProvider(id: string) {
+  const found = await row('SELECT * FROM providers WHERE id = ?', [id]);
+  if (!found) return null;
+  return { ...toProvider(found), apiKey: found.api_key ? unseal(found.api_key) : '' };
+}
+
+export interface ProviderInput { name: string; protocol: Protocol; baseUrl: string; models: string[]; apiKey?: string }
+
+export async function saveProvider(id: string | null, input: ProviderInput) {
+  const baseUrl = input.baseUrl.trim().replace(/\/+$/, '');
+  const models = [...new Set(input.models.map(model => model.trim()).filter(Boolean))];
+  if (id) {
+    await exec('UPDATE providers SET name = ?, protocol = ?, base_url = ?, models = ? WHERE id = ?', [input.name, input.protocol, baseUrl, json(models), id]);
+    if (input.apiKey) await exec('UPDATE providers SET api_key = ? WHERE id = ?', [seal(input.apiKey), id]);
+    return id;
+  }
+  const created = randomUUID();
+  await exec('INSERT INTO providers (id, name, protocol, base_url, api_key, models) VALUES (?, ?, ?, ?, ?, ?)',
+    [created, input.name, input.protocol, baseUrl, input.apiKey ? seal(input.apiKey) : null, json(models)]);
+  return created;
+}
+
+export async function deleteProvider(id: string) {
+  await exec('DELETE FROM providers WHERE id = ?', [id]);
+}
+
+const toProject = (r: Row): Project => ({
+  id: r.id, name: r.name, repo: r.repo, localPath: r.local_path, baseBranch: r.base_branch, brief: r.brief, rules: r.rules,
+  policy: { ...defaultPolicy(), ...r.policy, levels: { ...defaultPolicy().levels, ...r.policy?.levels } },
+  settings: { ...defaultSettings(), ...r.settings }, paused: Boolean(r.paused), createdAt: iso(r.created_at)!,
+});
+
+export async function listProjects() {
+  return (await rows('SELECT * FROM projects ORDER BY created_at')).map(toProject);
+}
+
+export async function getProject(id: string) {
+  const found = await row('SELECT * FROM projects WHERE id = ?', [id]);
+  return found ? toProject(found) : null;
+}
+
+export async function createProject(draft: ProjectDraft, settings: Partial<ProjectSettings>) {
+  const id = randomUUID();
+  await exec(`INSERT INTO projects (id, name, repo, local_path, base_branch, brief, rules, policy, settings)
+    VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)`, [id, draft.name, draft.repo, draft.localPath, draft.baseBranch, draft.brief,
+    json(defaultPolicy()), json({ ...defaultSettings(), ...settings })]);
+  return id;
+}
+
+export async function updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'repo' | 'localPath' | 'baseBranch' | 'brief' | 'rules' | 'policy' | 'settings' | 'paused'>>) {
+  const columns: Record<string, unknown> = {
+    name: patch.name, repo: patch.repo, local_path: patch.localPath, base_branch: patch.baseBranch, brief: patch.brief, rules: patch.rules,
+    policy: patch.policy && json(patch.policy), settings: patch.settings && json(patch.settings),
+    paused: patch.paused === undefined ? undefined : Number(patch.paused),
+  };
+  const entries = Object.entries(columns).filter(([, value]) => value !== undefined);
+  if (!entries.length) return;
+  await exec(`UPDATE projects SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`, [...entries.map(([, value]) => value), id]);
+}
+
+export async function deleteProject(id: string) {
+  await tx(async conn => {
+    const runIds = `SELECT id FROM runs WHERE project_id = ?`;
+    await conn.query(`DELETE FROM run_events WHERE run_id IN (${runIds})`, [id]);
+    await conn.query(`DELETE FROM actions WHERE run_id IN (${runIds})`, [id]);
+    await conn.query(`DELETE FROM sessions WHERE run_id IN (${runIds})`, [id]);
+    await conn.query(`DELETE FROM notifications WHERE run_id IN (${runIds})`, [id]);
+    for (const table of ['runs', 'items', 'memories', 'channels']) await conn.query(`DELETE FROM ${table} WHERE project_id = ?`, [id]);
+    await conn.query('DELETE FROM projects WHERE id = ?', [id]);
+  });
+}
+
+export const toItem = (r: Row): Item => ({
+  id: r.id, projectId: r.project_id, source: r.source, kind: r.kind, number: r.number, title: r.title, body: r.body,
+  author: r.author, trust: r.trust, url: r.url, state: r.state, thread: r.thread, notes: r.notes, createdAt: iso(r.created_at)!,
+});
+
+export async function getItem(id: string) {
+  const found = await row('SELECT * FROM items WHERE id = ?', [id]);
+  return found ? toItem(found) : null;
+}
+
+export async function createManualItem(projectId: string, text: string, author: string) {
+  const id = randomUUID();
+  const firstLine = text.trim().split('\n')[0]!.trim();
+  const title = firstLine.length > 120 ? `${firstLine.slice(0, 117)}…` : firstLine;
+  await exec(`INSERT INTO items (id, project_id, source, kind, title, body, author, trust, thread, notes)
+    VALUES (?, ?, 'manual', 'message', ?, ?, ?, 'owner', '[]', '[]')`, [id, projectId, title, text.trim(), author]);
+  return id;
+}
+
+export interface RemoteItem {
+  externalId: string; kind: 'issue' | 'pull_request'; number: number; title: string; body: string; author: string;
+  trust: Item['trust']; url: string; state: 'open' | 'closed'; thread: Comment[]; updatedAt: string;
+}
+
+export async function upsertRemoteItem(projectId: string, remote: RemoteItem) {
+  const existing = await row('SELECT id, thread FROM items WHERE project_id = ? AND source = ? AND external_id = ?', [projectId, 'github', remote.externalId]);
+  if (existing) {
+    await exec(`UPDATE items SET title = ?, body = ?, state = ?, thread = ?, remote_updated_at = ? WHERE id = ?`,
+      [remote.title, remote.body, remote.state, json(remote.thread), remote.updatedAt, existing.id]);
+    return { id: existing.id as string, created: false, previous: existing.thread as Comment[] };
+  }
+  const id = randomUUID();
+  await exec(`INSERT INTO items (id, project_id, source, kind, external_id, number, title, body, author, trust, url, state, thread, notes, remote_updated_at)
+    VALUES (?, ?, 'github', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)`, [id, projectId, remote.kind, remote.externalId, remote.number, remote.title,
+    remote.body, remote.author, remote.trust, remote.url, remote.state, json(remote.thread), remote.updatedAt]);
+  return { id, created: true, previous: [] };
+}
+
+export async function addNote(itemId: string, body: string) {
+  const item = await getItem(itemId);
+  if (!item) return;
+  const note: Comment = { id: randomUUID(), author: 'maintainer', trust: 'owner', body: body.trim(), at: new Date().toISOString() };
+  await exec('UPDATE items SET notes = ? WHERE id = ?', [json([...item.notes, note]), itemId]);
+}
+
+export async function setItemState(itemId: string, state: 'open' | 'closed') {
+  await exec('UPDATE items SET state = ? WHERE id = ?', [state, itemId]);
+}
+
+const runSelect = `SELECT r.*, p.name AS project_name FROM runs r JOIN projects p ON p.id = r.project_id`;
+
+export const toRun = (r: Row): Run => ({
+  id: r.id, projectId: r.project_id, projectName: r.project_name, itemId: r.item_id, replayOf: r.replay_of, phase: r.phase, status: r.status,
+  decision: r.decision, result: r.result, agent: r.agent, providerId: r.provider_id, model: r.model, execution: r.execution,
+  baseSha: r.base_sha, headSha: r.head_sha, branch: r.branch, round: r.round, verify: r.verify, steps: r.steps, stepQueue: r.step_queue, diff: r.diff,
+  waiting: r.waiting, error: r.error, usage: r.usage_stats, createdAt: iso(r.created_at)!, updatedAt: iso(r.updated_at)!, finishedAt: iso(r.finished_at),
+});
+
+export async function getRun(id: string) {
+  const found = await row(`${runSelect} WHERE r.id = ?`, [id]);
+  return found ? toRun(found) : null;
+}
+
+export interface RunSnapshot { project: Project; pinned: string[]; memories: string[] }
+
+async function snapshotOf(project: Project): Promise<RunSnapshot> {
+  const memories = await listMemories(project.id);
+  return {
+    project,
+    pinned: memories.filter(memory => memory.pinned).map(memory => memory.content),
+    memories: memories.filter(memory => !memory.pinned).map(memory => memory.content),
+  };
+}
+
+export async function getSnapshot(runId: string) {
+  const found = await row('SELECT snapshot FROM runs WHERE id = ?', [runId]);
+  return found?.snapshot as RunSnapshot;
+}
+
+export async function refreshSnapshot(runId: string, projectId: string) {
+  const project = await getProject(projectId);
+  if (!project) return;
+  await exec('UPDATE runs SET snapshot = ?, execution = ? WHERE id = ?', [json(await snapshotOf(project)), project.settings.execution, runId]);
+}
+
+export async function createRun(project: Project, itemId: string, options: { replayOf?: Run; decision?: Decision; agent?: string; providerId?: string | null; model?: string } = {}) {
+  const id = randomUUID();
+  const replay = options.replayOf;
+  await exec(`INSERT INTO runs (id, project_id, item_id, replay_of, phase, status, decision, agent, provider_id, model, execution, base_sha, usage_stats, snapshot)
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, [id, project.id, itemId, replay?.id ?? null, replay ? 'work' : 'triage',
+    options.decision ? json(options.decision) : null, options.agent ?? null, options.providerId ?? null, options.model ?? null,
+    project.settings.execution, replay?.baseSha ?? null, json(emptyUsage()), json(await snapshotOf(project))]);
+  return id;
+}
+
+type RunColumns = {
+  phase: Run['phase']; status: RunStatus; decision: Decision | null; result: Run['result']; agent: string | null; provider_id: string | null;
+  model: string | null; base_sha: string | null; head_sha: string | null; branch: string | null; round: number;
+  verify: Run['verify']; steps: Run['steps']; step_queue: Run['stepQueue']; diff: Run['diff']; waiting: Run['waiting']; error: string | null; usage_stats: Usage; finished_at: Date | null;
+  lease_owner: string | null; lease_until: Date | null;
+};
+const jsonColumns = new Set(['decision', 'result', 'verify', 'steps', 'step_queue', 'diff', 'waiting', 'usage_stats']);
+
+export async function patchRun(id: string, fields: Partial<RunColumns>) {
+  const entries = Object.entries(fields);
+  if (!entries.length) return;
+  await exec(`UPDATE runs SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`,
+    [...entries.map(([column, value]) => jsonColumns.has(column) && value !== null ? json(value) : value), id]);
+}
+
+const toAction = (r: Row): Action => ({
+  id: r.id, runId: r.run_id, position: r.position, kind: r.kind, status: r.status, level: r.level, payload: r.payload, result: r.result, error: r.error,
+});
+
+export async function listActions(runId: string) {
+  return (await rows('SELECT * FROM actions WHERE run_id = ? ORDER BY position', [runId])).map(toAction);
+}
+
+export async function getAction(id: string) {
+  const found = await row('SELECT * FROM actions WHERE id = ?', [id]);
+  return found ? toAction(found) : null;
+}
+
+export async function addActions(runId: string, list: { kind: ActionKind; level: Autonomy; requires?: ActionKind; payload: Record<string, unknown> }[]) {
+  const last = await row('SELECT COALESCE(MAX(position), -1) AS position FROM actions WHERE run_id = ?', [runId]);
+  let position = Number(last?.position ?? -1);
+  for (const action of list) {
+    await exec(`INSERT INTO actions (id, run_id, position, kind, status, level, requires_kind, payload) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      [randomUUID(), runId, ++position, action.kind, action.level, action.requires ?? null, json(action.payload)]);
+  }
+}
+
+export async function requiredKind(actionId: string) {
+  return (await row('SELECT requires_kind FROM actions WHERE id = ?', [actionId]))?.requires_kind as ActionKind | null;
+}
+
+export async function patchAction(id: string, fields: Partial<{ status: Action['status']; payload: Record<string, unknown>; result: Record<string, unknown>; error: string | null }>) {
+  const entries = Object.entries(fields);
+  await exec(`UPDATE actions SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`,
+    [...entries.map(([column, value]) => ['payload', 'result'].includes(column) ? json(value) : value), id]);
+}
+
+const toSession = (r: Row): Session => ({
+  id: r.id, role: r.role, agent: r.agent, model: r.model, execution: r.execution, status: r.status, error: r.error, usage: r.usage_stats,
+  startedAt: iso(r.started_at)!, finishedAt: iso(r.finished_at),
+});
+
+export async function listSessions(runId: string) {
+  return (await rows('SELECT * FROM sessions WHERE run_id = ? ORDER BY started_at', [runId])).map(toSession);
+}
+
+export async function startSession(runId: string, session: Pick<Session, 'role' | 'agent' | 'model' | 'execution'> & { providerId: string | null }) {
+  const id = randomUUID();
+  await exec(`INSERT INTO sessions (id, run_id, role, agent, provider_id, model, execution, status, usage_stats) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+    [id, runId, session.role, session.agent, session.providerId, session.model, session.execution, json(emptyUsage())]);
+  return id;
+}
+
+export async function verifiedCombos() {
+  return rows<{ agent: string; provider_id: string | null; model: string | null; execution: string }>(
+    `SELECT DISTINCT agent, provider_id, model, execution FROM sessions WHERE status = 'done'`);
+}
+
+export async function finishSession(id: string, status: Session['status'], usage: Usage, error: string | null, model: string | null) {
+  await exec('UPDATE sessions SET status = ?, usage_stats = ?, error = ?, model = COALESCE(?, model), finished_at = NOW(3) WHERE id = ?', [status, json(usage), error, model, id]);
+}
+
+const toMemory = (r: Row): Memory => ({
+  id: r.id, projectId: r.project_id, content: r.content, pinned: Boolean(r.pinned), sourceRunId: r.source_run_id, createdAt: iso(r.created_at)!,
+});
+
+export async function listMemories(projectId: string) {
+  return (await rows('SELECT * FROM memories WHERE project_id = ? ORDER BY created_at', [projectId])).map(toMemory);
+}
+
+export async function addMemory(projectId: string, content: string, sourceRunId: string | null, pinned = false) {
+  const text = content.trim();
+  if (!text) return;
+  const duplicate = await row('SELECT id FROM memories WHERE project_id = ? AND content = ?', [projectId, text]);
+  if (duplicate) {
+    if (pinned) await exec('UPDATE memories SET pinned = 1 WHERE id = ?', [duplicate.id]);
+    return;
+  }
+  await exec('INSERT INTO memories (id, project_id, content, pinned, source_run_id) VALUES (?, ?, ?, ?, ?)', [randomUUID(), projectId, text, Number(pinned), sourceRunId]);
+}
+
+export async function updateMemory(projectId: string, id: string, patch: { content?: string; pinned?: boolean }) {
+  if (patch.content !== undefined) await exec('UPDATE memories SET content = ? WHERE id = ? AND project_id = ?', [patch.content.trim(), id, projectId]);
+  if (patch.pinned !== undefined) await exec('UPDATE memories SET pinned = ? WHERE id = ? AND project_id = ?', [Number(patch.pinned), id, projectId]);
+}
+
+export async function deleteMemory(projectId: string, id: string) {
+  await exec('DELETE FROM memories WHERE id = ? AND project_id = ?', [id, projectId]);
+}
+
+const secretKeys = (kind: ChannelKind) => channelKinds[kind].fields.filter(field => field.secret).map(field => field.key);
+
+function toChannel(r: Row): Channel & { fullConfig: Record<string, string> } {
+  const config = JSON.parse(unseal(r.config)) as Record<string, string>;
+  const secret = secretKeys(r.kind);
+  return {
+    id: r.id, projectId: r.project_id, kind: r.kind, name: r.name, events: r.events, enabled: Boolean(r.enabled), createdAt: iso(r.created_at)!,
+    config: Object.fromEntries(Object.entries(config).filter(([key]) => !secret.includes(key))),
+    secrets: secret.filter(key => config[key]), fullConfig: config,
+  };
+}
+
+const publicChannel = ({ fullConfig: _, ...channel }: ReturnType<typeof toChannel>): Channel => channel;
+
+export async function listChannels(projectId: string) {
+  return (await rows('SELECT * FROM channels WHERE project_id = ? ORDER BY created_at', [projectId])).map(toChannel).map(publicChannel);
+}
+
+export async function channelTargets(projectId: string) {
+  return (await rows('SELECT * FROM channels WHERE project_id = ? AND enabled = 1 ORDER BY created_at', [projectId])).map(toChannel);
+}
+
+export async function getChannel(projectId: string, id: string) {
+  const found = await row('SELECT * FROM channels WHERE id = ? AND project_id = ?', [id, projectId]);
+  return found ? toChannel(found) : null;
+}
+
+export interface ChannelInput { kind: ChannelKind; name: string; config: Record<string, string>; events: NotifyEvent[]; enabled: boolean }
+
+export async function saveChannel(projectId: string, id: string | null, input: ChannelInput) {
+  const previous = id ? (await getChannel(projectId, id))?.fullConfig ?? {} : {};
+  const config = { ...previous, ...Object.fromEntries(Object.entries(input.config).filter(([key, value]) => value || !secretKeys(input.kind).includes(key))) };
+  if (id) {
+    await exec('UPDATE channels SET name = ?, config = ?, events = ?, enabled = ? WHERE id = ? AND project_id = ?',
+      [input.name, seal(JSON.stringify(config)), json(input.events), Number(input.enabled), id, projectId]);
+    return id;
+  }
+  const created = randomUUID();
+  await exec('INSERT INTO channels (id, project_id, kind, name, config, events, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [created, projectId, input.kind, input.name, seal(JSON.stringify(config)), json(input.events), Number(input.enabled)]);
+  return created;
+}
+
+export async function deleteChannel(projectId: string, id: string) {
+  await exec('DELETE FROM channels WHERE id = ? AND project_id = ?', [id, projectId]);
+}
+
+export async function claimNotification(runId: string, channelId: string, key: string) {
+  const result = await exec(`INSERT IGNORE INTO notifications (id, run_id, channel_id, dedupe_key, status) VALUES (?, ?, ?, ?, 'sending')`,
+    [randomUUID(), runId, channelId, key]);
+  return result.affectedRows === 1;
+}
+
+export async function finishNotification(runId: string, channelId: string, key: string, error: string | null) {
+  await exec('UPDATE notifications SET status = ?, error = ? WHERE run_id = ? AND channel_id = ? AND dedupe_key = ?',
+    [error ? 'failed' : 'sent', error, runId, channelId, key]);
+}
+
+export async function listInbox(filter: { projectId?: string; limit?: number } = {}): Promise<InboxEntry[]> {
+  const found = await rows(`${runSelect} JOIN (SELECT item_id, MAX(created_at) AS latest FROM runs WHERE replay_of IS NULL GROUP BY item_id) l
+    ON l.item_id = r.item_id AND l.latest = r.created_at WHERE r.replay_of IS NULL ${filter.projectId ? 'AND r.project_id = ?' : ''}
+    ORDER BY r.updated_at DESC LIMIT ?`, filter.projectId ? [filter.projectId, filter.limit ?? 200] : [filter.limit ?? 200]);
+  if (!found.length) return [];
+  const runs = found.map(toRun);
+  const items = await rows(`SELECT id, source, kind, number, title, author, url FROM items WHERE id IN (?)`, [runs.map(run => run.itemId)]);
+  const pending = await rows(`SELECT * FROM actions WHERE run_id IN (?) AND status = 'proposed'`, [runs.map(run => run.id)]);
+  return runs.map(run => ({
+    run,
+    item: items.find(item => item.id === run.itemId) as InboxEntry['item'],
+    pending: pending.filter(action => action.run_id === run.id).map(toAction)[0] ?? null,
+  }));
+}
+
+export async function lastPassedVerify(projectId: string) {
+  const found = await row(`SELECT verify FROM runs WHERE project_id = ? AND JSON_EXTRACT(verify, '$.passed') = true
+    AND JSON_LENGTH(verify, '$.commands') > 0 ORDER BY updated_at DESC LIMIT 1`, [projectId]);
+  return (found?.verify as Run['verify'])?.commands.map(command => command.command) ?? [];
+}
+
+export async function recentDecisions(projectId: string, excludeItemId: string) {
+  return rows<{ title: string; decision: Decision; number: number | null }>(`SELECT i.title, i.number, r.decision FROM runs r JOIN items i ON i.id = r.item_id
+    WHERE r.project_id = ? AND r.item_id <> ? AND r.decision IS NOT NULL AND r.replay_of IS NULL ORDER BY r.created_at DESC LIMIT 15`, [projectId, excludeItemId]);
+}

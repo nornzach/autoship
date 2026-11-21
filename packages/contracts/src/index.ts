@@ -1,95 +1,342 @@
-export type RunStatus = 'queued' | 'running' | 'waiting_model_capacity' | 'failed' | 'cancelled' | 'succeeded';
-export const stages = ['intake', 'pr_review', 'relations', 'planning', 'coding', 'verification', 'publishing', 'observing'] as const;
-export type Stage = typeof stages[number];
+export type Protocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages';
+export const protocols: Protocol[] = ['openai-chat', 'openai-responses', 'anthropic-messages'];
+
+export interface Provider {
+  id: string;
+  name: string;
+  protocol: Protocol;
+  baseUrl: string;
+  models: string[];
+  hasKey: boolean;
+  createdAt: string;
+}
+
+export type AgentId = 'pi' | 'claude-code';
+export type Execution = 'docker' | 'host';
+
+export interface AgentStatus {
+  id: AgentId;
+  name: string;
+  protocols: Protocol[];
+  host: { installed: boolean; version: string | null; path: string | null; managed: boolean };
+  image: { name: string; built: boolean };
+  verified: { providerId: string | null; model: string; execution: Execution }[];
+}
+
+export interface Job {
+  id: string;
+  title: string;
+  status: 'running' | 'done' | 'failed';
+  log: string;
+}
+
+export type ActionKind = 'code' | 'reply' | 'label' | 'close' | 'pr' | 'merge' | 'release';
+export const actionLabel: Record<ActionKind, string> = {
+  code: '开始编码', reply: '回复', label: '打标签', close: '关闭 issue', pr: '推分支 / 开 PR', merge: '合并 PR', release: '发布版本',
+};
+export type Autonomy = 'auto' | 'ask' | 'off';
+export interface Policy {
+  levels: Record<ActionKind, Autonomy>;
+  codeTrustedOnly: boolean;
+  askBeforeReplyingStrangers: boolean;
+}
+
+export interface ModelChoice {
+  providerId: string | null;
+  model: string;
+}
+
+export type StepPoint = 'after_triage' | 'after_verify' | 'after_deliver';
+export const stepPoints: StepPoint[] = ['after_triage', 'after_verify', 'after_deliver'];
+
+export interface FlowStep {
+  id: string;
+  name: string;
+  at: StepPoint;
+  instruction: string;
+  edit: boolean;
+  enabled: boolean;
+  agent: AgentId | null;
+  model: ModelChoice;
+}
+
+export interface StepResult {
+  stepId: string;
+  name: string;
+  at: StepPoint;
+  round: number;
+  verdict: 'pass' | 'fail';
+  summary: string;
+  issues: string[];
+  edited: boolean;
+  sessionId: string;
+  finishedAt: string;
+}
+
+export interface ProjectSettings {
+  execution: Execution;
+  verifyExecution: Execution;
+  image: string;
+  coding: { default: AgentId; agents: Record<AgentId, { enabled: boolean; model: ModelChoice }> };
+  triage: { agent: AgentId; model: ModelChoice };
+  flow: FlowStep[];
+  language: string;
+  watch: { issues: boolean; pulls: boolean; labels: string[]; since: 'connected' | 'all' };
+  mergeMethod: 'squash' | 'merge' | 'rebase';
+  tagPrefix: string;
+}
 
 export interface Project {
   id: string;
   name: string;
+  repo: string | null;
+  localPath: string | null;
+  baseBranch: string;
+  brief: string;
+  rules: string;
+  policy: Policy;
+  settings: ProjectSettings;
+  paused: boolean;
+  createdAt: string;
 }
 
-export interface SubmissionInput {
-  title: string;
+export interface ProjectDraft {
+  name: string;
+  repo: string | null;
+  localPath: string | null;
+  baseBranch: string;
+  brief: string;
+}
+
+export type Trust = 'owner' | 'collaborator' | 'other';
+export interface Comment {
+  id: string;
+  author: string;
+  trust: Trust;
   body: string;
+  at: string;
+  mine?: boolean;
 }
 
-export interface SubmissionReceipt {
-  submissionId: string;
-  unitId: string;
-  runId: string;
-  replayed: boolean;
-}
-
-export interface RunSummary {
+export interface Item {
   id: string;
   projectId: string;
-  unitId: string;
+  source: 'github' | 'manual';
+  kind: 'issue' | 'pull_request' | 'message';
+  number: number | null;
   title: string;
-  stage: Stage;
+  body: string;
+  author: string;
+  trust: Trust;
+  url: string | null;
+  state: 'open' | 'closed';
+  thread: Comment[];
+  notes: Comment[];
+  createdAt: string;
+}
+
+export type DecisionAction =
+  | 'implement' | 'reply' | 'label' | 'close' | 'duplicate' | 'merge_pr' | 'ignore' | 'ask_owner';
+export const decisionActions: DecisionAction[] =
+  ['implement', 'reply', 'label', 'close', 'duplicate', 'merge_pr', 'ignore', 'ask_owner'];
+export const decisionLabel: Record<DecisionAction, string> = {
+  implement: '动手做', reply: '回复', label: '打标签', close: '关闭', duplicate: '标记重复', merge_pr: '合并 PR', ignore: '忽略', ask_owner: '问你',
+};
+
+export interface Decision {
+  action: DecisionAction;
+  title: string;
+  reason: string;
+  worthIt: boolean;
+  risk: 'low' | 'medium' | 'high';
+  reply: string | null;
+  labels: string[];
+  duplicateOf: number | null;
+  plan: string | null;
+  verify: string[];
+  agent: AgentId | null;
+  question: string | null;
+  memory: string[];
+}
+
+export interface WorkResult {
+  summary: string;
+  commitMessage: string;
+  prTitle: string;
+  prBody: string;
+  reply: string;
+  verify: string[];
+  blocked: string | null;
+  memory: string[];
+}
+
+export type Phase = 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
+export type RunStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
+
+export interface Waiting {
+  kind: 'approval' | 'question' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed';
+  message: string;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+}
+
+export interface VerifyResult {
+  round: number;
+  passed: boolean;
+  commands: { command: string; exitCode: number | null; durationMs: number; tail: string }[];
+}
+
+export interface DiffStat {
+  files: { path: string; added: number; removed: number }[];
+  added: number;
+  removed: number;
+}
+
+export interface Run {
+  id: string;
+  projectId: string;
+  projectName: string;
+  itemId: string;
+  replayOf: string | null;
+  phase: Phase;
   status: RunStatus;
-  reason: string | null;
-  archivedAt?: string | null;
+  decision: Decision | null;
+  result: WorkResult | null;
+  agent: AgentId | null;
+  providerId: string | null;
+  model: string | null;
+  execution: Execution;
+  baseSha: string | null;
+  headSha: string | null;
+  branch: string | null;
+  round: number;
+  verify: VerifyResult | null;
+  steps: StepResult[];
+  stepQueue: { at: StepPoint; ids: string[] } | null;
+  diff: DiffStat | null;
+  waiting: Waiting | null;
+  error: string | null;
+  usage: Usage;
   createdAt: string;
   updatedAt: string;
+  finishedAt: string | null;
 }
 
-export interface WorkItemView {
+export interface Action {
   id: string;
-  stage: Stage;
-  status: RunStatus | 'succeeded';
-  generation: number;
-  attemptCount: number;
-  reason: string | null;
+  runId: string;
+  position: number;
+  kind: ActionKind;
+  status: 'pending' | 'proposed' | 'approved' | 'done' | 'failed' | 'skipped' | 'rejected';
+  level: Autonomy;
+  payload: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+  error: string | null;
 }
 
-export interface RunDetail extends RunSummary {
-  body: string;
-  workItems: WorkItemView[];
+export interface Session {
+  id: string;
+  role: 'triage' | 'work' | 'step';
+  agent: AgentId;
+  model: string | null;
+  execution: Execution;
+  status: 'running' | 'done' | 'failed' | 'interrupted';
+  error: string | null;
+  usage: Usage;
+  startedAt: string;
+  finishedAt: string | null;
 }
 
-export interface ProjectEvent {
+export type EventType =
+  | 'phase' | 'message' | 'thinking' | 'tool' | 'tool_result' | 'command' | 'file'
+  | 'action' | 'note' | 'error' | 'session';
+
+export interface RunEvent {
+  seq: number;
+  type: EventType;
+  sessionId: string | null;
+  at: string;
+  data: Record<string, unknown>;
+}
+
+export interface RunDetail {
+  run: Run;
+  item: Item;
+  actions: Action[];
+  sessions: Session[];
+  flow: FlowStep[];
+  brief: string;
+  replays: { id: string; agent: AgentId | null; model: string | null; status: RunStatus; passed: boolean | null }[];
+}
+
+export interface InboxEntry {
+  run: Run;
+  item: Pick<Item, 'id' | 'source' | 'kind' | 'number' | 'title' | 'author' | 'url'>;
+  pending: Action | null;
+}
+
+export interface Memory {
   id: string;
   projectId: string;
-  runId: string;
-  kind: 'agent.activity' | 'submission.accepted' | 'issue.redispatched' | 'intake.started' | 'intake.completed' | 'lease.expired' | 'run.cancelled' | 'run.replanned' | 'run.archived' | 'run.unarchived' | 'stage.started' | 'stage.completed' | 'stage.failed' | 'stage.waiting' | 'stage.requeued' | 'stage.repair_scheduled' | 'stage.replan_scheduled' | 'stage.progress' | 'delivery.notified' | 'delivery.notification_skipped' | 'delivery.merged' | 'delivery.review_posted' | 'delivery.review_skipped' | 'delivery.checkpointed' | 'delivery.authorization_revoked' | 'decision.requested' | 'decision.completed' | 'decision.unknown' | 'decision.reused' | 'route.switched';
-  data: { reason?: string; workItemId?: string; previousRunId?: string; nextRunId?: string; actorId?: string; stage?: Stage; routeId?: string; previousPlanVersion?: string; planVersion?: string; policyVersion?: string;
-    status?: RunStatus; failureCount?: number; attemptId?: string; generation?: number; recovery?: 'capacity' | 'poll' | 'decision';
-    decisionId?: string; modelCallId?: string; requestDigest?: string; responseDigest?: string | null; policy?: string; routeRevision?: number;
-    configurationDigest?: string; revisions?: Record<string, { source: 'system' | 'project'; revision: number }>;
-    repairCount?: number; replanCount?: number; targetStage?: Stage; followupKind?: string; mergeSha?: string; outcome?: string; attempt?: number; excerpt?: string; acceptanceDigest?: string; digest?: string;
-    pullNumber?: number; reviewId?: string; upgradeId?: string; interventionId?: string;
-    boundary?: import('./configuration.js').AuditBoundary; group?: number; node?: number; pass?: number; criterion?: string;
-    name?: string; model?: string; risk?: number; riskMax?: number; allowed?: boolean; reused?: boolean; inputDigest?: string;
-    execution?: Omit<import('./delivery.js').ExecutionEventView, 'id' | 'createdAt'> };
+  content: string;
+  pinned: boolean;
+  sourceRunId: string | null;
   createdAt: string;
 }
 
-export interface WorkMessage {
-  projectId: string;
-  workItemId: string;
-  generation: number;
-  dispatchSeq: number;
-  stage: Stage;
+export interface Settings {
+  github: { mode: 'gh' | 'token' | 'none'; hasToken: boolean; login: string | null };
+  maxConcurrentRuns: number;
+  gitAuthor: { name: string; email: string };
+  publicUrl: string;
+  defaultPublicUrl: string;
 }
 
-export interface RuntimeHealth {
-  status: 'ready' | 'degraded';
-  scope: 'intake';
-  checks: {
-    mysql: boolean;
-    schema: boolean;
-    redis: boolean;
-    scheduler: boolean;
-  };
+export type ChannelKind = 'feishu';
+
+export interface ChannelField {
+  key: string;
+  label: string;
+  type: 'url' | 'text';
+  secret: boolean;
+  placeholder: string;
+  hint?: string;
 }
 
-export const uuidSchema = { type: 'string', format: 'uuid' } as const;
-export const submissionSchema = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['title', 'body'],
-  properties: {
-    title: { type: 'string', minLength: 1, maxLength: 160, pattern: '\\S' },
-    body: { type: 'string', minLength: 1, maxLength: 16000, pattern: '\\S' },
+export const channelKinds: Record<ChannelKind, { label: string; fields: ChannelField[] }> = {
+  feishu: {
+    label: '飞书机器人',
+    fields: [{ key: 'webhook', label: 'Webhook 地址', type: 'url', secret: true, placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/…',
+      hint: '群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。不要开启签名校验。' }],
   },
-} as const;
+};
 
+export type NotifyEvent = 'waiting' | 'failed' | 'done' | 'ignored';
+export const notifyEvents: { id: NotifyEvent; label: string; initial: boolean }[] = [
+  { id: 'waiting', label: '需要你处理', initial: true },
+  { id: 'failed', label: '出错', initial: true },
+  { id: 'done', label: '完成', initial: true },
+  { id: 'ignored', label: '判断为忽略的条目', initial: false },
+];
+
+export interface Channel {
+  id: string;
+  projectId: string;
+  kind: ChannelKind;
+  name: string;
+  config: Record<string, string>;
+  secrets: string[];
+  events: NotifyEvent[];
+  enabled: boolean;
+  createdAt: string;
+}
+
+export type LiveEvent =
+  | { kind: 'event'; runId: string; event: RunEvent }
+  | { kind: 'delta'; runId: string; sessionId: string; text: string }
+  | { kind: 'run'; runId: string; projectId: string };

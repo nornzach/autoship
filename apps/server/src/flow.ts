@@ -1,0 +1,578 @@
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  Action, ActionKind, AgentId, Autonomy, Decision, FlowStep, Item, ModelChoice, Phase, Project, Run, StepPoint, StepResult, VerifyResult, WorkResult,
+} from '../../../packages/contracts/src/index.js';
+import { decisionActions } from '../../../packages/contracts/src/index.js';
+import { adapters } from './agents.js';
+import { writeBundle } from './bundle.js';
+import { record, touched } from './events.js';
+import * as git from './git.js';
+import * as github from './github.js';
+import { notifyRun } from './notify.js';
+import { tail } from './process.js';
+import { stepPrompt, stepSystem, taskMarkdown, triagePrompt, triageSystem, workPrompt, workSystem } from './prompts.js';
+import type { TaskContext } from './prompts.js';
+import { runCommand, runSession } from './runner.js';
+import type { SessionRequest } from './runner.js';
+import {
+  addActions, addMemory, addUsage, getItem, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun, recentDecisions, requiredKind,
+  setItemState,
+} from './store.js';
+import type { RunSnapshot } from './store.js';
+
+const minutes = (count: number) => count * 60_000;
+const controllers = new Map<string, AbortController>();
+
+export const activeRuns = () => [...controllers.keys()];
+export function stopRun(runId: string) {
+  controllers.get(runId)?.abort();
+}
+
+interface Context {
+  run: Run;
+  project: Project;
+  pinned: string[];
+  memories: string[];
+  item: Item;
+  signal: AbortSignal;
+}
+
+type Step = 'next' | 'stop';
+
+export async function processRun(runId: string) {
+  const controller = new AbortController();
+  controllers.set(runId, controller);
+  try {
+    for (;;) {
+      const run = await getRun(runId);
+      if (!run || run.status !== 'running' || controller.signal.aborted) return;
+      const snapshot: RunSnapshot = await getSnapshot(runId);
+      const item = await getItem(run.itemId);
+      if (!item) throw new Error('条目已被删除');
+      const context: Context = { run, project: snapshot.project, pinned: snapshot.pinned, memories: snapshot.memories, item, signal: controller.signal };
+      const step = await phases[run.phase](context);
+      touched(runId, run.projectId);
+      if (step === 'stop') return;
+    }
+  } catch (error) {
+    const run = await getRun(runId);
+    if (!run || controller.signal.aborted) return;
+    const message = error instanceof Error ? error.message : String(error);
+    await record(runId, 'error', { message });
+    await patchRun(runId, { status: 'failed', error: message, lease_owner: null, lease_until: null });
+    touched(runId, run.projectId);
+    void notifyRun(runId);
+  } finally {
+    controllers.delete(runId);
+  }
+}
+
+const phases: Record<Phase, (context: Context) => Promise<Step>> = { triage, work, verify, step: steps, deliver, done: finish };
+
+async function enter(context: Context, phase: Phase) {
+  if (context.run.phase !== phase) await patchRun(context.run.id, { phase });
+  await record(context.run.id, 'phase', { phase, round: context.run.round });
+}
+
+async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'], message: string): Promise<Step> {
+  await patchRun(context.run.id, { status: 'waiting', waiting: { kind, message }, lease_owner: null, lease_until: null });
+  await record(context.run.id, 'note', { kind: 'waiting', waiting: kind, message });
+  void notifyRun(context.run.id);
+  return 'stop';
+}
+
+async function env(project: Project): Promise<Record<string, string>> {
+  const token = project.repo ? await github.githubToken() : null;
+  return token ? { GH_TOKEN: token, GITHUB_TOKEN: token } : {};
+}
+
+async function workspace(context: Context) {
+  const prepared = await git.prepareWorkspace(context.project, context.run.id, context.item, context.run.baseSha);
+  if (context.run.baseSha !== prepared.baseSha || context.run.branch !== prepared.branch) {
+    await patchRun(context.run.id, { base_sha: prepared.baseSha, branch: prepared.branch });
+    context.run = { ...context.run, baseSha: prepared.baseSha, branch: prepared.branch };
+  }
+  return prepared.dir;
+}
+
+async function writeTask(context: Context, dir: string, stage: TaskContext['stage'], extra: Pick<TaskContext, 'actions' | 'feedback' | 'lastVerify'> = {}) {
+  const history = await recentDecisions(context.project.id, context.item.id);
+  const markdown = taskMarkdown({ project: context.project, pinned: context.pinned, memories: context.memories, item: context.item, history, stage, run: context.run, ...extra });
+  await mkdir(path.join(dir, '.autoship'), { recursive: true });
+  await writeFile(path.join(dir, '.autoship', 'task.md'), markdown);
+  const kept = path.join(git.runDir(context.run.id), 'instructions');
+  await mkdir(kept, { recursive: true });
+  await writeFile(path.join(kept, `${stage}${stage === 'work' ? `-${context.run.round}` : ''}.md`), markdown);
+}
+
+async function askForJson<T>(context: Context, session: Omit<SessionRequest, 'prompt'>, prompt: string, parse: (raw: Record<string, any>) => T | null,
+  afterEach: () => Promise<void>) {
+  for (const attempt of [prompt, `${prompt} Your previous answer was not a valid JSON object: reply with only the JSON object, using exactly the documented fields.`]) {
+    const outcome = await runSession({ ...session, prompt: attempt });
+    await addRunUsage(context, outcome.usage);
+    await afterEach();
+    if (context.signal.aborted) return { aborted: true as const };
+    if (!outcome.ok) throw new Error(outcome.error ?? '会话失败');
+    const raw = parseJson(outcome.lastMessage);
+    const parsed = raw && parse(raw);
+    if (parsed) return { aborted: false as const, value: parsed, sessionId: outcome.sessionId };
+  }
+  return { aborted: false as const, value: null, sessionId: null };
+}
+
+async function addRunUsage(context: Context, usage: Run['usage']) {
+  const total = addUsage(context.run.usage, usage);
+  context.run = { ...context.run, usage: total };
+  await patchRun(context.run.id, { usage_stats: total });
+}
+
+function parseJson(text: string | null): Record<string, any> | null {
+  if (!text) return null;
+  const start = text.indexOf('{'), end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+}
+
+const strings = (value: unknown) => Array.isArray(value) ? value.map(String).map(entry => entry.trim()).filter(Boolean) : [];
+const nullableText = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null;
+
+function toDecision(raw: Record<string, any>, item: Item): Decision | null {
+  const action = decisionActions.find(candidate => candidate === raw.action);
+  if (!action || action === 'merge_pr' && item.kind !== 'pull_request') return null;
+  return {
+    action,
+    title: nullableText(raw.title) ?? item.title,
+    reason: nullableText(raw.reason) ?? '',
+    worthIt: raw.worth_it !== false,
+    risk: ['low', 'medium', 'high'].includes(raw.risk) ? raw.risk : 'medium',
+    reply: nullableText(raw.reply),
+    labels: strings(raw.labels),
+    duplicateOf: Number.isInteger(raw.duplicate_of) ? raw.duplicate_of : null,
+    plan: nullableText(raw.plan),
+    verify: action === 'implement' ? strings(raw.verify) : [],
+    agent: (Object.keys(adapters) as AgentId[]).find(id => id === raw.agent) ?? null,
+    question: nullableText(raw.question),
+    memory: strings(raw.memory),
+  };
+}
+
+export function levelFor(kind: ActionKind, project: Project, item: Item, decision: Decision | null, replay: boolean): Autonomy {
+  if (replay) return 'off';
+  if (item.source === 'manual' && ['reply', 'label', 'close'].includes(kind)) return 'auto';
+  let level = project.policy.levels[kind];
+  if (level === 'auto' && decision?.risk === 'high' && !['reply', 'label'].includes(kind)) level = 'ask';
+  if (kind === 'code' && level === 'auto' && project.policy.codeTrustedOnly && item.trust === 'other') level = 'ask';
+  if (kind === 'reply' && level === 'auto' && project.policy.askBeforeReplyingStrangers && item.trust === 'other') level = 'ask';
+  return level;
+}
+
+async function plan(context: Context, decision: Decision, kinds: { kind: ActionKind; requires?: ActionKind; payload?: Record<string, unknown> }[]) {
+  await addActions(context.run.id, kinds.map(entry => ({
+    kind: entry.kind, requires: entry.requires, payload: entry.payload ?? {},
+    level: levelFor(entry.kind, context.project, context.item, decision, Boolean(context.run.replayOf)),
+  })));
+}
+
+async function triage(context: Context): Promise<Step> {
+  await enter(context, 'triage');
+  const dir = await workspace(context);
+  await writeTask(context, dir, 'triage', { lastVerify: await lastPassedVerify(context.project.id) });
+  const { triage: config } = context.project.settings;
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'triage', readOnly: true, agent: config.agent, choice: config.model, execution: context.project.settings.execution,
+    image: context.project.settings.image, workspace: dir, system: triageSystem(context.project, context.item), env: await env(context.project),
+    signal: context.signal, timeoutMs: minutes(30),
+  }, triagePrompt, raw => toDecision(raw, context.item), () => git.discardChanges(dir, context.run.baseSha!))
+    .catch((error: Error) => { throw new Error(`判断会话失败：${error.message}`); });
+  if (outcome.aborted) return 'stop';
+  const decision = outcome.value;
+  if (!decision) throw new Error('agent 没有给出有效的判断结果');
+  await patchRun(context.run.id, { decision });
+  await record(context.run.id, 'note', { kind: 'decision', decision });
+  for (const memory of decision.memory) await addMemory(context.project.id, memory, context.run.id);
+  context.run = { ...context.run, decision };
+  if (decision.action === 'ask_owner') return wait(context, 'question', decision.question ?? decision.reason);
+  if (decision.action === 'implement' && context.item.kind === 'pull_request') {
+    return wait(context, 'question', '这是一个 PR。自动修改别人的 PR 还不支持：你可以直接回复让我合并、评论或关闭。');
+  }
+  return after(context, 'after_triage');
+}
+
+async function planDecision(context: Context) {
+  const decision = context.run.decision!;
+  const reply = decision.reply ? [{ kind: 'reply' as const, payload: { text: decision.reply } }] : [];
+  const labels = decision.labels.length ? [{ kind: 'label' as const, payload: { labels: decision.labels } }] : [];
+  switch (decision.action) {
+    case 'implement':
+      return plan(context, decision, [{ kind: 'code', payload: { plan: decision.plan } }]);
+    case 'reply':
+    case 'label':
+      return plan(context, decision, [...labels, ...reply]);
+    case 'close':
+      return plan(context, decision, [...labels, ...reply, { kind: 'close', payload: { reason: 'not_planned' } }]);
+    case 'duplicate':
+      return plan(context, decision, [{ kind: 'label', payload: { labels: [...new Set([...decision.labels, 'duplicate'])] } }, ...reply,
+        { kind: 'close', payload: { reason: 'not_planned' } }]);
+    case 'merge_pr':
+      return plan(context, decision, [...labels, ...reply, { kind: 'merge', payload: { number: context.item.number } }]);
+  }
+}
+
+async function planDelivery(context: Context) {
+  const issue = context.item.source === 'github' && context.item.kind === 'issue';
+  await plan(context, context.run.decision!, [
+    { kind: 'pr' },
+    { kind: 'reply', payload: { text: context.run.result?.reply ?? '' } },
+    { kind: 'merge', requires: 'pr' },
+    { kind: 'release', requires: 'merge' },
+    ...(issue ? [{ kind: 'close' as const, requires: 'merge' as const, payload: { reason: 'completed' } }] : []),
+  ]);
+}
+
+function stepsAt(context: Context, at: StepPoint) {
+  if (context.run.replayOf) return [];
+  return context.project.settings.flow.filter(step => step.enabled && step.at === at && !(at === 'after_verify'
+    && context.run.steps.some(result => result.stepId === step.id && result.round === context.run.round && result.verdict === 'pass')));
+}
+
+async function after(context: Context, at: StepPoint): Promise<Step> {
+  const pending = stepsAt(context, at);
+  if (pending.length) {
+    await patchRun(context.run.id, { phase: 'step', step_queue: { at, ids: pending.map(step => step.id) } });
+    return 'next';
+  }
+  return proceed(context, at);
+}
+
+async function proceed(context: Context, at: StepPoint): Promise<Step> {
+  if (at === 'after_triage') await planDecision(context);
+  if (at === 'after_verify') await planDelivery(context);
+  await patchRun(context.run.id, { phase: at === 'after_deliver' ? 'done' : 'deliver', step_queue: null });
+  return 'next';
+}
+
+function toStepResult(raw: Record<string, any>) {
+  if (raw.verdict !== 'pass' && raw.verdict !== 'fail') return null;
+  return { verdict: raw.verdict as StepResult['verdict'], summary: nullableText(raw.summary) ?? '', issues: strings(raw.issues), memory: strings(raw.memory) };
+}
+
+async function steps(context: Context): Promise<Step> {
+  const queue = context.run.stepQueue;
+  if (!queue) throw new Error('节点队列丢失，请重试');
+  for (;;) {
+    const [id, ...rest] = queue.ids;
+    if (!id) return proceed(context, queue.at);
+    const step = context.project.settings.flow.find(entry => entry.id === id && entry.enabled);
+    if (!step) {
+      queue.ids = rest;
+      await patchRun(context.run.id, { step_queue: queue });
+      continue;
+    }
+    const result = await runStep(context, step);
+    if (!result) return 'stop';
+    const all = [...context.run.steps, result];
+    context.run = { ...context.run, steps: all };
+    await patchRun(context.run.id, { steps: all });
+    await record(context.run.id, 'note', { kind: 'step', ...result });
+    if (result.verdict === 'fail' && step.at === 'after_verify') {
+      await record(context.run.id, 'note', { kind: 'retry', message: `「${step.name}」没通过，把问题交给编码 agent 再改一轮` });
+      await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1, step_queue: null });
+      return 'next';
+    }
+    if (result.verdict === 'fail') {
+      const issues = result.issues.map(issue => `- ${issue}`).join('\n');
+      return wait(context, 'step_failed', `「${step.name}」没通过：${result.summary}${issues ? `\n\n${issues}` : ''}`);
+    }
+    queue.ids = rest;
+    await patchRun(context.run.id, { step_queue: queue });
+    if (result.edited) {
+      await record(context.run.id, 'note', { kind: 'retry', message: `「${step.name}」改了代码，重新验证` });
+      await patchRun(context.run.id, { phase: 'verify', step_queue: null });
+      return 'next';
+    }
+  }
+}
+
+async function runStep(context: Context, step: FlowStep): Promise<StepResult | null> {
+  await record(context.run.id, 'phase', { phase: 'step', step: step.name, at: step.at, round: context.run.round });
+  const dir = await workspace(context);
+  await writeTask(context, dir, step.at, step.at === 'after_deliver' ? { actions: await listActions(context.run.id) } : {});
+  const editable = step.edit && step.at === 'after_verify';
+  const saved = await git.snapshot(dir);
+  const settings = context.project.settings;
+  const agent = step.agent ?? settings.triage.agent;
+  const outcome = await askForJson(context, {
+    runId: context.run.id, role: 'step', label: step.name, readOnly: !editable, agent, choice: step.agent ? step.model : settings.triage.model,
+    execution: settings.execution, image: settings.image, workspace: dir, system: stepSystem(context.project, step, editable, context.run.baseSha),
+    env: await env(context.project), signal: context.signal, timeoutMs: minutes(45),
+  }, stepPrompt, toStepResult, async () => { if (!editable) await git.restore(dir, saved); })
+    .catch((error: Error) => { throw new Error(`「${step.name}」会话失败：${error.message}`); });
+  if (outcome.aborted) return null;
+  if (!outcome.value) throw new Error(`「${step.name}」没有给出有效的结论`);
+  for (const memory of outcome.value.memory) await addMemory(context.project.id, memory, context.run.id);
+  let edited = false;
+  if (editable) {
+    const patchFile = path.join(git.runDir(context.run.id), 'diff.patch');
+    const before = await git.readText(patchFile);
+    const { stat, patch } = await git.diff(dir, context.run.baseSha!);
+    if (patch !== before) {
+      edited = true;
+      await writeFile(patchFile, patch);
+      await patchRun(context.run.id, { diff: stat });
+      context.run = { ...context.run, diff: stat };
+      await record(context.run.id, 'note', { kind: 'diff', diff: stat, summary: `「${step.name}」修改了代码` });
+    }
+  }
+  return {
+    stepId: step.id, name: step.name, at: step.at, round: context.run.round, verdict: outcome.value.verdict, summary: outcome.value.summary,
+    issues: outcome.value.issues, edited, sessionId: outcome.sessionId!, finishedAt: new Date().toISOString(),
+  };
+}
+
+function codingChoice(context: Context): { agent: AgentId; choice: ModelChoice } {
+  const { run, project } = context;
+  if (run.agent && run.model !== null) return { agent: run.agent, choice: { providerId: run.providerId, model: run.model } };
+  const coding = project.settings.coding;
+  const suggested = run.decision?.agent && coding.agents[run.decision.agent]?.enabled ? run.decision.agent : null;
+  const agent = suggested ?? coding.default;
+  return { agent, choice: coding.agents[agent]?.model ?? { providerId: null, model: '' } };
+}
+
+function feedback(run: Run) {
+  const failed = run.steps.filter(step => step.round < run.round && step.verdict === 'fail');
+  const verifyRound = run.verify && !run.verify.passed && run.verify.round < run.round ? run.verify.round : 0;
+  const previous = Math.max(verifyRound, ...failed.map(step => step.round));
+  if (previous < 1) return null;
+  const failedSteps = failed.filter(step => step.round === previous)
+    .map(step => `「${step.name}」没通过：${step.summary}\n\n${step.issues.map(issue => `- ${issue}`).join('\n')}`);
+  const verifyFailure = run.verify && verifyRound === previous
+    ? run.verify.commands.filter(command => command.exitCode !== 0).map(command => `独立验证 \`${command.command}\` 退出码 ${command.exitCode ?? '超时'}：\n\n\`\`\`\n${command.tail}\n\`\`\``)
+    : [];
+  const problems = [...verifyFailure, ...failedSteps];
+  return problems.length ? `第 ${previous} 轮的改动还在工作区里，下面是它的问题：\n\n${problems.join('\n\n')}` : null;
+}
+
+async function work(context: Context): Promise<Step> {
+  const round = Math.max(context.run.round, 1);
+  context.run = { ...context.run, round };
+  await patchRun(context.run.id, { round, waiting: null });
+  await enter(context, 'work');
+  const dir = await workspace(context);
+  const settings = context.project.settings;
+  const problems = feedback(context.run);
+  await writeTask(context, dir, 'work', { feedback: problems });
+  const resultFile = path.join(dir, '.autoship', 'result.json');
+  await rm(resultFile, { force: true });
+  const { agent, choice } = codingChoice(context);
+  if (context.run.agent !== agent || context.run.model !== choice.model) {
+    await patchRun(context.run.id, { agent, provider_id: choice.providerId, model: choice.model });
+  }
+  const outcome = await runSession({
+    runId: context.run.id, role: 'work', readOnly: false, agent, choice, execution: settings.execution, image: settings.image, workspace: dir,
+    system: workSystem(context.project), prompt: workPrompt, env: await env(context.project), signal: context.signal, timeoutMs: minutes(90),
+  });
+  await addRunUsage(context, outcome.usage);
+  if (context.signal.aborted) return 'stop';
+  if (!outcome.ok) throw new Error(`编码会话失败：${outcome.error}`);
+  const raw = parseJson(await git.readText(resultFile)) ?? {};
+  const title = context.run.decision?.title ?? context.item.title;
+  const result: WorkResult = {
+    summary: nullableText(raw.summary) ?? title,
+    commitMessage: nullableText(raw.commit_message) ?? title,
+    prTitle: nullableText(raw.pr_title) ?? title,
+    prBody: nullableText(raw.pr_body) ?? nullableText(raw.summary) ?? '',
+    reply: nullableText(raw.reply) ?? nullableText(raw.summary) ?? '',
+    verify: strings(raw.verify),
+    blocked: nullableText(raw.blocked),
+    memory: strings(raw.memory),
+  };
+  const patchFile = path.join(git.runDir(context.run.id), 'diff.patch');
+  const previousPatch = await git.readText(patchFile);
+  const { stat, patch } = await git.diff(dir, context.run.baseSha!);
+  await writeFile(patchFile, patch);
+  await patchRun(context.run.id, { result, diff: stat });
+  context.run = { ...context.run, result, diff: stat };
+  await record(context.run.id, 'note', { kind: 'diff', diff: stat, summary: result.summary });
+  if (result.blocked) return wait(context, 'blocked', result.blocked);
+  if (!stat.files.length) return wait(context, 'no_changes', result.summary === title ? 'agent 结束了，但没有改动任何文件。' : `agent 没有改动任何文件：${result.summary}`);
+  if (problems && patch === previousPatch) {
+    return wait(context, 'stuck', `第 ${round} 轮 agent 没有做出新的改动，上一轮的问题还在。${result.summary === title ? '' : `\n\nagent 的说法：${result.summary}`}`);
+  }
+  await patchRun(context.run.id, { phase: 'verify' });
+  return 'next';
+}
+
+function verifyCommands(run: Run) {
+  const planned = run.decision?.verify ?? [];
+  if (run.replayOf) return planned;
+  return run.result?.verify.length ? run.result.verify : planned;
+}
+
+async function verify(context: Context): Promise<Step> {
+  await enter(context, 'verify');
+  const dir = git.workspaceDir(context.run.id);
+  const settings = context.project.settings;
+  const commands = verifyCommands(context.run);
+  const result: VerifyResult = { round: context.run.round, passed: true, commands: [] };
+  if (!commands.length) await record(context.run.id, 'note', { kind: 'verify_skipped', message: 'agent 判断这次改动不需要命令验证' });
+  const logs = path.join(git.runDir(context.run.id), 'verify');
+  await mkdir(logs, { recursive: true });
+  for (const [index, command] of commands.entries()) {
+    await record(context.run.id, 'command', { command, state: 'running', purpose: 'verify' });
+    const outcome = await runCommand({ command, execution: settings.verifyExecution, image: settings.image, workspace: dir, env: await env(context.project),
+      signal: context.signal, timeoutMs: minutes(30), onLine: () => undefined });
+    if (context.signal.aborted) return 'stop';
+    await writeFile(path.join(logs, `round-${context.run.round}-${index + 1}.log`), outcome.output);
+    const entry = { command, exitCode: outcome.exitCode, durationMs: outcome.durationMs, tail: tail(outcome.output, 6000) };
+    result.commands.push(entry);
+    await record(context.run.id, 'command', { ...entry, purpose: 'verify' });
+    if (outcome.exitCode !== 0) { result.passed = false; break; }
+  }
+  await patchRun(context.run.id, { verify: result });
+  context.run = { ...context.run, verify: result };
+  if (!result.passed) {
+    await record(context.run.id, 'note', { kind: 'retry', message: `验证没通过，把失败日志交给 agent 再改一轮（第 ${context.run.round + 1} 轮）` });
+    await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1 });
+    return 'next';
+  }
+  return after(context, 'after_verify');
+}
+
+function describe(action: Action, context: Context) {
+  const target = context.item.number ? `#${context.item.number}` : '';
+  switch (action.kind) {
+    case 'code': return `开始编码：${context.run.decision?.title ?? context.item.title}`;
+    case 'reply': return `回复 ${target}`.trim();
+    case 'label': return `给 ${target} 打标签：${(action.payload.labels as string[]).join(', ')}`;
+    case 'close': return `关闭 ${target}`;
+    case 'pr': return context.project.repo ? `推送分支 ${context.run.branch} 并开 PR` : `推送分支 ${context.run.branch} 到本地仓库`;
+    case 'merge': return context.project.repo ? `合并 PR ${action.payload.number ? `#${action.payload.number}` : ''}`.trim() : `合并到 ${context.project.baseBranch}`;
+    case 'release': return '发布版本';
+  }
+}
+
+async function deliver(context: Context): Promise<Step> {
+  await enter(context, 'deliver');
+  const actions = await listActions(context.run.id);
+  for (const action of actions) {
+    if (!['pending', 'approved'].includes(action.status)) continue;
+    const requires = await requiredKind(action.id);
+    if (requires && !actions.some(other => other.kind === requires && other.status === 'done')) {
+      await patchAction(action.id, { status: 'skipped' });
+      action.status = 'skipped';
+      continue;
+    }
+    if (action.status === 'pending' && action.level === 'off') {
+      await patchAction(action.id, { status: 'skipped' });
+      action.status = 'skipped';
+      await record(context.run.id, 'action', { kind: action.kind, status: 'skipped', summary: describe(action, context) });
+      continue;
+    }
+    if (action.status === 'pending' && action.level === 'ask') {
+      await patchAction(action.id, { status: 'proposed' });
+      await record(context.run.id, 'action', { kind: action.kind, status: 'proposed', summary: describe(action, context) });
+      return wait(context, 'approval', describe(action, context));
+    }
+    try {
+      const result = await execute(context, action, actions);
+      await patchAction(action.id, { status: 'done', result });
+      action.status = 'done';
+      action.result = result;
+      await record(context.run.id, 'action', { kind: action.kind, status: 'done', summary: describe(action, context), result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await patchAction(action.id, { status: 'failed', error: message });
+      await record(context.run.id, 'action', { kind: action.kind, status: 'failed', summary: describe(action, context), error: message });
+      throw new Error(`${describe(action, context)}失败：${message}`);
+    }
+    if (action.kind === 'code') {
+      await patchRun(context.run.id, { phase: 'work' });
+      return 'next';
+    }
+  }
+  const delivered = actions.some(action => action.kind !== 'code' && action.status === 'done');
+  return delivered ? after(context, 'after_deliver') : proceed(context, 'after_deliver');
+}
+
+async function execute(context: Context, action: Action, actions: Action[]): Promise<Record<string, unknown>> {
+  const { project, item, run } = context;
+  const remote = item.source === 'github' && item.number !== null && project.repo;
+  const dir = git.workspaceDir(run.id);
+  const prResult = actions.find(other => other.kind === 'pr' && other.status === 'done')?.result;
+  switch (action.kind) {
+    case 'code':
+      return {};
+    case 'reply': {
+      const links = prResult?.url ? `PR：${prResult.url}` : '';
+      const text = [String(action.payload.text ?? '').trim(), links].filter(Boolean).join('\n\n');
+      if (!text) return { skipped: true };
+      if (!remote) return { text };
+      return { text, ...await github.comment(project.repo!, item.number!, text, github.marker(run.id, 'reply')) };
+    }
+    case 'label':
+      if (remote) await github.addLabels(project.repo!, item.number!, action.payload.labels as string[]);
+      return { labels: action.payload.labels };
+    case 'close':
+      if (remote) await github.closeIssue(project.repo!, item.number!, action.payload.reason === 'completed' ? 'completed' : 'not_planned');
+      await setItemState(item.id, 'closed');
+      return {};
+    case 'pr': {
+      const result = run.result!;
+      const head = await git.commit(dir, result.commitMessage);
+      await patchRun(run.id, { head_sha: head });
+      await git.push(project, dir, run.branch!);
+      if (!project.repo) return { branch: run.branch, sha: head };
+      const refs = item.source === 'github' && item.number ? `\n\nRefs #${item.number}` : '';
+      const opened = await github.openPullRequest(project.repo, { branch: run.branch!, base: project.baseBranch, title: result.prTitle,
+        body: `${result.prBody}${refs}\n\n${github.marker(run.id, 'pr')}` });
+      return { ...opened, sha: head };
+    }
+    case 'merge': {
+      if (!project.repo) {
+        await git.push(project, dir, project.baseBranch);
+        return { sha: run.headSha };
+      }
+      const number = Number(action.payload.number ?? prResult?.number);
+      const pull = await github.pullRequest(project.repo, number);
+      if (pull.merged) return { number, sha: pull.mergeSha };
+      await waitForChecks(context, project.repo, pull.headSha);
+      return { number, ...await github.mergePullRequest(project.repo, number, project.settings.mergeMethod, pull.headSha) };
+    }
+    case 'release': {
+      const sha = String(actions.find(other => other.kind === 'merge' && other.status === 'done')?.result?.sha ?? run.headSha);
+      const tag = `${project.settings.tagPrefix}${prResult?.number ? `pr-${prResult.number}` : sha.slice(0, 7)}`;
+      if (!project.repo) {
+        await git.pushTag(project, dir, tag, sha);
+        return { tag };
+      }
+      return { tag, ...await github.createRelease(project.repo, tag, sha, run.result?.summary ?? '') };
+    }
+  }
+}
+
+async function waitForChecks(context: Context, repo: string, sha: string) {
+  const deadline = Date.now() + minutes(45);
+  let announced = false;
+  for (;;) {
+    const state = await github.checkState(repo, sha);
+    if (state === 'none' || state === 'success') return;
+    if (state === 'failure') throw new Error('CI 检查未通过');
+    if (!announced) { await record(context.run.id, 'note', { kind: 'ci', message: '等待 CI 检查完成' }); announced = true; }
+    if (Date.now() > deadline) throw new Error('等待 CI 超过 45 分钟');
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 15_000);
+      context.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('已停止')); }, { once: true });
+    });
+  }
+}
+
+async function finish(context: Context): Promise<Step> {
+  for (const memory of context.run.result?.memory ?? []) await addMemory(context.project.id, memory, context.run.id);
+  if (context.item.source === 'manual' && !context.run.replayOf) await setItemState(context.item.id, 'closed');
+  await patchRun(context.run.id, { status: 'done', waiting: null, error: null, finished_at: new Date(), lease_owner: null, lease_until: null });
+  await record(context.run.id, 'phase', { phase: 'done' });
+  void notifyRun(context.run.id);
+  await writeBundle(context.run.id).catch(error => record(context.run.id, 'note', { kind: 'bundle', message: `导出记录失败：${error.message}` }));
+  return 'stop';
+}

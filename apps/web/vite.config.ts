@@ -1,21 +1,10 @@
-import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
+
+const api = process.env.AUTOSHIP_API ?? 'http://127.0.0.1:4100';
 
 export default defineConfig({
   plugins: [react()],
-  resolve: { dedupe: ['react', 'react-dom'] },
-  server: {
-    port: 4100, strictPort: true,
-    proxy: { '/api': { target: process.env.API_PROXY ?? 'http://127.0.0.1:4101' }, '/healthz': { target: process.env.API_PROXY ?? 'http://127.0.0.1:4101' } },
-  },
-  build: {
-    outDir: '../../dist/web', emptyOutDir: true,
-    rollupOptions: { output: { manualChunks(id) {
-      if (!id.includes('node_modules')) return;
-      if (id.includes('react-router') || id.includes('@remix-run')) return 'vendor-router';
-      if (id.includes('@tanstack')) return 'vendor-query';
-      if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) return 'vendor-react';
-      return 'vendor';
-    } } },
-  },
+  server: { port: 5173, proxy: { '/api': { target: api, changeOrigin: false } } },
+  build: { outDir: '../../dist/web', emptyOutDir: true, chunkSizeWarningLimit: 800 },
 });

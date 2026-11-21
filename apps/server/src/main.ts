@@ -1,0 +1,40 @@
+import { access } from 'node:fs/promises';
+import path from 'node:path';
+import cookie from '@fastify/cookie';
+import staticFiles from '@fastify/static';
+import Fastify from 'fastify';
+import { registerApi } from './api.js';
+import { config } from './config.js';
+import { connect } from './db.js';
+import { activeRuns, stopRun } from './flow.js';
+import { registerGateway } from './gateway.js';
+import { loadKey } from './secrets.js';
+import { startWorker, stopWorker } from './worker.js';
+
+await loadKey();
+await connect();
+
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'warn' }, bodyLimit: 20 * 1024 * 1024 });
+await app.register(cookie);
+registerGateway(app);
+registerApi(app);
+
+const hasWeb = await access(path.join(config.webDist, 'index.html')).then(() => true, () => false);
+if (hasWeb) {
+  await app.register(staticFiles, { root: config.webDist });
+  app.setNotFoundHandler((request, reply) => request.url.startsWith('/api/') || request.url.startsWith('/gateway/')
+    ? reply.code(404).send({ error: '接口不存在' })
+    : reply.sendFile('index.html'));
+}
+
+await app.listen({ host: config.host, port: config.port });
+await startWorker();
+console.log(`autoship 已启动：http://${config.host}:${config.port}（数据目录 ${config.home}）`);
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    stopWorker();
+    for (const runId of activeRuns()) stopRun(runId);
+    setTimeout(() => process.exit(0), 2000);
+  });
+}
