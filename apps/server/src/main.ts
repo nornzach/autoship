@@ -14,6 +14,11 @@ import { startWorker, stopWorker } from './worker.js';
 await loadKey();
 await connect();
 
+// 单进程承载 API 与执行：后台异步失败记日志，不连带全站退出
+process.on('unhandledRejection', reason => {
+  console.error('未处理的异步错误（服务继续运行）：', reason);
+});
+
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'warn' }, bodyLimit: 20 * 1024 * 1024 });
 await app.register(cookie);
 registerGateway(app);

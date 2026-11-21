@@ -24,7 +24,10 @@ async function authArgs(project: Project) {
 }
 
 export async function git(cwd: string, args: string[], extra: string[] = [], timeoutMs = 10 * 60_000) {
-  return output('git', ['-c', 'safe.directory=*', ...extra, ...args], { cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  // safe.bareRepository=explicit 拒绝隐式 bare 仓库；自有镜像用显式 --git-dir 通过加固
+  const bare = !await exists(path.join(cwd, '.git')) && await exists(path.join(cwd, 'HEAD'));
+  const location = bare ? ['--git-dir', cwd] : [];
+  return output('git', ['-c', 'safe.directory=*', ...location, ...extra, ...args], { cwd: bare ? path.dirname(cwd) : cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 }
 
 export const mirrorDir = (project: Project) => path.join(config.reposDir, project.id);
@@ -44,7 +47,7 @@ export async function refreshMirror(project: Project): Promise<string> {
     return dir;
   });
   mirrorLocks.set(project.id, next);
-  void next.finally(() => { if (mirrorLocks.get(project.id) === next) mirrorLocks.delete(project.id); });
+  void next.catch(() => undefined).finally(() => { if (mirrorLocks.get(project.id) === next) mirrorLocks.delete(project.id); });
   return next;
 }
 
@@ -84,7 +87,7 @@ export async function discardChanges(dir: string, sha: string) {
 
 export async function latestBase(project: Project) {
   const mirror = await refreshMirror(project);
-  const found = await run('git', ['-c', 'safe.directory=*', 'rev-parse', '-q', '--verify', `refs/heads/${project.baseBranch}`], { cwd: mirror });
+  const found = await run('git', ['-c', 'safe.directory=*', '--git-dir', mirror, 'rev-parse', '-q', '--verify', `refs/heads/${project.baseBranch}`], { cwd: path.dirname(mirror) });
   return found.code === 0 ? found.stdout.trim() : null;
 }
 
