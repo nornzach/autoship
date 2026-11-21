@@ -36,8 +36,10 @@ function Brief({ project }: { project: Project }) {
   const [brief, setBrief] = useState(project.brief), [rules, setRules] = useState(project.rules);
   const save = useSave(project);
   return <div className="settings">
-    <Setting label="项目说明" description="背景、目标、用户是谁、不做什么。判断、编码和每个节点都会读。"><textarea rows={14} value={brief} onChange={event => setBrief(event.target.value)} /></Setting>
-    <Setting label="规则" description="必须遵守的约束。比如：不接受新依赖；破坏性 API 变更一律问我。"><textarea rows={8} value={rules} onChange={event => setRules(event.target.value)} /></Setting>
+    <SettingsGroup title="项目上下文" description="说明和规则会作为上下文提供给判断、编码与流程节点。">
+      <Setting label="项目说明" description="背景、目标、用户是谁、不做什么。判断、编码和每个节点都会读。"><textarea rows={14} value={brief} onChange={event => setBrief(event.target.value)} /></Setting>
+      <Setting label="规则" description="必须遵守的约束。比如：不接受新依赖；破坏性 API 变更一律问我。"><textarea rows={8} value={rules} onChange={event => setRules(event.target.value)} /></Setting>
+    </SettingsGroup>
     <SaveBar dirty={brief !== project.brief || rules !== project.rules} saving={save.isPending} error={save.error}
       onSave={() => save.mutate({ brief, rules })} onReset={() => { setBrief(project.brief); setRules(project.rules); }} />
   </div>;
@@ -97,7 +99,7 @@ function MemoryTab({ project }: { project: Project }) {
   const pinned = list.filter(memory => memory.pinned), learned = list.filter(memory => !memory.pinned);
   return <div className="settings">
     <SettingsGroup title="前置记忆" description="你写的准确事实，每份指令都放在最前面。适合写进沙盒后必须知道的：依赖和版本、测试要启动的服务、环境变量、不能跑的命令。">
-      <div className="stack" style={{ paddingTop: 14 }}>
+      <div className="settings-pad stack">
         <textarea rows={3} placeholder={'比如：测试需要 MySQL 8，先运行 docker run -d -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
           onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && draft.trim()) add.mutate(); }} />
         <div className="row"><button className="primary" disabled={!draft.trim() || add.isPending} onClick={() => add.mutate()}>添加</button><span className="faint small"><kbd>⌘</kbd> <kbd>↵</kbd></span>
@@ -106,9 +108,9 @@ function MemoryTab({ project }: { project: Project }) {
       </div>
     </SettingsGroup>
     <SettingsGroup title="agent 学到的" description="处理条目时记下的约定和偏好，可能过时。确认无误的可以设为前置。">
-      <div style={{ paddingTop: 14 }}>{memories.isPending ? <Skeleton rows={3} /> : learned.length
+      <div className="settings-pad">{memories.isPending ? <Skeleton rows={3} /> : learned.length
         ? <div className="panel panel-list">{learned.map(memory => <MemoryRow key={memory.id} project={project} memory={memory} onChange={set} />)}</div>
-        : <p className="faint">还没有。</p>}</div>
+        : <p className="faint small">还没有学到的记忆。</p>}</div>
     </SettingsGroup>
   </div>;
 }

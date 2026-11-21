@@ -43,6 +43,11 @@ test('work moves onto a newer base; conflicts are left for the agent with marker
     assert.equal(await git(workspace, ['rev-parse', 'HEAD']), clash);
     assert.equal(await git(workspace, ['symbolic-ref', '--short', 'HEAD']), 'autoship/task');
     assert.deepEqual(await conflictFiles(workspace, clash), ['a.txt']);
+
+    const { refreshMirror } = await import('../apps/server/src/git.js');
+    const localProject = { id: 'p2', repo: null, localPath: origin, baseBranch: 'main' } as Parameters<typeof refreshMirror>[0];
+    const mirrors = await Promise.all([refreshMirror(localProject), refreshMirror(localProject), refreshMirror(localProject)]);
+    assert.equal(new Set(mirrors).size, 1);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

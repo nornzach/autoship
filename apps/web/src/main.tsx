@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowUp, Inbox as InboxIcon, LogOut, Menu, Plus, Settings as SettingsIcon } from 'lucide-react';
+import { Activity, ArrowUp, Inbox as InboxIcon, LogOut, Menu, Moon, Plus, Settings as SettingsIcon, Sun } from 'lucide-react';
 import type { InboxEntry, Project } from '../../../packages/contracts/src/index.js';
 import { api, errorText } from './api.js';
 import { connectLive, disconnectLive } from './live.js';
@@ -17,6 +17,17 @@ import { Mark, Modal, Toaster } from './ui.js';
 import './styles.css';
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5000, refetchOnWindowFocus: true } } });
+
+function useTheme() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try { return localStorage.getItem('autoship:theme') === 'dark' ? 'dark' : 'light'; } catch { return 'light'; }
+  });
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('autoship:theme', theme); } catch {}
+  }, [theme]);
+  return { theme, toggle: () => setTheme(current => current === 'dark' ? 'light' : 'dark') };
+}
 
 function Auth({ initialized, done }: { initialized: boolean; done: () => void }) {
   const [password, setPassword] = useState(''), [confirm, setConfirm] = useState(''), [error, setError] = useState('');
@@ -71,7 +82,7 @@ function Composer({ onClose }: { onClose: () => void }) {
   </Modal>;
 }
 
-function Sidebar({ open, compose, close }: { open: boolean; compose: () => void; close: () => void }) {
+function Sidebar({ open, compose, close, theme, toggleTheme }: { open: boolean; compose: () => void; close: () => void; theme: 'light' | 'dark'; toggleTheme: () => void }) {
   const projects = useQuery({ queryKey: ['projects'], queryFn: () => api<Project[]>('/projects') }).data ?? [];
   const inbox = useQuery({ queryKey: ['inbox', 'all'], queryFn: () => api<InboxEntry[]>('/inbox') }).data ?? [];
   const waiting = inbox.filter(entry => entry.run.status === 'waiting' || entry.run.status === 'failed').length;
@@ -81,22 +92,30 @@ function Sidebar({ open, compose, close }: { open: boolean; compose: () => void;
   return <>
     <div className={`scrim ${open ? 'open' : ''}`} onClick={close} />
     <aside className={`sidebar ${open ? 'open' : ''}`} onClick={event => { if ((event.target as HTMLElement).closest('a')) close(); }}>
-      <div className="brand"><Mark />autoship</div>
-      <button className="compose" onClick={compose}><Plus size={15} />新消息<kbd>⌘K</kbd></button>
-      <NavLink className="nav-link" to="/" end><InboxIcon size={16} />收件箱{waiting > 0 && <span className="count">{waiting}</span>}</NavLink>
-      <NavLink className="nav-link" to="/monitor"><Activity size={16} />运行台{running > 0 && <span className="side"><span className="project-dot live" />{running}</span>}</NavLink>
+      <div className="brand"><Mark /><span>autoship</span><span className="brand-tag">v2</span></div>
+      <button className="compose" onClick={compose}><Plus size={15} /><span>新消息</span><kbd>⌘K</kbd></button>
+      <div className="nav-section">
+        <NavLink className="nav-link" to="/" end><InboxIcon size={15} /><span>收件箱</span>{waiting > 0 && <span className="count">{waiting}</span>}</NavLink>
+        <NavLink className="nav-link" to="/monitor"><Activity size={15} /><span>运行台</span>{running > 0 && <span className="side"><span className="project-dot live" />{running}</span>}</NavLink>
+      </div>
       <div className="nav-label">项目</div>
-      {projects.map(project => {
-        const running = active(project.id);
-        return <NavLink key={project.id} className="nav-link" to={`/projects/${project.id}`} title={project.repo ?? project.localPath ?? ''}>
-          <span className={`project-dot ${project.paused ? 'paused' : running ? 'live' : ''}`} /><span className="ellipsis">{project.name}</span>
-          {project.paused ? <span className="side">暂停</span> : running > 0 && <span className="side">{running}</span>}
-        </NavLink>;
-      })}
-      <NavLink className="nav-link" to="/projects/new" end><Plus size={15} className="faint" /><span className="faint">添加项目</span></NavLink>
+      <div className="nav-section grow">
+        {projects.map(project => {
+          const running = active(project.id);
+          return <NavLink key={project.id} className="nav-link" to={`/projects/${project.id}`} title={project.repo ?? project.localPath ?? ''}>
+            <span className={`project-dot ${project.paused ? 'paused' : running ? 'live' : ''}`} /><span className="ellipsis">{project.name}</span>
+            {project.paused ? <span className="side">暂停</span> : running > 0 && <span className="side">{running}</span>}
+          </NavLink>;
+        })}
+        <NavLink className="nav-link nav-add" to="/projects/new" end><Plus size={14} /><span>添加项目</span></NavLink>
+      </div>
       <div className="sidebar-foot">
-        <NavLink className="nav-link" to="/settings"><SettingsIcon size={16} />设置</NavLink>
-        <button className="ghost" onClick={() => logout.mutate()}><LogOut size={16} />退出</button>
+        <button className="ghost" onClick={toggleTheme} aria-label="切换明暗主题">
+          {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          <span>{theme === 'dark' ? '浅色模式' : '深色模式'}</span>
+        </button>
+        <NavLink className="nav-link" to="/settings"><SettingsIcon size={15} /><span>设置</span></NavLink>
+        <button className="ghost" onClick={() => logout.mutate()}><LogOut size={15} /><span>退出</span></button>
       </div>
     </aside>
   </>;
@@ -104,6 +123,7 @@ function Sidebar({ open, compose, close }: { open: boolean; compose: () => void;
 
 function Shell() {
   const [composing, setComposing] = useState(false), [menu, setMenu] = useState(false);
+  const { theme, toggle } = useTheme();
   const location = useLocation();
   useEffect(() => setMenu(false), [location.pathname]);
   useEffect(() => {
@@ -112,9 +132,10 @@ function Shell() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   return <div className="app">
-    <Sidebar open={menu} compose={() => setComposing(true)} close={() => setMenu(false)} />
+    <Sidebar open={menu} compose={() => setComposing(true)} close={() => setMenu(false)} theme={theme} toggleTheme={toggle} />
     <main className="main">
       <div className="mobile-bar"><button className="ghost icon" onClick={() => setMenu(!menu)} aria-label="菜单"><Menu size={18} /></button><Mark /><strong className="grow">autoship</strong>
+        <button className="ghost icon" aria-label="切换明暗主题" onClick={toggle}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
         <button className="icon primary" aria-label="新消息" onClick={() => setComposing(true)}><Plus size={16} /></button></div>
       <Routes>
         <Route path="/" element={<Inbox compose={() => setComposing(true)} />} />

@@ -71,7 +71,8 @@ export async function readFile(repo: string, path: string, ref?: string) {
 
 export async function updatedItems(repo: string, since: string, watch: { issues: boolean; pulls: boolean; labels: string[] }): Promise<RemoteItem[]> {
   const gh = await client();
-  const { data } = await gh.issues.listForRepo({ ...split(repo), state: 'all', since, sort: 'updated', direction: 'asc', per_page: 50 });
+  const { owner, repo: name } = split(repo);
+  const { data } = await gh.issues.listForRepo({ owner, repo: name, state: 'all', since, sort: 'updated', direction: 'asc', per_page: 50 });
   const result: RemoteItem[] = [];
   for (const issue of data) {
     const kind = issue.pull_request ? 'pull_request' : 'issue';
@@ -79,11 +80,39 @@ export async function updatedItems(repo: string, since: string, watch: { issues:
     const labels = issue.labels.map(label => typeof label === 'string' ? label : label.name ?? '');
     if (watch.labels.length && !labels.some(label => watch.labels.includes(label))) continue;
     const comments = issue.comments
-      ? (await gh.issues.listComments({ ...split(repo), issue_number: issue.number, per_page: 100 })).data : [];
+      ? await gh.paginate(gh.issues.listComments, { owner, repo: name, issue_number: issue.number, per_page: 100 }) : [];
     const thread: Comment[] = comments.map(comment => ({
       id: String(comment.id), author: comment.user?.login ?? 'ghost', trust: trustOf(comment.author_association),
       body: comment.body ?? '', at: comment.created_at, ...(markerPattern.test(comment.body ?? '') ? { mine: true } : {}),
     }));
+    if (kind === 'pull_request') {
+      const [reviews, reviewComments] = await Promise.all([
+        gh.paginate(gh.pulls.listReviews, { owner, repo: name, pull_number: issue.number, per_page: 100 }).catch(() => []),
+        gh.paginate(gh.pulls.listReviewComments, { owner, repo: name, pull_number: issue.number, per_page: 100 }).catch(() => []),
+      ]);
+      for (const review of reviews) {
+        const body = (review.body ?? '').trim();
+        const state = review.state ?? '';
+        if (!body && state !== 'CHANGES_REQUESTED') continue;
+        const label = state === 'CHANGES_REQUESTED' ? '[Review: 请求修改] ' : state === 'APPROVED' ? '[Review: 已批准] ' : '[Review] ';
+        thread.push({
+          id: `review:${review.id}`, author: review.user?.login ?? 'ghost', trust: trustOf(review.author_association),
+          body: `${label}${body || '请根据评审意见修改。'}`, at: review.submitted_at ?? issue.updated_at,
+          ...(markerPattern.test(body) ? { mine: true } : {}),
+        });
+      }
+      for (const comment of reviewComments) {
+        const line = comment.line ?? comment.original_line;
+        const loc = comment.path ? `\`${comment.path}${line ? `:${line}` : ''}\`` : '';
+        const body = comment.body ?? '';
+        thread.push({
+          id: `pr-comment:${comment.id}`, author: comment.user?.login ?? 'ghost', trust: trustOf(comment.author_association),
+          body: loc ? `[行内评论 ${loc}]\n${body}` : body, at: comment.created_at,
+          ...(markerPattern.test(body) ? { mine: true } : {}),
+        });
+      }
+      thread.sort((a, b) => a.at.localeCompare(b.at));
+    }
     result.push({
       externalId: String(issue.id), kind, number: issue.number, title: issue.title, body: issue.body ?? '',
       author: issue.user?.login ?? 'ghost', trust: trustOf(issue.author_association), url: issue.html_url,
@@ -121,7 +150,13 @@ export async function openPullRequest(repo: string, input: { branch: string; bas
   const gh = await client();
   const { owner } = split(repo);
   const existing = await gh.pulls.list({ ...split(repo), head: `${owner}:${input.branch}`, state: 'open' });
-  if (existing.data[0]) return { number: existing.data[0].number, url: existing.data[0].html_url };
+  if (existing.data[0]) {
+    const current = existing.data[0];
+    if (current.title !== input.title || current.body !== input.body) {
+      await gh.pulls.update({ ...split(repo), pull_number: current.number, title: input.title, body: input.body }).catch(() => undefined);
+    }
+    return { number: current.number, url: current.html_url };
+  }
   const { data } = await gh.pulls.create({ ...split(repo), head: input.branch, base: input.base, title: input.title, body: input.body });
   return { number: data.number, url: data.html_url };
 }
@@ -132,18 +167,32 @@ export async function pullRequest(repo: string, number: number) {
   return { headSha: data.head.sha, headRef: data.head.ref, merged: data.merged, mergeSha: data.merge_commit_sha, state: data.state, url: data.html_url };
 }
 
-export async function checkState(repo: string, sha: string): Promise<'none' | 'pending' | 'success' | 'failure'> {
+export interface CheckFailure { name: string; conclusion: string; summary: string; url: string | null }
+
+export async function checkState(repo: string, sha: string): Promise<{ state: 'none' | 'pending' | 'success' | 'failure'; failures: CheckFailure[] }> {
   const gh = await client();
   const [runs, status] = await Promise.all([
     gh.checks.listForRef({ ...split(repo), ref: sha, per_page: 100 }),
     gh.repos.getCombinedStatusForRef({ ...split(repo), ref: sha }),
   ]);
   const checks = runs.data.check_runs;
-  if (!checks.length && !status.data.statuses.length) return 'none';
-  if (checks.some(check => check.status !== 'completed') || status.data.state === 'pending' && status.data.statuses.length) return 'pending';
+  if (!checks.length && !status.data.statuses.length) return { state: 'none', failures: [] };
+  if (checks.some(check => check.status !== 'completed') || status.data.state === 'pending' && status.data.statuses.length) return { state: 'pending', failures: [] };
   const bad = ['failure', 'cancelled', 'timed_out', 'action_required'];
-  if (checks.some(check => bad.includes(check.conclusion ?? '')) || status.data.state === 'failure') return 'failure';
-  return 'success';
+  const failures: CheckFailure[] = [];
+  for (const check of checks) {
+    if (bad.includes(check.conclusion ?? '')) {
+      const detail = [check.output?.title, check.output?.summary, check.output?.text].filter(Boolean).join('\n').slice(0, 2000);
+      failures.push({ name: check.name, conclusion: check.conclusion ?? 'failure', summary: detail, url: check.html_url ?? null });
+    }
+  }
+  for (const entry of status.data.statuses) {
+    if (entry.state === 'failure' || entry.state === 'error') {
+      failures.push({ name: entry.context, conclusion: entry.state, summary: entry.description ?? '', url: entry.target_url ?? null });
+    }
+  }
+  if (failures.length || status.data.state === 'failure') return { state: 'failure', failures };
+  return { state: 'success', failures: [] };
 }
 
 export async function mergePullRequest(repo: string, number: number, method: 'squash' | 'merge' | 'rebase', sha: string) {

@@ -10,6 +10,7 @@ import { cacheVolume, projectImage } from './docker.js';
 import { record, touched } from './events.js';
 import * as git from './git.js';
 import * as github from './github.js';
+import type { CheckFailure } from './github.js';
 import { notifyRun } from './notify.js';
 import { tail } from './process.js';
 import { stepPrompt, stepSystem, taskMarkdown, triagePrompt, triageSystem, workPrompt, workSystem } from './prompts.js';
@@ -17,8 +18,8 @@ import type { TaskContext } from './prompts.js';
 import { runCommand, runSession } from './runner.js';
 import type { SessionRequest } from './runner.js';
 import {
-  addActions, addMemory, addUsage, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun, recentDecisions,
-  refreshSnapshot, requiredKind, setItemState, updateProject,
+  addActions, addMemory, addUsage, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastPassedVerify, listActions, patchAction, patchRun,
+  recentDecisions, refreshSnapshot, requiredKind, setItemState, updateProject,
 } from './store.js';
 import type { RunSnapshot } from './store.js';
 
@@ -28,6 +29,12 @@ const controllers = new Map<string, AbortController>();
 export const activeRuns = () => [...controllers.keys()];
 export function stopRun(runId: string) {
   controllers.get(runId)?.abort();
+}
+
+class CiFailureError extends Error {
+  constructor(public failures: CheckFailure[]) {
+    super(failures.length ? `CI 检查未通过：${failures.map(item => item.name).join('、')}` : 'CI 检查未通过');
+  }
 }
 
 interface Context {
@@ -94,7 +101,7 @@ async function env(project: Project): Promise<Record<string, string>> {
   return token ? { GH_TOKEN: token, GITHUB_TOKEN: token } : {};
 }
 
-async function sandbox(context: Context, execution: Execution) {
+async function sandbox(context: Context, execution: Execution, extraSetup = '') {
   const settings = context.project.settings;
   if (execution !== 'docker') return { image: settings.image, cache: null };
   let log = '', started = 0, label = '';
@@ -102,7 +109,7 @@ async function sandbox(context: Context, execution: Execution) {
   const result = await projectImage(context.project, {
     start: image => { label = `构建项目环境 ${image}`; started = Date.now(); void record(context.run.id, 'command', { command: label, state: 'running', purpose: 'environment' }); },
     line: text => { log = tail(`${log}${text}\n`, 6000); },
-  }).catch(async (error: Error) => { if (started) await finish(1); throw error; });
+  }, extraSetup).catch(async (error: Error) => { if (started) await finish(1); throw error; });
   if (result.built) await finish(0);
   return { image: result.image, cache: cacheVolume(context.project) };
 }
@@ -214,7 +221,7 @@ async function triage(context: Context): Promise<Step> {
   context.run = { ...context.run, decision };
   if (decision.action === 'ask_owner') return wait(context, 'question', decision.question ?? decision.reason);
   if (decision.action === 'implement' && context.item.kind === 'pull_request') {
-    return wait(context, 'question', '这是一个 PR。自动修改别人的 PR 还不支持：你可以直接回复让我合并、评论或关闭。');
+    return wait(context, 'question', '这是一个外部 PR。自动修改别人的 PR 还不支持：你可以直接回复让我合并、评审回复或关闭。');
   }
   return after(context, 'after_triage');
 }
@@ -375,17 +382,24 @@ async function syncBase(context: Context): Promise<'same' | 'moved' | 'conflict'
   return conflicts.length ? 'conflict' : 'moved';
 }
 
-async function addEnvironment(context: Context, additions: WorkResult['environment']) {
+function formatEnvironmentAdditions(current: string, additions: WorkResult['environment'], runId: string) {
+  const fresh = additions.filter(entry => entry.command && !current.includes(entry.command));
+  if (!fresh.length) return { fresh: [] as WorkResult['environment'], block: '' };
+  const block = fresh.map(entry => `# ${entry.reason || '编码 agent 添加'}（运行 ${runId.slice(0, 8)}）\n${entry.command}`).join('\n\n');
+  return { fresh, block };
+}
+
+async function commitEnvironment(context: Context, additions: WorkResult['environment']) {
   const project = await getProject(context.project.id);
   if (!project || !additions.length) return;
   const current = project.settings.environment.trim();
-  const fresh = additions.filter(entry => !current.includes(entry.command));
+  const { fresh, block } = formatEnvironmentAdditions(current, additions, context.run.id);
   if (!fresh.length) return;
-  const environment = [current, ...fresh.map(entry => `# ${entry.reason || '编码 agent 添加'}（运行 ${context.run.id.slice(0, 8)}）\n${entry.command}`)].filter(Boolean).join('\n\n');
+  const environment = [current, block].filter(Boolean).join('\n\n');
   await updateProject(project.id, { settings: { ...project.settings, environment } });
   await refreshSnapshot(context.run.id, project.id);
   context.project = { ...context.project, settings: { ...context.project.settings, environment } };
-  await record(context.run.id, 'note', { kind: 'environment', message: `agent 给项目环境加了 ${fresh.length} 条：${fresh.map(entry => entry.command).join('；')}` });
+  await record(context.run.id, 'note', { kind: 'environment', message: `已将通过验证的环境依赖写入项目配置（${fresh.length} 条）：${fresh.map(entry => entry.command).join('；')}` });
 }
 
 function feedback(run: Run) {
@@ -396,7 +410,7 @@ function feedback(run: Run) {
   const failedSteps = failed.filter(step => step.round === previous)
     .map(step => `「${step.name}」没通过：${step.summary}\n\n${step.issues.map(issue => `- ${issue}`).join('\n')}`);
   const verifyFailure = run.verify && verifyRound === previous
-    ? run.verify.commands.filter(command => command.exitCode !== 0).map(command => `独立验证 \`${command.command}\` 退出码 ${command.exitCode ?? '超时'}：\n\n\`\`\`\n${command.tail}\n\`\`\``)
+    ? run.verify.commands.filter(command => command.exitCode !== 0).map(command => `验证 \`${command.command}\` 退出码 ${command.exitCode ?? '超时'}：\n\n\`\`\`\n${command.tail}\n\`\`\``)
     : [];
   const problems = [...verifyFailure, ...failedSteps];
   return problems.length ? `第 ${previous} 轮的改动还在工作区里，下面是它的问题：\n\n${problems.join('\n\n')}` : null;
@@ -449,7 +463,6 @@ async function work(context: Context): Promise<Step> {
   await patchRun(context.run.id, { result, diff: stat });
   context.run = { ...context.run, result, diff: stat };
   await record(context.run.id, 'note', { kind: 'diff', diff: stat, summary: result.summary });
-  if (settings.verifyExecution === 'docker' || settings.execution === 'docker') await addEnvironment(context, result.environment);
   if (result.blocked) return wait(context, 'blocked', result.blocked);
   if (!stat.files.length) return wait(context, 'no_changes', result.summary === title ? 'agent 结束了，但没有改动任何文件。' : `agent 没有改动任何文件：${result.summary}`);
   if (problems && patch === previousPatch) {
@@ -479,7 +492,27 @@ async function verify(context: Context): Promise<Step> {
   if (!commands.length) await record(context.run.id, 'note', { kind: 'verify_skipped', message: 'agent 判断这次改动不需要命令验证' });
   const logs = path.join(git.runDir(context.run.id), 'verify');
   await mkdir(logs, { recursive: true });
-  const box = commands.length ? await sandbox(context, settings.verifyExecution) : null;
+  const additions = !context.run.replayOf && (settings.verifyExecution === 'docker' || settings.execution === 'docker')
+    ? context.run.result?.environment ?? [] : [];
+  const candidate = formatEnvironmentAdditions(settings.environment.trim(), additions, context.run.id);
+  let box: { image: string; cache: string | null } | null = null;
+  if (commands.length) {
+    try {
+      box = await sandbox(context, settings.verifyExecution, candidate.block);
+    } catch (error) {
+      if (candidate.fresh.length) {
+        const message = error instanceof Error ? error.message : String(error);
+        result.passed = false;
+        result.commands.push({ command: `环境构建：${candidate.fresh.map(entry => entry.command).join(' && ')}`, exitCode: 1, durationMs: 0, tail: tail(message, 6000) });
+        await patchRun(context.run.id, { verify: result });
+        context.run = { ...context.run, verify: result };
+        await record(context.run.id, 'note', { kind: 'retry', message: `新增环境依赖构建失败（未写入项目配置），交给编码 agent 修正（第 ${context.run.round + 1} 轮）` });
+        await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1 });
+        return 'next';
+      }
+      throw error;
+    }
+  }
   for (const [index, command] of commands.entries()) {
     await record(context.run.id, 'command', { command, state: 'running', purpose: 'verify' });
     const outcome = await runCommand({ command, execution: settings.verifyExecution, ...box!, runId: context.run.id, workspace: dir, env: await env(context.project),
@@ -498,6 +531,7 @@ async function verify(context: Context): Promise<Step> {
     await patchRun(context.run.id, { phase: 'work', round: context.run.round + 1 });
     return 'next';
   }
+  if (candidate.fresh.length) await commitEnvironment(context, candidate.fresh);
   return after(context, 'after_verify');
 }
 
@@ -540,7 +574,7 @@ async function deliver(context: Context): Promise<Step> {
       const synced = await syncBase(context);
       if (synced !== 'same') {
         const pr = actions.find(other => other.kind === 'pr');
-        if (pr?.status === 'done') await patchAction(pr.id, { status: 'pending' });
+        if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
         await patchRun(context.run.id, synced === 'conflict' ? { phase: 'work', round: context.run.round + 1 } : { phase: 'verify' });
         return 'next';
       }
@@ -552,6 +586,20 @@ async function deliver(context: Context): Promise<Step> {
       action.result = result;
       await record(context.run.id, 'action', { kind: action.kind, status: 'done', summary: describe(action, context), result });
     } catch (error) {
+      if (error instanceof CiFailureError && action.kind === 'merge' && !action.payload.number && context.run.decision?.action === 'implement') {
+        const verify: VerifyResult = {
+          round: context.run.round, passed: false,
+          commands: (error.failures.length ? error.failures : [{ name: 'GitHub CI', conclusion: 'failure', summary: error.message, url: null }]).map(item => ({
+            command: `CI: ${item.name}`, exitCode: 1, durationMs: 0,
+            tail: [item.conclusion, item.summary, item.url].filter(Boolean).join('\n'),
+          })),
+        };
+        const pr = actions.find(other => other.kind === 'pr');
+        if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
+        await patchRun(context.run.id, { verify, phase: 'work', round: context.run.round + 1 });
+        await record(context.run.id, 'note', { kind: 'retry', message: `${error.message}，把失败结果交给编码 agent 修复（第 ${context.run.round + 1} 轮）` });
+        return 'next';
+      }
       const message = error instanceof Error ? error.message : String(error);
       await patchAction(action.id, { status: 'failed', error: message });
       await record(context.run.id, 'action', { kind: action.kind, status: 'failed', summary: describe(action, context), error: message });
@@ -597,6 +645,10 @@ async function execute(context: Context, action: Action, actions: Action[]): Pro
       const refs = item.source === 'github' && item.number ? `\n\nRefs #${item.number}` : '';
       const opened = await github.openPullRequest(project.repo, { branch: run.branch!, base: project.baseBranch, title: result.prTitle,
         body: `${result.prBody}${refs}\n\n${github.marker(run.id, 'pr')}` });
+      if (run.round > 1 && actions.some(other => other.kind === 'reply' && other.status === 'done')) {
+        const updateNote = `已根据最新反馈更新 PR（第 ${run.round} 轮，提交 \`${head.slice(0, 7)}\`）：\n\n${result.summary}`;
+        await github.comment(project.repo, opened.number, updateNote, github.marker(run.id, `pr-update-r${run.round}`)).catch(() => undefined);
+      }
       return { ...opened, sha: head };
     }
     case 'merge': {
@@ -626,9 +678,9 @@ async function waitForChecks(context: Context, repo: string, sha: string) {
   const deadline = Date.now() + minutes(45);
   let announced = false;
   for (;;) {
-    const state = await github.checkState(repo, sha);
-    if (state === 'none' || state === 'success') return;
-    if (state === 'failure') throw new Error('CI 检查未通过');
+    const check = await github.checkState(repo, sha);
+    if (check.state === 'none' || check.state === 'success') return;
+    if (check.state === 'failure') throw new CiFailureError(check.failures);
     if (!announced) { await record(context.run.id, 'note', { kind: 'ci', message: '等待 CI 检查完成' }); announced = true; }
     if (Date.now() > deadline) throw new Error('等待 CI 超过 45 分钟');
     await new Promise((resolve, reject) => {

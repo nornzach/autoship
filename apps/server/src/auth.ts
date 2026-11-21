@@ -9,6 +9,10 @@ export const cookieName = 'autoship_session';
 const sessionDays = 30;
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
+export async function pruneSessions() {
+  await exec('DELETE FROM auth_sessions WHERE expires_at <= NOW(3)').catch(() => undefined);
+}
+
 interface Credential { salt: string; hash: string }
 
 export async function initialized() {
@@ -27,10 +31,12 @@ export async function checkPassword(password: string) {
   return timingSafeEqual(actual, Buffer.from(credential.hash, 'hex'));
 }
 
-export async function openSession(reply: FastifyReply) {
+export async function openSession(request: FastifyRequest, reply: FastifyReply) {
+  void pruneSessions();
   const token = randomBytes(32).toString('hex');
   await exec('INSERT INTO auth_sessions (token_hash, expires_at) VALUES (?, NOW(3) + INTERVAL ? DAY)', [hashToken(token), sessionDays]);
-  reply.setCookie(cookieName, token, { path: '/', httpOnly: true, sameSite: 'lax', maxAge: sessionDays * 86400 });
+  const secure = request.protocol === 'https' || request.headers['x-forwarded-proto'] === 'https';
+  reply.setCookie(cookieName, token, { path: '/', httpOnly: true, sameSite: 'lax', ...(secure ? { secure: true } : {}), maxAge: sessionDays * 86400 });
 }
 
 export async function closeSession(request: FastifyRequest, reply: FastifyReply) {

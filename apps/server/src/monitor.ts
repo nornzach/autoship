@@ -32,9 +32,10 @@ export async function monitor(): Promise<Monitor> {
     heartbeatAt: entry.leaseUntil ? new Date(new Date(entry.leaseUntil).getTime() - 90_000).toISOString() : null,
     containers: containers.filter(container => container.runId === entry.run.id).map(({ runId: _, ...container }) => container),
   }));
+  const paused = new Set(projects.filter(project => project.paused).map(project => project.id));
   const queued: MonitorQueued[] = live.filter(entry => entry.run.status === 'queued').map(entry => ({
     run: entry.run, title: entry.title,
-    reason: running.length >= capacity ? 'capacity' : coding.includes(entry.run.phase) && busy.has(entry.run.projectId) ? 'project_busy' : 'next',
+    reason: paused.has(entry.run.projectId) ? 'project_paused' : running.length >= capacity ? 'capacity' : coding.includes(entry.run.phase) && busy.has(entry.run.projectId) ? 'project_busy' : 'next',
   }));
   return {
     worker: { id: config.workerId, capacity, active: running.length, startedAt: workerStatus.startedAt, pollSeconds },

@@ -13,10 +13,10 @@ import { composeBrief } from './brief.js';
 import { writeBundle } from './bundle.js';
 import { rows } from './db.js';
 import { detect } from './detect.js';
-import { buildWorkbench, imageExists, workbenchImage } from './docker.js';
+import { buildWorkbench, cleanupProjectDocker, imageExists, workbenchImage } from './docker.js';
 import { bus, eventsAfter, record, touched } from './events.js';
 import { stopRun } from './flow.js';
-import { runDir } from './git.js';
+import { cleanupProjectFiles, runDir } from './git.js';
 import * as github from './github.js';
 import { monitor } from './monitor.js';
 import { defaultPublicUrl, sendTest } from './notify.js';
@@ -198,11 +198,18 @@ async function settings(): Promise<Settings> {
 async function runDetail(id: string): Promise<RunDetail> {
   const run = need(await getRun(id), '运行不存在');
   const [item, actions, sessions, snapshot, replays] = await Promise.all([getItem(run.itemId), listActions(id), listSessions(id), getSnapshot(id),
-    rows('SELECT id, agent, model, status, verify FROM runs WHERE replay_of = ? ORDER BY created_at', [id])]);
+    rows('SELECT id, agent, model, status, verify, round, usage_stats, diff, created_at, updated_at, finished_at FROM runs WHERE replay_of = ? ORDER BY created_at', [id])]);
   const found = need(item, '条目不存在');
   return {
     run, item: found, actions, sessions, flow: snapshot.project.settings.flow, brief: composeBrief(run, found, actions),
-    replays: replays.map(replay => ({ id: replay.id, agent: replay.agent, model: replay.model, status: replay.status, passed: replay.verify ? Boolean(replay.verify.passed) : null })),
+    replays: replays.map(replay => {
+      const start = new Date(replay.created_at).getTime();
+      const end = new Date(replay.finished_at ?? replay.updated_at).getTime();
+      return {
+        id: replay.id, agent: replay.agent, model: replay.model, status: replay.status, passed: replay.verify ? Boolean(replay.verify.passed) : null,
+        round: Number(replay.round ?? 0), usage: replay.usage_stats, diff: replay.diff ?? null, elapsedMs: Math.max(0, end - start),
+      };
+    }),
   };
 }
 
@@ -234,12 +241,12 @@ export function registerApi(app: FastifyInstance) {
     const password = text((request.body as any)?.password, '密码', 200);
     if (password.length < 8) fail(400, '密码至少 8 位');
     await setPassword(password);
-    await openSession(reply);
+    await openSession(request, reply);
     return { ok: true };
   });
   app.post('/api/auth/login', async (request, reply) => {
     if (!await checkPassword(String((request.body as any)?.password ?? ''))) fail(401, '密码不对');
-    await openSession(reply);
+    await openSession(request, reply);
     return { ok: true };
   });
   app.post('/api/auth/logout', async (request, reply) => {
@@ -271,9 +278,10 @@ export function registerApi(app: FastifyInstance) {
   app.patch<{ Params: { id: string } }>('/api/projects/:id', async request => {
     const project = need(await getProject(request.params.id), '项目不存在');
     const body = request.body as Partial<Project>;
+    const nextRepo = body.repo !== undefined ? body.repo?.trim() || null : undefined;
     await updateProject(project.id, {
       ...(typeof body.name === 'string' ? { name: text(body.name, '项目名称', 100) } : {}),
-      ...(body.repo !== undefined ? { repo: body.repo?.trim() || null } : {}),
+      ...(nextRepo !== undefined ? { repo: nextRepo } : {}),
       ...(body.localPath !== undefined ? { localPath: body.localPath?.trim() || null } : {}),
       ...(typeof body.baseBranch === 'string' ? { baseBranch: text(body.baseBranch, '基础分支', 200) } : {}),
       ...(typeof body.brief === 'string' ? { brief: body.brief } : {}),
@@ -281,13 +289,15 @@ export function registerApi(app: FastifyInstance) {
       ...(body.policy ? { policy: validPolicy(body.policy, project.policy) } : {}),
       ...(body.settings ? { settings: validSettings(body.settings, project.settings) } : {}),
       ...(typeof body.paused === 'boolean' ? { paused: body.paused } : {}),
-    });
+    }, { resetCursor: nextRepo !== undefined && nextRepo !== project.repo });
     return getProject(project.id);
   });
   app.delete<{ Params: { id: string } }>('/api/projects/:id', async request => {
     const active = await rows(`SELECT id FROM runs WHERE project_id = ? AND status = 'running'`, [request.params.id]);
     for (const run of active) stopRun(run.id);
-    await deleteProject(request.params.id);
+    const runIds = await deleteProject(request.params.id);
+    void cleanupProjectFiles(request.params.id, runIds);
+    void cleanupProjectDocker(request.params.id);
     return { ok: true };
   });
   app.post<{ Params: { id: string } }>('/api/projects/:id/sync', async request => syncProject(request.params.id));
@@ -359,6 +369,22 @@ export function registerApi(app: FastifyInstance) {
     stopRun(run.id);
     await patchRun(run.id, { status: 'cancelled', finished_at: new Date(), lease_owner: null, lease_until: null });
     await record(run.id, 'note', { kind: 'cancelled', message: '已停止' });
+    touched(run.id, run.projectId);
+    return runDetail(run.id);
+  });
+  app.post<{ Params: { id: string } }>('/api/runs/:id/note', async request => {
+    const run = need(await getRun(request.params.id), '运行不存在');
+    if (!['running', 'queued'].includes(run.status)) fail(409, '只有进行中的运行可以插话');
+    const body = request.body as { message?: string; interrupt?: boolean };
+    const message = text(body?.message, '补充说明', 20_000);
+    await addNote(run.itemId, message);
+    if (body?.interrupt && run.status === 'running') {
+      stopRun(run.id);
+      await patchRun(run.id, { status: 'queued', lease_owner: null, lease_until: null });
+      await record(run.id, 'note', { kind: 'retry', message: `维护者插话并重跑当前阶段：${message}` });
+    } else {
+      await record(run.id, 'note', { kind: 'info', message: `维护者补充（下一轮生效）：${message}` });
+    }
     touched(run.id, run.projectId);
     return runDetail(run.id);
   });

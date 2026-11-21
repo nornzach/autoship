@@ -64,16 +64,16 @@ export function EntryGroups({ entries, showProject = true }: { entries: InboxEnt
   const active = entries.filter(entry => entry.run.status === 'queued' || entry.run.status === 'running');
   const done = entries.filter(entry => entry.run.status === 'done' || entry.run.status === 'cancelled');
   const shownDone = all ? done : done.slice(0, 12);
-  const group = (title: string, list: InboxEntry[]) => list.length > 0 && <section className="group">
-    <div className="group-title">{title}<span className="num">{list.length}</span></div>
+  const group = (title: string, list: InboxEntry[], tone: 'signal' | 'run' | 'muted') => list.length > 0 && <section className={`group group-${tone}`}>
+    <div className="group-title"><span className={`group-dot ${tone}`} />{title}<span className="num">{list.length}</span></div>
     <div className="rows">{list.map(entry => <EntryRow key={entry.run.id} entry={entry} showProject={showProject} />)}</div>
   </section>;
   return <>
     {!needs.length && <div className="calm"><CircleCheck size={16} />没有需要你处理的事。</div>}
-    {group('需要你', needs)}
-    {group('进行中', active)}
-    {done.length > 0 && <section className="group">
-      <div className="group-title">已完成<span className="num">{done.length}</span></div>
+    {group('需要你', needs, 'signal')}
+    {group('进行中', active, 'run')}
+    {done.length > 0 && <section className="group group-muted">
+      <div className="group-title"><span className="group-dot muted" />已完成<span className="num">{done.length}</span></div>
       <div className="rows">{shownDone.map(entry => <EntryRow key={entry.run.id} entry={entry} showProject={showProject} />)}</div>
       {done.length > shownDone.length && <div className="more-row"><button className="ghost small" onClick={() => setAll(true)}>显示更早的 {done.length - shownDone.length} 条</button></div>}
     </section>}

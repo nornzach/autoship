@@ -19,13 +19,13 @@ export async function dockerAvailable() {
   }
 }
 
-let info: { version: string; cpus: number; memoryBytes: number } | null = null;
+let info: { version: string; cpus: number; memoryBytes: number; at: number } | null = null;
 export async function dockerInfo() {
-  if (info) return info;
+  if (info && Date.now() - info.at < 30_000) return info;
   const text = await output('docker', ['info', '--format', '{{.ServerVersion}} {{.NCPU}} {{.MemTotal}}'], { timeoutMs: 15_000 }).catch(() => null);
-  if (!text) return null;
+  if (!text) { info = null; return null; }
   const [version, cpus, memory] = text.trim().split(/\s+/);
-  info = { version: version!, cpus: Number(cpus), memoryBytes: Number(memory) };
+  info = { version: version!, cpus: Number(cpus), memoryBytes: Number(memory), at: Date.now() };
   return info;
 }
 
@@ -60,9 +60,9 @@ export function environmentDockerfile(base: string) {
 
 export const builds = new Map<string, { projectName: string; startedAt: string; done: Promise<void> }>();
 
-export async function projectImage(project: Project, hooks: { start: (image: string) => void; line: (text: string) => void }): Promise<{ image: string; built: boolean }> {
+export async function projectImage(project: Project, hooks: { start: (image: string) => void; line: (text: string) => void }, extraSetup = ''): Promise<{ image: string; built: boolean }> {
   const base = project.settings.image;
-  const setup = project.settings.environment.trim();
+  const setup = [project.settings.environment.trim(), extraSetup.trim()].filter(Boolean).join('\n\n');
   if (!setup) return { image: base, built: false };
   const baseId = await imageId(base);
   if (!baseId) throw new Error(`镜像 ${base} 不存在：到「设置 → Agents」构建工作镜像，或在项目设置里换一个镜像`);
@@ -73,19 +73,30 @@ export async function projectImage(project: Project, hooks: { start: (image: str
   if (running) { await running.done; return { image, built: false }; }
   hooks.start(image);
   const done = (async () => {
-    const dir = path.join(config.home, 'environments', project.id);
+    const dir = path.join(config.home, 'environments', project.id, hash);
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, 'Dockerfile'), environmentDockerfile(base));
     await writeFile(path.join(dir, 'setup.sh'), `${setup}\n`);
     const result = await run('docker', ['build', '-t', image, '--label', instanceLabel, dir], { timeoutMs: 60 * 60_000, onLine: hooks.line });
     if (result.code !== 0) throw new Error(`项目环境构建失败：${result.stderr.trim().split('\n').slice(-3).join(' ') || `退出码 ${result.code}`}`);
-    const old = await output('docker', ['images', `autoship/env-${project.id.slice(0, 8)}`, '--format', '{{.Repository}}:{{.Tag}}'], { timeoutMs: 15_000 }).catch(() => '');
-    const stale = old.split('\n').map(line => line.trim()).filter(tag => tag && tag !== image);
-    if (stale.length) await run('docker', ['rmi', ...stale], { timeoutMs: 60_000 }).catch(() => undefined);
+    if (!extraSetup.trim()) {
+      const old = await output('docker', ['images', `autoship/env-${project.id.slice(0, 8)}`, '--format', '{{.Repository}}:{{.Tag}}'], { timeoutMs: 15_000 }).catch(() => '');
+      const stale = old.split('\n').map(line => line.trim()).filter(tag => tag && tag !== image);
+      if (stale.length) await run('docker', ['rmi', ...stale], { timeoutMs: 60_000 }).catch(() => undefined);
+    }
   })();
   builds.set(image, { projectName: project.name, startedAt: new Date().toISOString(), done });
   try { await done; } finally { builds.delete(image); }
   return { image, built: true };
+}
+
+export async function cleanupProjectDocker(projectId: string) {
+  if (!await dockerAvailable()) return;
+  const repo = `autoship/env-${projectId.slice(0, 8)}`;
+  const tags = await output('docker', ['images', repo, '--format', '{{.Repository}}:{{.Tag}}'], { timeoutMs: 15_000 }).catch(() => '');
+  const list = tags.split('\n').map(line => line.trim()).filter(Boolean);
+  if (list.length) await run('docker', ['rmi', '-f', ...list], { timeoutMs: 60_000 }).catch(() => undefined);
+  await run('docker', ['volume', 'rm', '-f', cacheVolume({ id: projectId })], { timeoutMs: 30_000 }).catch(() => undefined);
 }
 
 export async function containerArgs(input: { name: string; image: string; runId: string; role: string; cache: string | null;

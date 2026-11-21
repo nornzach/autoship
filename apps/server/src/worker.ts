@@ -1,10 +1,16 @@
+import { access } from 'node:fs/promises';
+import path from 'node:path';
+import { pruneSessions } from './auth.js';
 import { config } from './config.js';
 import { exec, rows, tx } from './db.js';
 import { dockerAvailable, removeStaleContainers } from './docker.js';
 import { record, touched } from './events.js';
 import { activeRuns, processRun } from './flow.js';
+import { pruneRunWorkspace, runDir } from './git.js';
 import * as github from './github.js';
-import { createRun, getProject, getSetting, listProjects, patchRun, upsertRemoteItem } from './store.js';
+import {
+  addNote, createRun, findRunForPr, getProject, getSetting, listActions, listProjects, patchAction, patchRun, prunableRunIds, resetProposedActions, upsertRemoteItem,
+} from './store.js';
 
 const lease = 'NOW(3) + INTERVAL 90 SECOND';
 let stopping = false;
@@ -31,7 +37,8 @@ async function claim() {
   if (activeRuns().length >= capacity) return null;
   return tx(async conn => {
     const [queued] = await conn.query<any[]>(
-      `SELECT id, project_id, phase FROM runs WHERE status = 'queued' ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
+      `SELECT r.id, r.project_id, r.phase FROM runs r JOIN projects p ON p.id = r.project_id
+       WHERE r.status = 'queued' AND p.paused = 0 ORDER BY r.created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
     if (!queued.length) return null;
     const [busy] = await conn.query<any[]>(`SELECT DISTINCT project_id FROM runs WHERE status = 'running' AND phase IN ('work', 'verify', 'step')`);
     const blocked = new Set(busy.map(entry => entry.project_id));
@@ -91,16 +98,47 @@ async function syncItems(projectId: string) {
     if (remote.state === 'closed') continue;
     const known = new Set(saved.previous.map(comment => comment.id));
     const fresh = remote.thread.filter(comment => !known.has(comment.id) && !comment.mine);
+    if (remote.kind === 'pull_request') {
+      const ownPrRun = await findRunForPr(project.id, remote.number);
+      if (ownPrRun) {
+        if (!fresh.length || ['queued', 'running'].includes(ownPrRun.status)) continue;
+        const actionable = fresh.filter(comment => !project.policy.codeTrustedOnly || comment.trust !== 'other');
+        if (!actionable.length) continue;
+        const feedbackText = actionable.map(comment => `PR #${remote.number} 来自 ${comment.author} 的评审意见：\n${comment.body}`).join('\n\n');
+        await addNote(ownPrRun.itemId, feedbackText);
+        const actions = await listActions(ownPrRun.id);
+        const pr = actions.find(action => action.kind === 'pr');
+        if (pr?.status === 'done') await patchAction(pr.id, { status: 'approved' });
+        await resetProposedActions(ownPrRun.id);
+        await patchRun(ownPrRun.id, { phase: 'work', status: 'queued', waiting: null, error: null, finished_at: null, round: Math.max(ownPrRun.round, 1) + 1 });
+        await record(ownPrRun.id, 'note', { kind: 'retry', message: `收到 PR #${remote.number} 的 ${actionable.length} 条新评审意见，回到编码继续修改` });
+        touched(ownPrRun.id, project.id);
+        continue;
+      }
+    }
     if (!saved.created && !fresh.length) continue;
-    const [last] = await rows<{ id: string; status: string; phase: string; waiting: { kind: string } | null }>(
-      'SELECT id, status, phase, waiting FROM runs WHERE item_id = ? AND replay_of IS NULL ORDER BY created_at DESC LIMIT 1', [saved.id]);
+    const [last] = await rows<{ id: string; status: string; phase: string; round: number; waiting: { kind: string } | null }>(
+      'SELECT id, status, phase, round, waiting FROM runs WHERE item_id = ? AND replay_of IS NULL ORDER BY created_at DESC LIMIT 1', [saved.id]);
     if (last && ['queued', 'running'].includes(last.status)) continue;
     if (last?.status === 'waiting' && last.waiting?.kind === 'question') {
       await patchRun(last.id, { phase: 'triage', status: 'queued', waiting: null });
       touched(last.id, project.id);
       continue;
     }
-    if (last?.status === 'waiting') continue;
+    if (last?.status === 'waiting') {
+      if (fresh.length) {
+        const trusted = fresh.some(comment => comment.trust !== 'other');
+        if (trusted && ['stuck', 'blocked', 'no_changes'].includes(last.waiting?.kind ?? '')) {
+          await patchRun(last.id, { phase: 'work', status: 'queued', waiting: null, round: Math.max(last.round, 1) + 1 });
+          await record(last.id, 'note', { kind: 'retry', message: `GitHub 上收到 ${fresh.length} 条新评论，继续编码` });
+          touched(last.id, project.id);
+        } else {
+          await record(last.id, 'note', { kind: 'info', message: `等待期间 GitHub 上收到 ${fresh.length} 条新评论` });
+          touched(last.id, project.id);
+        }
+      }
+      continue;
+    }
     const runId = await createRun(project, saved.id);
     touched(runId, project.id);
     created++;
@@ -119,12 +157,30 @@ async function poll() {
   }
 }
 
+async function gc() {
+  await new Promise(resolve => setTimeout(resolve, 30_000));
+  while (!stopping) {
+    try {
+      await pruneSessions();
+      for (const id of await prunableRunIds(7, true)) {
+        const hasBundle = await access(path.join(runDir(id), 'bundle.tar.gz')).then(() => true, () => false);
+        if (hasBundle) await pruneRunWorkspace(id);
+      }
+      for (const id of await prunableRunIds(30, false)) await pruneRunWorkspace(id);
+    } catch (error) {
+      console.error('gc', error);
+    }
+    await new Promise(resolve => setTimeout(resolve, 6 * 3600_000));
+  }
+}
+
 export async function startWorker() {
   if (await dockerAvailable()) await removeStaleContainers();
   await exec(`UPDATE runs SET lease_until = NULL WHERE status = 'running'`);
   void schedule();
   void heartbeat();
   void poll();
+  void gc();
 }
 
 export function stopWorker() {

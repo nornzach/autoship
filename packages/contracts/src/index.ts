@@ -273,7 +273,7 @@ export interface RunDetail {
   sessions: Session[];
   flow: FlowStep[];
   brief: string;
-  replays: { id: string; agent: AgentId | null; model: string | null; status: RunStatus; passed: boolean | null }[];
+  replays: { id: string; agent: AgentId | null; model: string | null; status: RunStatus; passed: boolean | null; round: number; usage: Usage; diff: DiffStat | null; elapsedMs: number }[];
 }
 
 export interface InboxEntry {
@@ -363,7 +363,7 @@ export interface MonitorActive {
 export interface MonitorQueued {
   run: Run;
   title: string;
-  reason: 'capacity' | 'project_busy' | 'next';
+  reason: 'capacity' | 'project_busy' | 'project_paused' | 'next';
 }
 
 export interface Monitor {

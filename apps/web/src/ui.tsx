@@ -74,7 +74,13 @@ export function Setting({ label, description, children }: { label: ReactNode; de
 }
 
 export function SettingsGroup({ title, description, children }: { title: string; description?: ReactNode; children: ReactNode }) {
-  return <section className="settings-group"><h2>{title}</h2>{description && <p className="group-desc" style={{ marginTop: 10 }}>{description}</p>}{children}</section>;
+  return <section className="settings-group">
+    <header className="settings-group-head">
+      <h2>{title}</h2>
+      {description && <p className="group-desc">{description}</p>}
+    </header>
+    <div className="settings-group-body">{children}</div>
+  </section>;
 }
 
 export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string; tone?: 'signal' | 'muted' }[]; onChange: (value: T) => void }) {

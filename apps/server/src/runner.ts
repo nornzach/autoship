@@ -6,7 +6,7 @@ import { adapter, hostBinary } from './agents.js';
 import { config } from './config.js';
 import type { ResolvedProvider } from './agents.js';
 import { containerArgs, containerUrl, removeContainer, restoreOwnership } from './docker.js';
-import { publish, record } from './events.js';
+import { flush, publish, record } from './events.js';
 import { openGateway } from './gateway.js';
 import { runDir } from './git.js';
 import { run, tail } from './process.js';
@@ -124,6 +124,7 @@ export async function runSession(request: SessionRequest): Promise<SessionOutcom
   } finally {
     close();
   }
+  await flush(request.runId);
   const status = request.signal.aborted ? 'interrupted' : error ? 'failed' : 'done';
   await finishSession(sessionId, status, usage, error, actualModel);
   await say('session', { state: status, usage, ...(actualModel ? { model: actualModel } : {}), ...(error ? { error } : {}) });

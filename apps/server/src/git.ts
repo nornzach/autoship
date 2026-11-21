@@ -1,4 +1,4 @@
-import { access, appendFile, mkdir, readFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { DiffStat, Item, Project } from '../../../packages/contracts/src/index.js';
 import { config } from './config.js';
@@ -7,6 +7,7 @@ import { output, run } from './process.js';
 import { getSetting } from './store.js';
 
 const exists = (target: string) => access(target).then(() => true, () => false);
+const mirrorLocks = new Map<string, Promise<unknown>>();
 
 function remoteUrl(project: Project) {
   if (project.repo) return `https://github.com/${project.repo}.git`;
@@ -30,15 +31,21 @@ export const mirrorDir = (project: Project) => path.join(config.reposDir, projec
 export const runDir = (runId: string) => path.join(config.runsDir, runId);
 export const workspaceDir = (runId: string) => path.join(runDir(runId), 'repo');
 
-export async function refreshMirror(project: Project) {
-  const dir = mirrorDir(project);
-  const auth = await authArgs(project);
-  if (!await exists(dir)) {
-    await mkdir(config.reposDir, { recursive: true });
-    await git(config.reposDir, ['clone', '--bare', remoteUrl(project), dir], auth);
-  }
-  await git(dir, ['fetch', '--prune', remoteUrl(project), '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'], auth);
-  return dir;
+export async function refreshMirror(project: Project): Promise<string> {
+  const previous = mirrorLocks.get(project.id) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(async () => {
+    const dir = mirrorDir(project);
+    const auth = await authArgs(project);
+    if (!await exists(dir)) {
+      await mkdir(config.reposDir, { recursive: true });
+      await git(config.reposDir, ['clone', '--bare', remoteUrl(project), dir], auth);
+    }
+    await git(dir, ['fetch', '--prune', remoteUrl(project), '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'], auth);
+    return dir;
+  });
+  mirrorLocks.set(project.id, next);
+  void next.finally(() => { if (mirrorLocks.get(project.id) === next) mirrorLocks.delete(project.id); });
+  return next;
 }
 
 export function branchFor(runId: string, item: Item) {
@@ -155,4 +162,16 @@ export async function pushTag(project: Project, dir: string, tag: string, sha: s
 
 export async function readText(file: string) {
   return readFile(file, 'utf8').catch(() => null);
+}
+
+export async function pruneRunWorkspace(runId: string) {
+  await rm(workspaceDir(runId), { recursive: true, force: true }).catch(() => undefined);
+}
+
+export async function cleanupProjectFiles(projectId: string, runIds: string[]) {
+  await Promise.all([
+    rm(path.join(config.reposDir, projectId), { recursive: true, force: true }).catch(() => undefined),
+    rm(path.join(config.home, 'environments', projectId), { recursive: true, force: true }).catch(() => undefined),
+    ...runIds.map(runId => rm(runDir(runId), { recursive: true, force: true }).catch(() => undefined)),
+  ]);
 }

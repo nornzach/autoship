@@ -5,11 +5,21 @@ import { api } from './api.js';
 
 type Listener = (event: LiveEvent) => void;
 const listeners = new Set<Listener>();
+const reconnectListeners = new Set<() => void>();
 let source: EventSource | null = null;
+let everConnected = false;
 
 export function connectLive(client: QueryClient) {
   if (source) return;
   source = new EventSource('/api/stream');
+  source.onopen = () => {
+    if (everConnected) {
+      void client.invalidateQueries({ queryKey: ['inbox'] });
+      void client.invalidateQueries({ queryKey: ['run'] });
+      for (const listener of reconnectListeners) listener();
+    }
+    everConnected = true;
+  };
   source.onmessage = message => {
     const event = JSON.parse(message.data) as LiveEvent;
     if (event.kind === 'run') {
@@ -29,6 +39,7 @@ export function connectLive(client: QueryClient) {
 export function disconnectLive() {
   source?.close();
   source = null;
+  everConnected = false;
 }
 
 export function useRunEvents(runId: string) {
@@ -54,13 +65,17 @@ export function useRunEvents(runId: string) {
       if (event.kind === 'event') loaded ? merge([event.event]) : pending.push(event.event);
       if (event.kind === 'delta') setStreaming(current => ({ sessionId: event.sessionId, text: (current?.sessionId === event.sessionId ? current.text : '') + event.text }));
     };
+    const catchUp = () => {
+      void api<RunEvent[]>(`/runs/${runId}/events?after=${last.current}`).then(missed => { if (alive) merge(missed); }).catch(() => undefined);
+    };
     listeners.add(listener);
+    reconnectListeners.add(catchUp);
     void api<RunEvent[]>(`/runs/${runId}/events?after=0`).then(history => {
       if (!alive) return;
       loaded = true;
       merge([...history, ...pending]);
-    });
-    return () => { alive = false; listeners.delete(listener); };
+    }).catch(() => { loaded = true; });
+    return () => { alive = false; listeners.delete(listener); reconnectListeners.delete(catchUp); };
   }, [runId]);
   return { events, streaming };
 }

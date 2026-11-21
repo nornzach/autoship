@@ -53,7 +53,8 @@ function ActiveCard({ entry, now, cpus }: { entry: MonitorActive; now: number; c
   </Link>;
 }
 
-const reasonText = (entry: MonitorQueued, data: Monitor) => entry.reason === 'capacity' ? `并发已满（${data.worker.active}/${data.worker.capacity}）`
+const reasonText = (entry: MonitorQueued, data: Monitor) => entry.reason === 'project_paused' ? '项目已暂停'
+  : entry.reason === 'capacity' ? `并发已满（${data.worker.active}/${data.worker.capacity}）`
   : entry.reason === 'project_busy' ? '同项目有任务在编码，等它结束' : '马上开始';
 
 export function MonitorPage() {

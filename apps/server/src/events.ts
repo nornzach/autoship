@@ -26,6 +26,10 @@ export function record(runId: string, type: EventType, data: Record<string, unkn
   return next;
 }
 
+export async function flush(runId: string) {
+  await chains.get(runId)?.catch(() => undefined);
+}
+
 export async function eventsAfter(runId: string, after: number): Promise<RunEvent[]> {
   const found = await rows('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq', [runId, after]);
   return found.map(r => ({ seq: r.seq, type: r.type, sessionId: r.session_id, at: iso(r.created_at)!, data: r.data }));

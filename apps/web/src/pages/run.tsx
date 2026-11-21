@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Archive, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, CornerDownRight, Download, FileDiff, FileText, Globe,
+  Archive, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, FileDiff, FileText, Globe,
   GitMerge, GitPullRequest, Hourglass, Info, ListChecks, MessageSquare, PackageCheck, PenLine, Repeat, RotateCcw, RotateCw, Search, ShieldAlert,
   ShieldCheck, Signpost, Square, Tag, Terminal, Wrench, X,
 } from 'lucide-react';
@@ -155,50 +155,71 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
     const role = String(session.label ?? { triage: '判断', work: '编码', step: '节点' }[String(session.role)] ?? '');
     return <div className="who"><Bot size={12} />{agentName[session.agent as AgentId] ?? String(session.agent)} · {role}</div>;
   };
-  const rows: ReactNode[] = [];
+  interface PhaseGroup { key: string; label: string | null; isNode: boolean; time: string | null; items: ReactNode[] }
+  const groups: PhaseGroup[] = [];
+  const pushItem = (node: ReactNode) => {
+    if (!groups.length) groups.push({ key: 'init', label: null, isNode: false, time: null, items: [] });
+    groups[groups.length - 1]!.items.push(node);
+  };
   for (const event of events) {
     const data = event.data as Record<string, any>;
     const time = new Date(event.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     if (event.type === 'phase') {
-      const label = data.phase === 'done' ? '完成' : data.phase === 'step' ? data.step : `${phaseLabel[data.phase as Phase]}${data.phase === 'work' && data.round > 1 ? ` · 第 ${data.round} 轮` : ''}`;
-      rows.push(<div key={event.seq} className={`t-phase ${data.phase === 'step' ? 'node' : ''}`}>{label}<span className="line" /><time>{time}</time></div>);
+      const label = data.phase === 'done' ? '完成' : data.phase === 'step' ? String(data.step) : `${phaseLabel[data.phase as Phase]}${data.phase === 'work' && data.round > 1 ? ` · 第 ${data.round} 轮` : ''}`;
+      groups.push({ key: String(event.seq), label, isNode: data.phase === 'step', time, items: [] });
     } else if (event.type === 'session') {
-      rows.push(data.state === 'started'
+      pushItem(data.state === 'started'
         ? <div key={event.seq} className="t-meta"><Bot size={12} />{agentName[data.agent as AgentId] ?? data.agent} · {data.model} · {data.execution === 'docker' ? 'Docker' : '宿主机'}</div>
         : <div key={event.seq} className={`t-meta ${data.error ? 'tone-bad' : ''}`}><CornerDownRight size={12} />
           {data.state === 'done' ? '结束' : data.state === 'interrupted' ? '中断' : '失败'}{data.model ? ` · ${data.model}` : ''}
           {data.usage ? ` · ${tokens(data.usage.inputTokens + data.usage.outputTokens)} tokens` : ''}{data.usage?.costUsd ? ` · ${money(data.usage.costUsd)}` : ''}{data.error ? ` · ${data.error}` : ''}</div>);
     } else if (event.type === 'message') {
       const verdict = ['triage', 'step'].includes(String(sessions.get(event.sessionId)?.role)) ? splitVerdict(String(data.text)) : null;
-      if (verdict?.prose || !verdict) rows.push(<div key={event.seq} className="t-message">{who(event.sessionId)}<Markdown>{verdict ? verdict.prose : String(data.text)}</Markdown></div>);
-      if (verdict) rows.push(<details key={`${event.seq}-json`} className="t-thinking"><summary><ChevronRight size={12} />结论 JSON</summary><pre className="log">{verdict.json}</pre></details>);
+      if (verdict?.prose || !verdict) pushItem(<div key={event.seq} className="t-message">{who(event.sessionId)}<Markdown>{verdict ? verdict.prose : String(data.text)}</Markdown></div>);
+      if (verdict) pushItem(<details key={`${event.seq}-json`} className="t-thinking"><summary><ChevronRight size={12} />结论 JSON</summary><pre className="log">{verdict.json}</pre></details>);
     } else if (event.type === 'thinking') {
-      rows.push(<details key={event.seq} className="t-thinking"><summary><ChevronRight size={12} />思考</summary><div>{String(data.text)}</div></details>);
+      pushItem(<details key={event.seq} className="t-thinking"><summary><ChevronRight size={12} />思考</summary><div>{String(data.text)}</div></details>);
     } else if (event.type === 'tool') {
-      rows.push(<ToolRow key={event.seq} event={event} result={results.get(String(data.id))} />);
+      pushItem(<ToolRow key={event.seq} event={event} result={results.get(String(data.id))} />);
     } else if (event.type === 'command' && !consumed.has(event.seq)) {
-      rows.push(<CommandRow key={event.seq} event={event} final={commandFinals.get(event.seq)} />);
+      pushItem(<CommandRow key={event.seq} event={event} final={commandFinals.get(event.seq)} />);
     } else if (event.type === 'note') {
-      rows.push(<NoteRow key={event.seq} event={event} />);
+      pushItem(<NoteRow key={event.seq} event={event} />);
     } else if (event.type === 'action') {
       const Icon = actionIcon[data.kind as ActionKind] ?? Info;
       const tone = data.status === 'failed' || data.status === 'rejected' ? 'bad' : data.status === 'proposed' ? 'signal' : data.status === 'done' ? 'ok' : undefined;
       if (data.kind === 'reply' && data.status === 'done' && data.result?.text) {
-        rows.push(<div key={event.seq}><Note icon={Icon} tone="ok">{data.result.url ? <>已回复 · <a className="link" href={data.result.url} target="_blank" rel="noreferrer">在 GitHub 查看</a></> : '已回复你'}</Note>
+        pushItem(<div key={event.seq}><Note icon={Icon} tone="ok">{data.result.url ? <>已回复 · <a className="link" href={data.result.url} target="_blank" rel="noreferrer">在 GitHub 查看</a></> : '已回复你'}</Note>
           <div className="t-quote"><Markdown>{String(data.result.text)}</Markdown></div></div>);
       } else {
         const prefix = { done: '', failed: '失败：', proposed: '等你确认：', skipped: '跳过：', approved: '已批准：', rejected: '已拒绝：' }[String(data.status)] ?? '';
-        rows.push(<Note key={event.seq} icon={Icon} tone={tone}>{prefix}{String(data.summary)}
+        pushItem(<Note key={event.seq} icon={Icon} tone={tone}>{prefix}{String(data.summary)}
           {data.result?.url && <> · <a className="link" href={data.result.url} target="_blank" rel="noreferrer">{String(data.result.url).replace('https://github.com/', '')}</a></>}
           {data.error && <span className="tone-bad"> · {data.error}</span>}</Note>);
       }
     } else if (event.type === 'error') {
-      rows.push(<Note key={event.seq} icon={CircleX} tone="bad">{String(data.message)}</Note>);
+      pushItem(<Note key={event.seq} icon={CircleX} tone="bad">{String(data.message)}</Note>);
     }
   }
-  if (streaming) rows.push(<div key="streaming" className="t-message">{who(streaming.sessionId)}<div className="markdown caret" style={{ whiteSpace: 'pre-wrap' }}>{streaming.text}</div></div>);
-  else if (running) rows.push(<div key="working" className="working"><span className="live-dot" />处理中</div>);
-  return <div className="timeline">{rows.length ? rows : <p className="faint small">等待开始…</p>}</div>;
+  if (streaming) pushItem(<div key="streaming" className="t-message">{who(streaming.sessionId)}<div className="markdown caret" style={{ whiteSpace: 'pre-wrap' }}>{streaming.text}</div></div>);
+  else if (running) pushItem(<div key="working" className="working"><span className="live-dot" />处理中</div>);
+  return <div className="timeline">{groups.length ? groups.map((group, index) => {
+    if (!group.label) return <div key={group.key}>{group.items}</div>;
+    const isLast = index === groups.length - 1;
+    const collapsible = group.items.length > 0;
+    const defaultOpen = isLast || group.items.length <= 4;
+    if (!collapsible) return <div key={group.key} className={`t-phase ${group.isNode ? 'node' : ''}`}>{group.label}<span className="line" /><time>{group.time}</time></div>;
+    return <details key={group.key} className="t-group" open={defaultOpen}>
+      <summary className={`t-phase ${group.isNode ? 'node' : ''}`}>
+        <ChevronRight size={13} className="t-chevron" />
+        <span>{group.label}</span>
+        <span className="t-count">{group.items.length} 条</span>
+        <span className="line" />
+        <time>{group.time}</time>
+      </summary>
+      <div className="t-group-body">{group.items}</div>
+    </details>;
+  }) : <p className="faint small">等待开始…</p>}</div>;
 }
 
 function Attention({ detail }: { detail: RunDetail }) {
@@ -271,6 +292,68 @@ function ActionList({ actions }: { actions: Action[] }) {
   })}</div>;
 }
 
+function InterjectBar({ runId, running }: { runId: string; running: boolean }) {
+  const [text, setText] = useState('');
+  const queryClient = useQueryClient();
+  const send = useMutation({
+    mutationFn: (interrupt: boolean) => api(`/runs/${runId}/note`, { body: { message: text, interrupt } }),
+    onSuccess: (_, interrupt) => {
+      setText('');
+      toast(interrupt ? '已插话，正在带着新说明重跑当前阶段' : '已记录，将在下一轮生效');
+      void queryClient.invalidateQueries({ queryKey: ['run', runId] });
+    },
+  });
+  return <div className="interject">
+    <textarea rows={2} placeholder="运行中给 agent 补一句话…（⌘↵ 下一轮生效）" value={text}
+      onChange={event => setText(event.target.value)}
+      onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim() && !send.isPending) send.mutate(false); }} />
+    <div className="row wrap">
+      <span className="faint small grow">{send.error ? <span className="error-text">{errorText(send.error)}</span> : '补充会写入维护者说明，下一轮或重跑时自动附带。'}</span>
+      {running && <button className="small" disabled={!text.trim() || send.isPending} onClick={() => send.mutate(true)}>打断并重跑</button>}
+      <button className="small primary" disabled={!text.trim() || send.isPending} onClick={() => send.mutate(false)}><ArrowUp size={13} />下一轮生效</button>
+    </div>
+  </div>;
+}
+
+function CompareModal({ detail, onClose }: { detail: RunDetail; onClose: () => void }) {
+  const { run, replays } = detail;
+  const baseElapsed = new Date(run.finishedAt ?? run.updatedAt).getTime() - new Date(run.createdAt).getTime();
+  const entries = [
+    {
+      id: run.id, label: '原运行', agent: run.agent, model: run.model, status: run.status,
+      passed: run.verify ? run.verify.passed : null, round: run.round, usage: run.usage, diff: run.diff, elapsedMs: Math.max(0, baseElapsed),
+    },
+    ...replays.map((entry, index) => ({ ...entry, label: `重放 #${index + 1}` })),
+  ];
+  const [selected, setSelected] = useState(entries[0]!.id);
+  const patch = useQuery({ queryKey: ['diff', selected], queryFn: () => api<string>(`/runs/${selected}/diff`) });
+  return <Modal title="运行对比" large onClose={onClose}>
+    <div className="stack">
+      <div className="compare-wrap">
+        <table className="compare-table">
+          <thead><tr><th>运行</th><th>Agent / 模型</th><th>验证</th><th>轮数</th><th>耗时</th><th>改动</th><th>用量</th></tr></thead>
+          <tbody>{entries.map(entry => <tr key={entry.id} className={selected === entry.id ? 'selected' : ''} onClick={() => setSelected(entry.id)}>
+            <td><strong>{entry.label}</strong></td>
+            <td className="mono small">{entry.agent ? agentName[entry.agent] : '—'}{entry.model ? ` · ${entry.model}` : ''}</td>
+            <td>{entry.passed === null ? <Badge tone="muted">{entry.status}</Badge> : <Badge tone={entry.passed ? 'ok' : 'bad'}>{entry.passed ? '通过' : '没通过'}</Badge>}</td>
+            <td className="mono small">{entry.round || '—'}</td>
+            <td className="mono small">{duration(entry.elapsedMs)}</td>
+            <td>{entry.diff ? <span className="diffstat"><span className="add">+{entry.diff.added}</span><span className="del">−{entry.diff.removed}</span><span className="faint">({entry.diff.files.length})</span></span> : <span className="faint">—</span>}</td>
+            <td className="mono small">{tokens(entry.usage.inputTokens + entry.usage.outputTokens)}{entry.usage.costUsd ? ` · ${money(entry.usage.costUsd)}` : ''}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      <div className="stack tight">
+        <div className="row"><span className="small muted grow">点击上方任意一行切换查看对应的代码改动（Diff）</span>
+          <Link className="link small" to={`/runs/${selected}`} onClick={onClose}>打开该运行 ↗</Link></div>
+        {patch.isPending ? <Skeleton rows={6} /> : patch.data ? <div className="diff" style={{ maxHeight: 360 }}>{patch.data.split('\n').map((line, index) => <div key={index} className={
+          line.startsWith('diff --git') ? 'd-file' : line.startsWith('@@') ? 'd-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'd-add' : line.startsWith('-') && !line.startsWith('---') ? 'd-del' : ''}>{line || ' '}</div>)}</div>
+          : <p className="faint small">这次运行没有改动文件。</p>}
+      </div>
+    </div>
+  </Modal>;
+}
+
 function ReplayForm({ detail, onClose }: { detail: RunDetail; onClose: () => void }) {
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api<AgentStatus[]>('/agents') }).data ?? [];
   const providers = useProviders().data ?? [];
@@ -296,7 +379,7 @@ function More({ label, children }: { label: string; children: ReactNode }) {
   return <details><summary><ChevronRight size={12} />{label}</summary><div>{children}</div></details>;
 }
 
-function Facts({ detail }: { detail: RunDetail }) {
+function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void }) {
   const { run, item, actions, sessions, replays } = detail;
   const [diff, setDiff] = useState(false);
   const providers = useProviders().data ?? [];
@@ -344,10 +427,13 @@ function Facts({ detail }: { detail: RunDetail }) {
       </dl>
       {containers.length > 0 && <div style={{ marginTop: 12 }}><div className="faint small" style={{ marginBottom: 4 }}>容器</div><Containers containers={containers} cpus={monitor?.docker.cpus ?? null} /></div>}
       {run.replayOf && <p style={{ marginTop: 10 }}>这是 <Link className="link" to={`/runs/${run.replayOf}`}>原运行</Link> 的重放</p>}
-      {replays.length > 0 && <div style={{ marginTop: 12 }}><div className="faint small" style={{ marginBottom: 4 }}>重放</div>{replays.map(entry => <Link key={entry.id} to={`/runs/${entry.id}`} className="line-item">
-        <span className="ellipsis">{entry.agent ? agentName[entry.agent] : '—'} · {entry.model || '默认模型'}</span>
-        {entry.passed === null ? <span className="faint small">{entry.status}</span> : <Badge tone={entry.passed ? 'ok' : 'bad'}>{entry.passed ? '通过' : '没通过'}</Badge>}
-      </Link>)}</div>}
+      {replays.length > 0 && <div style={{ marginTop: 12 }}>
+        <div className="row" style={{ marginBottom: 4 }}><span className="faint small grow">重放</span>
+          <button className="ghost small" onClick={onCompare}><Columns2 size={13} />对比</button></div>
+        {replays.map(entry => <Link key={entry.id} to={`/runs/${entry.id}`} className="line-item">
+          <span className="ellipsis">{entry.agent ? agentName[entry.agent] : '—'} · {entry.model || '默认模型'}</span>
+          {entry.passed === null ? <span className="faint small">{entry.status}</span> : <Badge tone={entry.passed ? 'ok' : 'bad'}>{entry.passed ? '通过' : '没通过'}</Badge>}
+        </Link>)}</div>}
     </Fact>
     <Fact title="原始内容" side={item.url && <a className="link small" href={item.url} target="_blank" rel="noreferrer">GitHub ↗</a>}>
       <p className="faint small">{item.author} · {item.thread.length} 条评论{item.notes.length ? ` · 你补充了 ${item.notes.length} 条` : ''}</p>
@@ -363,6 +449,7 @@ export function RunPage() {
   const detail = useQuery({ queryKey: ['run', runId], queryFn: () => api<RunDetail>(`/runs/${runId}`) });
   const { events, streaming } = useRunEvents(runId);
   const [replay, setReplay] = useState(false);
+  const [compare, setCompare] = useState(false);
   const cancel = useMutation({ mutationFn: () => api(`/runs/${runId}/cancel`, { body: {} }), onSuccess: () => { toast('已停止'); void queryClient.invalidateQueries({ queryKey: ['run', runId] }); } });
   const again = useMutation({ mutationFn: () => api<{ runId: string }>(`/runs/${runId}/retry`, { body: {} }), onSuccess: ({ runId: next }) => navigate(`/runs/${next}`) });
   const bottom = useRef<HTMLDivElement>(null);
@@ -407,10 +494,12 @@ export function RunPage() {
         {!live && <section className="summary"><div className="summary-head"><h2>总结</h2><CopyButton text={detail.data.brief} /></div><Markdown>{detail.data.brief}</Markdown></section>}
         <div className="section-label">{live && <span className="live-dot" />}过程</div>
         <Timeline events={events} streaming={streaming} running={run.status === 'running'} />
+        {live && <InterjectBar runId={run.id} running={run.status === 'running'} />}
         <div ref={bottom} />
       </div>
-      <Facts detail={detail.data} />
+      <Facts detail={detail.data} onCompare={() => setCompare(true)} />
     </div>
     {replay && <ReplayForm detail={detail.data} onClose={() => setReplay(false)} />}
+    {compare && <CompareModal detail={detail.data} onClose={() => setCompare(false)} />}
   </div>;
 }

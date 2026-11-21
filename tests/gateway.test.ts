@@ -34,3 +34,13 @@ test('chat completions with tool calls become anthropic messages', () => {
   assert.equal(message.stop_reason, 'tool_use');
   assert.deepEqual(message.usage, { input_tokens: 7, output_tokens: 3 });
 });
+
+test('gateway preserves reasoning_content as thinking blocks and allows omitting stream_options', () => {
+  const chat = toChat({ max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'hi' }] }, 'r1', { includeUsage: false });
+  assert.equal('stream_options' in chat, false);
+  const message = fromChat({
+    id: 'c2', choices: [{ finish_reason: 'stop', message: { reasoning_content: 'step 1', content: 'done' } }],
+    usage: { prompt_tokens: 5, completion_tokens: 2 },
+  }, 'r1');
+  assert.deepEqual(message.content, [{ type: 'thinking', thinking: 'step 1' }, { type: 'text', text: 'done' }]);
+});

@@ -83,11 +83,21 @@ export async function deleteProvider(id: string) {
   await exec('DELETE FROM providers WHERE id = ?', [id]);
 }
 
-const toProject = (r: Row): Project => ({
-  id: r.id, name: r.name, repo: r.repo, localPath: r.local_path, baseBranch: r.base_branch, brief: r.brief, rules: r.rules,
-  policy: { ...defaultPolicy(), ...r.policy, levels: { ...defaultPolicy().levels, ...r.policy?.levels } },
-  settings: { ...defaultSettings(), ...r.settings }, paused: Boolean(r.paused), createdAt: iso(r.created_at)!,
-});
+const toProject = (r: Row): Project => {
+  const defaults = defaultSettings();
+  const raw = r.settings ?? {};
+  return {
+    id: r.id, name: r.name, repo: r.repo, localPath: r.local_path, baseBranch: r.base_branch, brief: r.brief, rules: r.rules,
+    policy: { ...defaultPolicy(), ...r.policy, levels: { ...defaultPolicy().levels, ...r.policy?.levels } },
+    settings: {
+      ...defaults, ...raw,
+      coding: { ...defaults.coding, ...raw.coding, agents: { ...defaults.coding.agents, ...raw.coding?.agents } },
+      triage: { ...defaults.triage, ...raw.triage },
+      watch: { ...defaults.watch, ...raw.watch },
+    },
+    paused: Boolean(r.paused), createdAt: iso(r.created_at)!,
+  };
+};
 
 export async function listProjects() {
   return (await rows('SELECT * FROM projects ORDER BY created_at')).map(toProject);
@@ -106,19 +116,22 @@ export async function createProject(draft: ProjectDraft, settings: Partial<Proje
   return id;
 }
 
-export async function updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'repo' | 'localPath' | 'baseBranch' | 'brief' | 'rules' | 'policy' | 'settings' | 'paused'>>) {
+export async function updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'repo' | 'localPath' | 'baseBranch' | 'brief' | 'rules' | 'policy' | 'settings' | 'paused'>>, options: { resetCursor?: boolean } = {}) {
   const columns: Record<string, unknown> = {
     name: patch.name, repo: patch.repo, local_path: patch.localPath, base_branch: patch.baseBranch, brief: patch.brief, rules: patch.rules,
     policy: patch.policy && json(patch.policy), settings: patch.settings && json(patch.settings),
     paused: patch.paused === undefined ? undefined : Number(patch.paused),
+    ...(options.resetCursor ? { github_cursor: null } : {}),
   };
   const entries = Object.entries(columns).filter(([, value]) => value !== undefined);
   if (!entries.length) return;
   await exec(`UPDATE projects SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`, [...entries.map(([, value]) => value), id]);
 }
 
-export async function deleteProject(id: string) {
-  await tx(async conn => {
+export async function deleteProject(id: string): Promise<string[]> {
+  return tx(async conn => {
+    const [found] = await conn.query<any[]>('SELECT id FROM runs WHERE project_id = ?', [id]);
+    const ids = found.map(entry => entry.id as string);
     const runIds = `SELECT id FROM runs WHERE project_id = ?`;
     await conn.query(`DELETE FROM run_events WHERE run_id IN (${runIds})`, [id]);
     await conn.query(`DELETE FROM actions WHERE run_id IN (${runIds})`, [id]);
@@ -126,6 +139,7 @@ export async function deleteProject(id: string) {
     await conn.query(`DELETE FROM notifications WHERE run_id IN (${runIds})`, [id]);
     for (const table of ['runs', 'items', 'memories', 'channels']) await conn.query(`DELETE FROM ${table} WHERE project_id = ?`, [id]);
     await conn.query('DELETE FROM projects WHERE id = ?', [id]);
+    return ids;
   });
 }
 
@@ -262,7 +276,11 @@ export async function addActions(runId: string, list: { kind: ActionKind; level:
 }
 
 export async function retryFailedActions(runId: string) {
-  await exec(`UPDATE actions SET status = 'pending', error = NULL WHERE run_id = ? AND status = 'failed'`, [runId]);
+  await exec(`UPDATE actions SET status = CASE WHEN level = 'ask' THEN 'approved' ELSE 'pending' END, error = NULL WHERE run_id = ? AND status = 'failed'`, [runId]);
+}
+
+export async function resetProposedActions(runId: string) {
+  await exec(`UPDATE actions SET status = 'pending' WHERE run_id = ? AND status = 'proposed'`, [runId]);
 }
 
 export async function requiredKind(actionId: string) {
@@ -387,8 +405,9 @@ export async function finishNotification(runId: string, channelId: string, key: 
 }
 
 export async function listInbox(filter: { projectId?: string; limit?: number } = {}): Promise<InboxEntry[]> {
-  const found = await rows(`${runSelect} JOIN (SELECT item_id, MAX(created_at) AS latest FROM runs WHERE replay_of IS NULL GROUP BY item_id) l
-    ON l.item_id = r.item_id AND l.latest = r.created_at WHERE r.replay_of IS NULL ${filter.projectId ? 'AND r.project_id = ?' : ''}
+  const found = await rows(`${runSelect}
+    JOIN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, id DESC) AS pos FROM runs WHERE replay_of IS NULL) ranked WHERE pos = 1) l
+    ON l.id = r.id WHERE r.replay_of IS NULL ${filter.projectId ? 'AND r.project_id = ?' : ''}
     ORDER BY r.updated_at DESC LIMIT ?`, filter.projectId ? [filter.projectId, filter.limit ?? 200] : [filter.limit ?? 200]);
   if (!found.length) return [];
   const runs = found.map(toRun);
@@ -428,7 +447,7 @@ export async function liveRuns() {
 
 export async function waitingCount() {
   const found = await row(`SELECT COUNT(*) AS count FROM runs WHERE status IN ('waiting', 'failed') AND replay_of IS NULL
-    AND id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC) AS position FROM runs) latest WHERE position = 1)`);
+    AND id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, id DESC) AS position FROM runs WHERE replay_of IS NULL) latest WHERE position = 1)`);
   return Number(found?.count ?? 0);
 }
 
@@ -441,4 +460,20 @@ export async function lastPassedVerify(projectId: string) {
 export async function recentDecisions(projectId: string, excludeItemId: string) {
   return rows<{ title: string; decision: Decision; number: number | null }>(`SELECT i.title, i.number, r.decision FROM runs r JOIN items i ON i.id = r.item_id
     WHERE r.project_id = ? AND r.item_id <> ? AND r.decision IS NOT NULL AND r.replay_of IS NULL ORDER BY r.created_at DESC LIMIT 15`, [projectId, excludeItemId]);
+}
+
+export async function findRunForPr(projectId: string, prNumber: number): Promise<Run | null> {
+  const found = await row(`${runSelect} JOIN actions a ON a.run_id = r.id
+    WHERE r.project_id = ? AND r.replay_of IS NULL AND a.kind = 'pr' AND a.status = 'done'
+    AND CAST(JSON_EXTRACT(a.result, '$.number') AS UNSIGNED) = ?
+    ORDER BY r.created_at DESC LIMIT 1`, [projectId, prNumber]);
+  return found ? toRun(found) : null;
+}
+
+export async function prunableRunIds(olderThanDays = 7, onlyClosedItems = false): Promise<string[]> {
+  const found = await rows<{ id: string }>(
+    `SELECT r.id FROM runs r JOIN items i ON i.id = r.item_id
+     WHERE r.status IN ('done', 'cancelled') AND r.finished_at IS NOT NULL AND r.finished_at < NOW(3) - INTERVAL ? DAY
+     ${onlyClosedItems ? `AND i.state = 'closed'` : ''}`, [olderThanDays]);
+  return found.map(entry => entry.id);
 }
