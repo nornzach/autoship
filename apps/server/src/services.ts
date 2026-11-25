@@ -69,7 +69,7 @@ export async function withServices<T>(input: { runId: string; replayOf: string |
     await input.note(`启动测试服务：${Object.keys(services).join('、')}（服务内存上限合计 ${total / mib} MiB）`);
     try {
       try {
-        await output('docker', [...compose, 'up', '--wait', '--pull', 'never'], { cwd: directory, signal });
+        await output('docker', [...compose, 'up', '--wait', '--pull', 'never'], { cwd: directory, signal, idleTimeoutMs: 15 * 60_000 });
       } catch (error) {
         signal.throwIfAborted();
         const logs = await output('docker', [...compose, 'logs', '--no-color', '--tail', '12'], { timeoutMs: 15_000 }).catch(() => '');
@@ -78,9 +78,12 @@ export async function withServices<T>(input: { runId: string; replayOf: string |
       return await task({ network: `${group}_default`, memoryBytes, images });
     } finally {
       try {
-        const logs = await output('docker', [...compose, 'logs', '--no-color', '--tail', '100'], { timeoutMs: 15_000 });
-        await writeFile(path.join(directory, `${phase}-${input.round}.log`), tail(logs, 64_000));
-      } finally { await output('docker', [...compose, 'down', '--volumes', '--remove-orphans', '--timeout', '5'], { timeoutMs: 60_000 }); }
+        const logs = await output('docker', [...compose, 'logs', '--no-color', '--tail', '100'], { timeoutMs: 15_000 }).catch(() => '');
+        if (logs) await writeFile(path.join(directory, `${phase}-${input.round}.log`), tail(logs, 64_000)).catch(() => undefined);
+      } finally {
+        await output('docker', [...compose, 'down', '--volumes', '--remove-orphans', '--timeout', '5'], { timeoutMs: 60_000 })
+          .catch(error => console.warn('services down', error instanceof Error ? error.message : error));
+      }
     }
   } finally { reserved -= total + memoryBytes; }
 }

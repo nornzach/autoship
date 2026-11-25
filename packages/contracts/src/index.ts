@@ -190,6 +190,20 @@ export interface WorkResult {
 export type Phase = 'analyze' | 'review' | 'feedback' | 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
 export type RunStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
 
+export type ObserverVerdict = 'ok' | 'advise' | 'veto';
+export type ObserverCategory = 'progress' | 'waste' | 'security';
+export type ObserverTrigger = 'round_cadence' | 'oscillation' | 'repeat_verify' | 'tool_loop' | 'security_signal' | 'long_session';
+
+export interface ObserverReport {
+  verdict: ObserverVerdict;
+  category: ObserverCategory;
+  trigger: ObserverTrigger;
+  round: number;
+  summary: string;
+  advice: string | null;
+  evidence: string[];
+}
+
 export interface Waiting {
   kind: 'approval' | 'question' | 'plan_input' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed';
   message: string;

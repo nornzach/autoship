@@ -32,6 +32,7 @@ export interface SessionRequest {
   system: string;
   readOnly: boolean;
   signal: AbortSignal;
+  onEvent?: (event: { type: 'tool' | 'tool_result' | 'error'; id?: string; name?: string; input?: unknown; ok?: boolean; output?: string; message?: string }) => void;
 }
 
 export interface SessionOutcome {
@@ -68,7 +69,7 @@ async function resolveModel(agentId: AgentId, choice: ModelChoice, execution: Ex
   return { provider: translated, baseUrl: local(gateway.url), close: gateway.close };
 }
 
-type AgentRequest = Pick<SessionRequest, 'agent' | 'choice' | 'execution' | 'system' | 'prompt' | 'isolated'>;
+type AgentRequest = Pick<SessionRequest, 'agent' | 'choice' | 'execution' | 'system' | 'prompt' | 'isolated'> & { role?: string };
 
 async function prepareAgent(request: AgentRequest, agentDir: string, readOnly: boolean, dialogue = false) {
   const model = await resolveModel(request.agent, request.choice, request.execution, request.isolated);
@@ -84,17 +85,22 @@ async function prepareAgent(request: AgentRequest, agentDir: string, readOnly: b
   } catch (error) { model.close(); throw error; }
 }
 
-export async function runDialogue(request: AgentRequest, signal: AbortSignal) {
+const dialogueIdleMs = 10 * 60_000;
+const sessionIdleMs = 30 * 60_000;
+const commandIdleMs = 30 * 60_000;
+
+export async function runDialogue(request: AgentRequest, signal: AbortSignal, onUsage?: (usage: Usage) => void) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'autoship-dialogue-'));
   try {
     const agent = adapter(request.agent);
     const launch = await prepareAgent(request, directory, true, true);
     const parse = agent.parser();
-    let message: string | null = null, error: string | null = null;
-    const options = { signal, input: request.prompt, onLine: (line: string, stream: string) => {
+    let message: string | null = null, error: string | null = null, timedOut = false, usage = emptyUsage();
+    const options = { signal, idleTimeoutMs: dialogueIdleMs, input: request.prompt, onLine: (line: string, stream: string) => {
       if (stream !== 'stdout') return;
       for (const event of parse(line)) {
         if (event.type === 'message') message = event.text;
+        if (event.type === 'usage') usage = event.total ? event.usage : addUsage(usage, event.usage);
         if (event.type === 'error') error = event.message;
         if (event.type === 'recovered') error = null;
       }
@@ -103,15 +109,18 @@ export async function runDialogue(request: AgentRequest, signal: AbortSignal) {
     try {
       signal.throwIfAborted();
       const result = request.execution === 'docker'
-        ? await run('docker', await containerArgs({ name, runId: id, role: 'environment', image: workbenchImage, cache: null, dialogue: true,
+        ? await run('docker', await containerArgs({ name, runId: id, role: request.role ?? 'environment', image: workbenchImage, cache: null, dialogue: true,
           env: Object.keys(launch.env), mounts: [[directory, '/autoship/session']], command: [agent.bin, ...launch.args] }), { ...options, env: { ...process.env, ...launch.env } })
         : await run(await hostCommand(request.agent), launch.args, { ...options, cwd: directory, env: hostEnv(launch.env) });
+      timedOut = result.timedOut;
+      if (usage.inputTokens || usage.outputTokens || usage.costUsd) onUsage?.(usage);
       if (result.aborted) throw new Error('环境对话已中止，可以重新发送');
+      if (result.timedOut) throw new Error(`${agent.name} 连续 ${Math.round(dialogueIdleMs / 60_000)} 分钟无输出，已中止，可以重试`);
       if (error || result.code !== 0) throw new Error(error || result.stderr.trim().split('\n').slice(-4).join('\n') || `${agent.name} 未完成环境对话`);
       return message;
     } finally {
       launch.close();
-      if (signal.aborted && request.execution === 'docker') await removeContainer(name);
+      if ((signal.aborted || timedOut) && request.execution === 'docker') await removeContainer(name);
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
@@ -135,7 +144,7 @@ async function dockerTask(input: { name: string; image: string; runId: string; r
   options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     const result = await run('docker', args, { ...options, env: { ...process.env, ...options.env } });
-    if (result.aborted) await removeContainer(input.name);
+    if (result.aborted || result.timedOut) await removeContainer(input.name);
     for (const { relative, source, dev, ino } of metadata) {
       const stat = await lstat(source).catch(() => null);
       if (stat?.isDirectory() && stat.dev === dev && stat.ino === ino && await realpath(source) === path.join(root, relative)) continue;
@@ -170,11 +179,11 @@ export async function runSession(request: SessionRequest): Promise<SessionOutcom
       for (const event of events) {
         if (event.type === 'delta') publish({ kind: 'delta', runId: request.runId, sessionId, text: event.text });
         else if (event.type === 'usage') usage = event.total ? event.usage : addUsage(usage, event.usage);
-        else if (event.type === 'error') error = event.message;
+        else if (event.type === 'error') { error = event.message; request.onEvent?.({ type: 'error', message: event.message }); }
         else if (event.type === 'recovered') error = null;
         else if (event.type === 'model') actualModel ??= event.model;
-        else if (event.type === 'tool') void say('tool', { id: event.id, name: event.name, input: event.input });
-        else if (event.type === 'tool_result') void say('tool_result', { id: event.id, ok: event.ok, output: tail(event.output, 6000) });
+        else if (event.type === 'tool') { void say('tool', { id: event.id, name: event.name, input: event.input }); request.onEvent?.({ type: 'tool', id: event.id, name: event.name, input: event.input }); }
+        else if (event.type === 'tool_result') { const out = tail(event.output, 6000); void say('tool_result', { id: event.id, ok: event.ok, output: out }); request.onEvent?.({ type: 'tool_result', id: event.id, ok: event.ok, output: out }); }
         else {
           if (event.type === 'message') lastMessage = event.text;
           void say(event.type, { text: event.text });
@@ -182,7 +191,7 @@ export async function runSession(request: SessionRequest): Promise<SessionOutcom
       }
     };
     const name = `autoship-${config.instance}-${sessionId}`;
-    const options = { signal: request.signal, onLine };
+    const options = { signal: request.signal, idleTimeoutMs: sessionIdleMs, onLine };
     const mounts: ContainerMount[] = [[agentDir, '/autoship/session']];
     if (request.execution === 'docker' && request.role === 'work') {
       const resultFile = path.join(request.workspace, '.autoship', 'result.json');
@@ -194,6 +203,7 @@ export async function runSession(request: SessionRequest): Promise<SessionOutcom
       : await run(await hostCommand(request.agent), launch.args, { ...options, cwd: request.workspace, env: hostEnv(launch.env) });
     await writes;
     if (result.aborted) error = '已停止';
+    else if (result.timedOut) error = `${agent.name} 连续 ${Math.round(sessionIdleMs / 60_000)} 分钟无任何输出，判定卡死并已终止`;
     else if (result.code === null && !error) error = `${agent.name} 进程被意外终止`;
     else if (result.code !== 0 && !error) error = stderr.trim().split('\n').slice(-8).join('\n') || `${agent.name} 退出码 ${result.code}`;
   } catch (caught) {
@@ -218,12 +228,13 @@ async function hostCommand(agentId: AgentId) {
 export async function runCommand(input: { command: string; execution: Execution; image: string; cache: string | null; runId: string; workspace: string; repositoryPaths: string[]; stack?: TestNetwork;
   env: Record<string, string>; signal: AbortSignal }) {
   const name = `autoship-${config.instance}-${randomUUID().slice(0, 12)}`;
-  const options = { signal: input.signal };
+  const options = { signal: input.signal, idleTimeoutMs: commandIdleMs };
   const result = input.execution === 'docker'
     ? await dockerTask({ ...input, name, role: 'verify', command: ['sh', '-ec', input.command] }, { ...options, env: input.env })
     : await run('sh', ['-elc', input.command], { ...options, cwd: input.workspace, env: hostEnv(input.env) });
+  const notice = result.timedOut ? `\n[autoship] 命令连续 ${Math.round(commandIdleMs / 60_000)} 分钟无任何输出，判定卡死并已终止` : '';
   return {
-    exitCode: result.code,
-    output: `${result.stdout}${result.stderr ? `\n${result.stderr}` : ''}`,
+    exitCode: result.timedOut ? null : result.code,
+    output: `${result.stdout}${result.stderr ? `\n${result.stderr}` : ''}${notice}`,
   };
 }

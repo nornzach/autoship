@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Archive, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, FileDiff, FileText, Globe,
+  Archive, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, Eye, FileDiff, FileText, Globe,
   GitMerge, GitPullRequest, Hourglass, Info, ListChecks, MessageSquare, PackageCheck, PenLine, Repeat, RotateCcw, RotateCw, Search, ShieldAlert,
   ShieldCheck, Signpost, Sparkles, Square, Tag, Terminal, Wrench, X,
 } from 'lucide-react';
@@ -135,6 +135,16 @@ function NoteRow({ event }: { event: RunEvent }) {
       <strong>{data.name}{data.verdict === 'pass' ? ' 通过' : ' 没通过'}{data.edited ? '（改了代码）' : ''}</strong><Markdown>{data.summary}</Markdown>
       {data.issues?.length > 0 && <ul>{data.issues.map((issue: string, index: number) => <li key={index}><Markdown>{issue}</Markdown></li>)}</ul>}
     </Note>;
+    case 'observer': {
+      const verdict = String(data.verdict ?? 'ok');
+      const label = verdict === 'veto' ? (data.category === 'security' ? '观察者安全叫停' : '观察者叫停') : verdict === 'advise' ? '观察者建议' : '观察者巡检正常';
+      const tone = verdict === 'veto' ? 'bad' : verdict === 'advise' ? 'signal' : undefined;
+      return <Note icon={verdict === 'veto' ? ShieldAlert : Eye} tone={tone}>
+        <strong>{label}</strong><Markdown>{String(data.summary ?? '')}</Markdown>
+        {verdict === 'advise' && data.advice && data.advice !== data.summary && <Markdown>{`建议：${String(data.advice)}`}</Markdown>}
+        {Array.isArray(data.evidence) && data.evidence.length > 0 && <ul>{data.evidence.map((item: string, index: number) => <li key={index}>{item}</li>)}</ul>}
+      </Note>;
+    }
     case 'waiting': return <Note icon={CircleAlert} tone="signal"><Markdown>{data.message}</Markdown></Note>;
     case 'notify': return <Note icon={data.ok ? Bell : BellOff} tone={data.ok ? undefined : 'bad'}>{data.message}</Note>;
     case 'retry': return <Note icon={RotateCcw}>{data.message}</Note>;
