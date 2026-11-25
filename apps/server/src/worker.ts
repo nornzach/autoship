@@ -1,5 +1,6 @@
 import { access } from 'node:fs/promises';
 import path from 'node:path';
+import type { Project, SyncResult } from '../../../packages/contracts/src/index.js';
 import { pruneSessions } from './auth.js';
 import { config } from './config.js';
 import { exec, rows, tx } from './db.js';
@@ -9,7 +10,7 @@ import { activeRuns, processRun } from './flow.js';
 import { pruneRunWorkspace, runDir } from './git.js';
 import * as github from './github.js';
 import {
-  addNote, createRun, findRunForPr, getProject, getSetting, listActions, listProjects, patchAction, patchRun, prunableRunIds, resetProposedActions, upsertRemoteItem,
+  applyPrFeedback, createRun, findRunForPr, getProject, getSetting, listProjects, prunableRunIds, upsertRemoteItem,
 } from './store.js';
 
 const lease = 'NOW(3) + INTERVAL 90 SECOND';
@@ -18,7 +19,7 @@ let stopping = false;
 export const pollSeconds = 60;
 export const workerStatus = {
   startedAt: new Date().toISOString(),
-  sources: new Map<string, { at: string; created: number; error: string | null }>(),
+  sources: new Map<string, SyncResult & { at: string; error: string | null }>(),
 };
 
 async function recover() {
@@ -32,23 +33,23 @@ async function recover() {
   }
 }
 
-async function claim() {
+export async function claimRun() {
   const capacity = await getSetting('maxConcurrentRuns', 3);
-  if (activeRuns().length >= capacity) return null;
+  const active = activeRuns();
+  if (active.length >= capacity) return null;
   return tx(async conn => {
     const [queued] = await conn.query<any[]>(
-      `SELECT r.id, r.project_id, r.phase, i.kind FROM runs r JOIN projects p ON p.id = r.project_id JOIN items i ON i.id = r.item_id
-       WHERE r.status = 'queued' AND p.paused = 0 ORDER BY (i.kind = 'onboarding') DESC, r.created_at LIMIT 20 FOR UPDATE SKIP LOCKED`);
-    if (!queued.length) return null;
-    const running = new Set(activeRuns());
-    const [busy] = await conn.query<any[]>(`SELECT DISTINCT project_id FROM runs WHERE status = 'running' AND phase IN ('work', 'verify', 'step')`);
-    const [onboarding] = await conn.query<any[]>(
-      `SELECT DISTINCT r.project_id FROM runs r JOIN items i ON i.id = r.item_id WHERE i.kind = 'onboarding' AND r.status IN ('queued', 'running')`);
-    const blocked = new Set(busy.map(entry => entry.project_id));
-    const initializing = new Set(onboarding.map(entry => entry.project_id));
-    const next = queued.find(run => !running.has(run.id)
-      && (run.kind === 'onboarding' || !initializing.has(run.project_id))
-      && (!['work', 'verify', 'step'].includes(run.phase) || !blocked.has(run.project_id)));
+      `SELECT r.id, r.project_id FROM runs r JOIN projects p ON p.id = r.project_id JOIN items i ON i.id = r.item_id
+       WHERE r.status = 'queued' AND (p.paused = 0 OR i.kind = 'acceptance')
+         AND (r.lease_until IS NULL OR r.lease_until <= NOW(3) OR r.lease_owner IS NOT NULL)
+         AND (r.phase NOT IN ('work', 'verify', 'step') OR NOT EXISTS (
+           SELECT 1 FROM runs busy WHERE busy.project_id = r.project_id AND busy.status = 'running' AND busy.phase IN ('work', 'verify', 'step')))
+         AND (i.kind IN ('onboarding', 'acceptance') OR NOT EXISTS (
+           SELECT 1 FROM runs init JOIN items item ON item.id = init.item_id
+           WHERE init.project_id = r.project_id AND init.status IN ('queued', 'running') AND item.kind = 'onboarding'))
+         ${active.length ? 'AND r.id NOT IN (?)' : ''}
+       ORDER BY (i.kind = 'onboarding') DESC, r.created_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, active.length ? [active] : []);
+    const [next] = queued;
     if (!next) return null;
     await conn.query(`UPDATE runs SET status = 'running', lease_owner = ?, lease_until = ${lease} WHERE id = ?`, [config.workerId, next.id]);
     return { id: next.id as string, projectId: next.project_id as string };
@@ -59,7 +60,10 @@ async function schedule() {
   while (!stopping) {
     try {
       await recover();
-      for (let claimed = await claim(); claimed; claimed = await claim()) {
+      for (const entry of await rows(`SELECT DISTINCT f.run_id, r.project_id FROM pr_feedback f JOIN runs r ON r.id = f.run_id JOIN projects p ON p.id=r.project_id WHERE f.consumed = FALSE AND r.feedback IS NULL AND p.paused=0 AND r.status NOT IN ('running','cancelled')`)) {
+        if (await applyPrFeedback(entry.run_id)) touched(entry.run_id, entry.project_id);
+      }
+      for (let claimed = await claimRun(); claimed; claimed = await claimRun()) {
         touched(claimed.id, claimed.projectId);
         void processRun(claimed.id);
       }
@@ -80,77 +84,53 @@ async function heartbeat() {
   }
 }
 
-export async function syncProject(projectId: string) {
+const syncing = new Map<string, { source: string; result: Promise<SyncResult> }>();
+
+export async function syncProject(projectId: string, manual = false): Promise<SyncResult> {
+  const project = await getProject(projectId);
+  if (!project?.repo || project.paused) return { checked: 0, created: 0, updated: 0 };
+  const source = JSON.stringify([project.repo, project.settings.watch]);
+  const active = syncing.get(projectId);
+  if (active) return !manual && active.source === source ? active.result : active.result.catch(() => undefined).then(() => syncProject(projectId));
+  const result = syncAndReport(project, project.repo).finally(() => syncing.delete(projectId));
+  syncing.set(projectId, { source, result });
+  return result;
+}
+
+async function syncAndReport(project: Project, repo: string) {
   try {
-    const result = await syncItems(projectId);
-    workerStatus.sources.set(projectId, { at: new Date().toISOString(), created: result.created, error: null });
+    const result = await syncItems(project, repo);
+    workerStatus.sources.set(project.id, { ...result, at: new Date().toISOString(), error: null });
     return result;
   } catch (error) {
-    workerStatus.sources.set(projectId, { at: new Date().toISOString(), created: 0, error: error instanceof Error ? error.message : String(error) });
+    workerStatus.sources.set(project.id, { at: new Date().toISOString(), checked: 0, created: 0, updated: 0, error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
 }
 
-async function syncItems(projectId: string) {
-  const project = await getProject(projectId);
-  if (!project?.repo || project.paused) return { created: 0 };
-  const start = project.settings.watch.since === 'all' ? '1970-01-01T00:00:00Z' : project.createdAt;
-  const cursor: string = (await rows('SELECT github_cursor FROM projects WHERE id = ?', [projectId]))[0]?.github_cursor ?? start;
-  const items = await github.updatedItems(project.repo, cursor, project.settings.watch);
-  let created = 0, latest = cursor;
+async function syncItems(project: Project, repo: string) {
+  const projectId = project.id;
+  const start = project.settings.watch.since === 'all' ? null : project.createdAt;
+  const stored: string | null = (await rows('SELECT github_cursor FROM projects WHERE id = ?', [projectId]))[0]?.github_cursor ?? null;
+  const cursor = stored ?? start;
+  let latest = cursor ?? new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const tracked = cursor && project.settings.watch.pulls ? await rows<{ number: number; remote_head: string | null }>(`SELECT number, remote_head FROM items WHERE project_id=? AND kind='pull_request' AND state='open' AND url LIKE CONCAT('https://github.com/', ?, '/pull/%')`, [projectId, repo]) : [];
+  const items = await github.updatedItems(repo, cursor, project.settings.watch, new Map(tracked.map(item => [item.number, item.remote_head])));
+  const current = await getProject(projectId);
+  if (current?.repo !== repo || current.paused || JSON.stringify(current.settings.watch) !== JSON.stringify(project.settings.watch)) return { checked: 0, created: 0, updated: 0 };
+  let created = 0, updated = 0;
   for (const remote of items) {
     if (remote.updatedAt > latest) latest = remote.updatedAt;
-    const saved = await upsertRemoteItem(project.id, remote);
-    if (remote.state === 'closed') continue;
-    const known = new Set(saved.previous.map(comment => comment.id));
-    const fresh = remote.thread.filter(comment => !known.has(comment.id) && !comment.mine);
-    if (remote.kind === 'pull_request') {
-      const ownPrRun = await findRunForPr(project.id, remote.number);
-      if (ownPrRun) {
-        if (!fresh.length || ['queued', 'running'].includes(ownPrRun.status)) continue;
-        const actionable = fresh.filter(comment => !project.policy.codeTrustedOnly || comment.trust !== 'other');
-        if (!actionable.length) continue;
-        const feedbackText = actionable.map(comment => `PR #${remote.number} 来自 ${comment.author} 的评审意见：\n${comment.body}`).join('\n\n');
-        await addNote(ownPrRun.itemId, feedbackText);
-        const actions = await listActions(ownPrRun.id);
-        const pr = actions.find(action => action.kind === 'pr');
-        if (pr?.status === 'done') await patchAction(pr.id, { status: pr.level === 'ask' ? 'pending' : 'approved' });
-        await resetProposedActions(ownPrRun.id);
-        await patchRun(ownPrRun.id, { phase: 'work', status: 'queued', waiting: null, error: null, finished_at: null, round: Math.max(ownPrRun.round, 1) + 1 });
-        await record(ownPrRun.id, 'note', { kind: 'retry', message: `收到 PR #${remote.number} 的 ${actionable.length} 条新评审意见，回到编码继续修改` });
-        touched(ownPrRun.id, project.id);
-        continue;
-      }
-    }
-    if (!saved.created && !fresh.length) continue;
-    const [last] = await rows<{ id: string; status: string; phase: string; round: number; waiting: { kind: string } | null }>(
-      'SELECT id, status, phase, round, waiting FROM runs WHERE item_id = ? AND replay_of IS NULL ORDER BY created_at DESC LIMIT 1', [saved.id]);
-    if (last && ['queued', 'running'].includes(last.status)) continue;
-    if (last?.status === 'waiting' && last.waiting?.kind === 'question') {
-      await patchRun(last.id, { phase: 'triage', status: 'queued', waiting: null });
-      touched(last.id, project.id);
-      continue;
-    }
-    if (last?.status === 'waiting') {
-      if (fresh.length) {
-        const trusted = fresh.some(comment => comment.trust !== 'other');
-        if (trusted && ['stuck', 'blocked', 'no_changes'].includes(last.waiting?.kind ?? '')) {
-          await patchRun(last.id, { phase: 'work', status: 'queued', waiting: null, round: Math.max(last.round, 1) + 1 });
-          await record(last.id, 'note', { kind: 'retry', message: `GitHub 上收到 ${fresh.length} 条新评论，继续编码` });
-          touched(last.id, project.id);
-        } else {
-          await record(last.id, 'note', { kind: 'info', message: `等待期间 GitHub 上收到 ${fresh.length} 条新评论` });
-          touched(last.id, project.id);
-        }
-      }
-      continue;
-    }
+    const ownPrRun = remote.kind === 'pull_request' ? await findRunForPr(repo, remote.number) : null;
+    const saved = await upsertRemoteItem(project.id, remote, ownPrRun);
+    if (saved.updated) updated++;
+    if (!saved.newRun) continue;
     const runId = await createRun(project, saved.id);
     touched(runId, project.id);
     created++;
   }
-  if (latest !== cursor) await exec('UPDATE projects SET github_cursor = ? WHERE id = ?', [latest, projectId]);
-  return { created };
+  if (latest !== cursor) await exec(`UPDATE projects SET github_cursor = ? WHERE id = ? AND github_cursor <=> ? AND repo = ? AND settings->'$.watch' = CAST(? AS JSON)`, [latest, projectId, stored, project.repo, JSON.stringify(project.settings.watch)]);
+  return { checked: items.length, created, updated };
 }
 
 async function poll() {

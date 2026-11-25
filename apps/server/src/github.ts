@@ -40,7 +40,12 @@ export function split(repo: string) {
 }
 
 export const marker = (runId: string, kind: string) => `<!-- autoship:${runId}:${kind} -->`;
-const markerPattern = /<!-- autoship:[0-9a-f-]+:[a-z]+ -->/;
+const markerPattern = /<!-- autoship:[0-9a-f-]+:[a-z][a-z0-9-]* -->/;
+
+export function informationalReview(body: string, state: string) {
+  return ['APPROVED', 'DISMISSED', 'PENDING'].includes(state)
+    || state === 'COMMENTED' && /<!--\s*autoship-pr-review:[^\r\n]*?-->/.test(body);
+}
 
 function trustOf(association: string | undefined): Trust {
   if (association === 'OWNER') return 'owner';
@@ -59,20 +64,32 @@ export async function repository(repo: string) {
   return { defaultBranch: data.default_branch, private: data.private, cloneUrl: data.clone_url };
 }
 
-export async function readFile(repo: string, path: string, ref?: string) {
+export async function readFile(repo: string, path: string | null, ref?: string) {
   const gh = await client();
   try {
-    const { data } = await gh.repos.getContent({ ...split(repo), path, ...(ref ? { ref } : {}) });
+    const params = { ...split(repo), ...(ref ? { ref } : {}) };
+    const { data } = path === null ? await gh.repos.getReadme(params) : await gh.repos.getContent({ ...params, path });
     return 'content' in data && typeof data.content === 'string' ? Buffer.from(data.content, 'base64').toString('utf8') : null;
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as { status?: number }).status === 404) return null;
+    throw error;
   }
 }
 
-export async function updatedItems(repo: string, since: string, watch: { issues: boolean; pulls: boolean; labels: string[] }): Promise<RemoteItem[]> {
+export async function updatedItems(repo: string, since: string | null, watch: { issues: boolean; pulls: boolean; labels: string[] }, tracked = new Map<number, string | null>()): Promise<RemoteItem[]> {
   const gh = await client();
   const { owner, repo: name } = split(repo);
-  const { data } = await gh.issues.listForRepo({ owner, repo: name, state: 'all', since, sort: 'updated', direction: 'asc', per_page: 50 });
+  const data = await gh.paginate(gh.issues.listForRepo, { owner, repo: name, state: since ? 'all' : 'open', since: since ?? undefined, sort: 'updated', direction: 'asc', per_page: 100 });
+  const heads = new Map<number, string>();
+  if (tracked.size) {
+    const seen = new Set(data.map(issue => issue.number));
+    for (const pull of await gh.paginate(gh.pulls.list, { owner, repo: name, state: 'open', per_page: 100 })) {
+      heads.set(pull.number, pull.head.sha);
+      if (!seen.has(pull.number) && tracked.has(pull.number) && tracked.get(pull.number) !== pull.head.sha) {
+        data.push((await gh.issues.get({ owner, repo: name, issue_number: pull.number })).data);
+      }
+    }
+  }
   const result: RemoteItem[] = [];
   for (const issue of data) {
     const kind = issue.pull_request ? 'pull_request' : 'issue';
@@ -87,9 +104,10 @@ export async function updatedItems(repo: string, since: string, watch: { issues:
     }));
     if (kind === 'pull_request') {
       const [reviews, reviewComments] = await Promise.all([
-        gh.paginate(gh.pulls.listReviews, { owner, repo: name, pull_number: issue.number, per_page: 100 }).catch(() => []),
-        gh.paginate(gh.pulls.listReviewComments, { owner, repo: name, pull_number: issue.number, per_page: 100 }).catch(() => []),
+        gh.paginate(gh.pulls.listReviews, { owner, repo: name, pull_number: issue.number, per_page: 100 }),
+        gh.paginate(gh.pulls.listReviewComments, { owner, repo: name, pull_number: issue.number, per_page: 100 }),
       ]);
+      const informational = new Set(reviews.filter(review => informationalReview((review.body ?? '').trim(), review.state)).map(review => review.id));
       for (const review of reviews) {
         const body = (review.body ?? '').trim();
         const state = review.state ?? '';
@@ -98,7 +116,7 @@ export async function updatedItems(repo: string, since: string, watch: { issues:
         thread.push({
           id: `review:${review.id}`, author: review.user?.login ?? 'ghost', trust: trustOf(review.author_association),
           body: `${label}${body || '请根据评审意见修改。'}`, at: review.submitted_at ?? issue.updated_at,
-          ...(markerPattern.test(body) ? { mine: true } : {}),
+          ...(markerPattern.test(body) ? { mine: true } : {}), ...(informational.has(review.id) ? { informational: true } : {}),
         });
       }
       for (const comment of reviewComments) {
@@ -109,6 +127,7 @@ export async function updatedItems(repo: string, since: string, watch: { issues:
           id: `pr-comment:${comment.id}`, author: comment.user?.login ?? 'ghost', trust: trustOf(comment.author_association),
           body: loc ? `[行内评论 ${loc}]\n${body}` : body, at: comment.created_at,
           ...(markerPattern.test(body) ? { mine: true } : {}),
+          ...(comment.pull_request_review_id != null && informational.has(comment.pull_request_review_id) ? { informational: true } : {}),
         });
       }
       thread.sort((a, b) => a.at.localeCompare(b.at));
@@ -117,6 +136,7 @@ export async function updatedItems(repo: string, since: string, watch: { issues:
       externalId: String(issue.id), kind, number: issue.number, title: issue.title, body: issue.body ?? '',
       author: issue.user?.login ?? 'ghost', trust: trustOf(issue.author_association), url: issue.html_url,
       state: issue.state === 'closed' ? 'closed' : 'open', thread, updatedAt: issue.updated_at,
+      ...(kind === 'pull_request' && issue.state === 'open' ? { headSha: heads.get(issue.number) ?? (await pullRequest(repo, issue.number)).headSha } : {}),
     });
   }
   return result;
@@ -128,35 +148,43 @@ export async function hasMarker(repo: string, number: number, mark: string) {
   return comments.find(comment => comment.body?.includes(mark)) ?? null;
 }
 
-export async function comment(repo: string, number: number, body: string, mark: string) {
+type BeforeWrite = () => Promise<void>;
+
+export async function comment(repo: string, number: number, body: string, mark: string, beforeWrite: BeforeWrite) {
   const existing = await hasMarker(repo, number, mark);
   if (existing) return { url: existing.html_url };
   const gh = await client();
+  await beforeWrite();
   const { data } = await gh.issues.createComment({ ...split(repo), issue_number: number, body: `${body}\n\n${mark}` });
   return { url: data.html_url };
 }
 
-export async function addLabels(repo: string, number: number, labels: string[]) {
+export async function addLabels(repo: string, number: number, labels: string[], beforeWrite: BeforeWrite) {
   const gh = await client();
+  await beforeWrite();
   await gh.issues.addLabels({ ...split(repo), issue_number: number, labels });
 }
 
-export async function closeIssue(repo: string, number: number, reason: 'completed' | 'not_planned') {
+export async function closeIssue(repo: string, number: number, reason: 'completed' | 'not_planned', beforeWrite: BeforeWrite) {
   const gh = await client();
+  await beforeWrite();
   await gh.issues.update({ ...split(repo), issue_number: number, state: 'closed', state_reason: reason });
 }
 
-export async function openPullRequest(repo: string, input: { branch: string; base: string; title: string; body: string }) {
+export async function openPullRequest(repo: string, input: { branch: string; base: string; title: string; body: string }, beforeWrite: BeforeWrite) {
   const gh = await client();
   const { owner } = split(repo);
-  const existing = await gh.pulls.list({ ...split(repo), head: `${owner}:${input.branch}`, state: 'open' });
+  const existing = await gh.pulls.list({ ...split(repo), head: `${owner}:${input.branch}`, base: input.base, state: 'all' });
   if (existing.data[0]) {
     const current = existing.data[0];
-    if (current.title !== input.title || current.body !== input.body) {
-      await gh.pulls.update({ ...split(repo), pull_number: current.number, title: input.title, body: input.body }).catch(() => undefined);
+    if (current.state !== 'open' && !current.merged_at) throw new Error(`PR #${current.number} 已关闭，不会自动覆盖维护者的决定`);
+    if (current.state === 'open' && (current.title !== input.title || current.body !== input.body)) {
+      await beforeWrite();
+      await gh.pulls.update({ ...split(repo), pull_number: current.number, title: input.title, body: input.body });
     }
     return { number: current.number, url: current.html_url };
   }
+  await beforeWrite();
   const { data } = await gh.pulls.create({ ...split(repo), head: input.branch, base: input.base, title: input.title, body: input.body });
   return { number: data.number, url: data.html_url };
 }
@@ -164,7 +192,7 @@ export async function openPullRequest(repo: string, input: { branch: string; bas
 export async function pullRequest(repo: string, number: number) {
   const gh = await client();
   const { data } = await gh.pulls.get({ ...split(repo), pull_number: number });
-  return { headSha: data.head.sha, headRef: data.head.ref, merged: data.merged, mergeSha: data.merge_commit_sha, state: data.state, url: data.html_url };
+  return { headSha: data.head.sha, headRef: data.head.ref, baseRef: data.base.ref, baseSha: data.base.sha, merged: data.merged, mergeSha: data.merge_commit_sha, state: data.state, url: data.html_url };
 }
 
 export interface CheckFailure { name: string; conclusion: string; summary: string; url: string | null }
@@ -195,23 +223,12 @@ export async function checkState(repo: string, sha: string): Promise<{ state: 'n
   return { state: 'success', failures: [] };
 }
 
-export async function mergePullRequest(repo: string, number: number, method: 'squash' | 'merge' | 'rebase', sha: string) {
-  const current = await pullRequest(repo, number);
-  if (current.merged) return { sha: current.mergeSha };
+export async function mergePullRequest(repo: string, number: number, method: 'squash' | 'merge' | 'rebase', sha: string, beforeWrite: BeforeWrite) {
   const gh = await client();
+  await beforeWrite();
   const { data } = await gh.pulls.merge({ ...split(repo), pull_number: number, merge_method: method, sha });
+  if (!data.merged || !data.sha) throw new Error(data.message || 'GitHub 未确认合并');
   return { sha: data.sha };
-}
-
-export async function createRelease(repo: string, tag: string, target: string, body: string) {
-  const gh = await client();
-  try {
-    const existing = await gh.repos.getReleaseByTag({ ...split(repo), tag });
-    return { url: existing.data.html_url };
-  } catch {
-    const { data } = await gh.repos.createRelease({ ...split(repo), tag_name: tag, target_commitish: target, name: tag, body, generate_release_notes: true });
-    return { url: data.html_url };
-  }
 }
 
 const clip = (value: string | null | undefined, max = 320) => {

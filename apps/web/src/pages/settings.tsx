@@ -147,7 +147,7 @@ function Github() {
   ];
   return <div className="settings">
     <SettingsGroup title="GitHub 凭据">
-      <Setting label="连接状态" description="这个凭据也会交给 agent（GH_TOKEN），方便它查 issue、读其他仓库。推送、开 PR、评论由 autoship 按自治策略执行。">
+      <Setting label="连接状态" description="autoship 使用此凭据读取 GitHub 仓库、issue 和 PR，并按项目自治策略执行推送、评论和合并。">
         <div>{settings.github.login ? <span className="status tone-ok"><GithubMark size={14} />已连接 {settings.github.login}</span> : <span className="status tone-signal"><CircleAlert size={15} />未连接</span>}</div>
       </Setting>
       <Setting label="凭据来源">

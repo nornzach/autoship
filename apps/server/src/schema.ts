@@ -47,7 +47,8 @@ export const schema = [
     state VARCHAR(16) NOT NULL DEFAULT 'open',
     thread JSON NOT NULL,
     notes JSON NOT NULL,
-    remote_updated_at VARCHAR(40) NULL,${timestamps},
+    remote_updated_at VARCHAR(40) NULL,
+    remote_head CHAR(40) NULL,${timestamps},
     UNIQUE KEY item_source (project_id, source, external_id),
     KEY item_project (project_id, updated_at)
   )`,
@@ -65,12 +66,14 @@ export const schema = [
     model VARCHAR(200) NULL,
     execution VARCHAR(16) NOT NULL,
     base_sha CHAR(40) NULL,
+    repositories JSON NULL,
     head_sha CHAR(40) NULL,
     branch VARCHAR(200) NULL,
     round INT NOT NULL DEFAULT 0,
     verify JSON NULL,
     steps JSON NOT NULL DEFAULT (JSON_ARRAY()),
     step_queue JSON NULL,
+    feedback JSON NULL,
     diff JSON NULL,
     waiting JSON NULL,
     error TEXT NULL,
@@ -82,6 +85,10 @@ export const schema = [
     KEY run_queue (status, created_at),
     KEY run_item (item_id, created_at),
     KEY run_project (project_id, created_at)
+  )`,
+  `CREATE TABLE IF NOT EXISTS pr_feedback (
+    run_id CHAR(36) NOT NULL, comment_id VARCHAR(100) NOT NULL, note JSON NOT NULL, consumed BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (run_id, comment_id), FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS sessions (
     id CHAR(36) PRIMARY KEY,

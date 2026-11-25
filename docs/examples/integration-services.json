@@ -1,0 +1,24 @@
+{
+  "services": {
+    "mysql": {
+      "image": "mysql:8.4", "memoryMiB": 768,
+      "command": ["mysqld", "--innodb-use-native-aio=OFF"],
+      "environment": { "MYSQL_DATABASE": "fixture", "MYSQL_USER": "fixture", "MYSQL_PASSWORD": "test-only", "MYSQL_ROOT_PASSWORD": "test-root-only" },
+      "healthcheck": { "test": ["CMD-SHELL", "mysql -h127.0.0.1 -ufixture -p\"$MYSQL_PASSWORD\" -Dfixture -e 'SELECT 1'"], "interval": "2s", "retries": 45 }
+    },
+    "redis": {
+      "image": "redis:7.4-alpine", "memoryMiB": 64,
+      "healthcheck": { "test": ["CMD", "redis-cli", "ping"], "interval": "1s" }
+    },
+    "clickhouse": {
+      "image": "clickhouse/clickhouse-server:24.12", "memoryMiB": 1024, "cpus": 2,
+      "environment": { "CLICKHOUSE_DB": "fixture", "CLICKHOUSE_USER": "fixture", "CLICKHOUSE_PASSWORD": "test-only" },
+      "healthcheck": { "test": ["CMD", "clickhouse-client", "--user", "fixture", "--password", "test-only", "--query", "SELECT 1"], "interval": "2s", "retries": 40 }
+    },
+    "redpanda": {
+      "image": "docker.redpanda.com/redpandadata/redpanda:v26.2.1", "memoryMiB": 768, "cpus": 1,
+      "command": ["redpanda", "start", "--mode", "dev-container", "--smp", "1", "--memory", "512M", "--kafka-addr", "0.0.0.0:9092", "--advertise-kafka-addr", "redpanda:9092"],
+      "healthcheck": { "test": ["CMD", "rpk", "cluster", "info", "-X", "brokers=redpanda:9092"], "interval": "2s", "retries": 40 }
+    }
+  }
+}

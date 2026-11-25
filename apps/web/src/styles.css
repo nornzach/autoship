@@ -971,6 +971,9 @@ kbd {
 }
 .setting-control > .row { justify-content: flex-end; }
 .setting-control > .check { justify-content: flex-end; }
+.environment-chat { max-height: 320px; overflow: auto; display: grid; gap: 14px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.environment-chat .markdown { overflow-wrap: anywhere; }
+.source-picker { border: 0; margin: 0; padding: 0; min-width: 0; }
 .setting-control > div:has(> .segmented:only-child),
 .setting-control > div:has(> .status:only-child) { display: flex; justify-content: flex-end; }
 

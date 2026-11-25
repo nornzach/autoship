@@ -3,7 +3,7 @@ import type {
   Action, ActionKind, Autonomy, Channel, ChannelKind, Comment, Decision, InboxEntry, Item, Memory, NotifyEvent, Policy, Project, ProjectDraft,
   ProjectSettings, Provider, Protocol, Run, RunStatus, Session, Usage,
 } from '../../../packages/contracts/src/index.js';
-import { channelKinds } from '../../../packages/contracts/src/index.js';
+import { channelKinds, workbenchImage } from '../../../packages/contracts/src/index.js';
 import { exec, iso, json, row, rows, tx } from './db.js';
 import type { Row } from './db.js';
 import { seal, unseal } from './secrets.js';
@@ -17,13 +17,14 @@ export const addUsage = (a: Usage, b: Usage): Usage => ({
 export const defaultPolicy = (): Policy => ({
   levels: { code: 'auto', reply: 'auto', label: 'auto', close: 'ask', pr: 'auto', merge: 'off', release: 'off' },
   codeTrustedOnly: true,
+  askOnHighRisk: true,
   askBeforeReplyingStrangers: false,
 });
 
 export const defaultSettings = (): ProjectSettings => ({
   execution: 'docker',
   verifyExecution: 'docker',
-  image: 'autoship/workbench:latest',
+  image: workbenchImage,
   coding: {
     default: 'pi',
     agents: {
@@ -34,10 +35,10 @@ export const defaultSettings = (): ProjectSettings => ({
   triage: { agent: 'pi', model: { providerId: null, model: '' } },
   flow: [],
   environment: '',
+  verifyScript: '',
   language: '中文',
   watch: { issues: true, pulls: true, labels: [], since: 'connected' },
   mergeMethod: 'squash',
-  tagPrefix: 'autoship-',
 });
 
 export async function getSetting<T>(name: string, fallback: T): Promise<T> {
@@ -162,7 +163,7 @@ export async function createManualItem(projectId: string, text: string, author: 
   return id;
 }
 
-export async function createSystemItem(projectId: string, kind: 'onboarding' | 'consolidate', title: string, body: string) {
+export async function createSystemItem(projectId: string, kind: Extract<Item['kind'], 'onboarding' | 'consolidate' | 'acceptance'>, title: string, body: string) {
   const id = randomUUID();
   await exec(`INSERT INTO items (id, project_id, source, kind, title, body, author, trust, thread, notes)
     VALUES (?, ?, 'system', ?, ?, ?, 'autoship', 'owner', '[]', '[]')`, [id, projectId, kind, title, body]);
@@ -190,28 +191,48 @@ export async function latestOnboardingRun(projectId: string) {
 
 export interface RemoteItem {
   externalId: string; kind: 'issue' | 'pull_request'; number: number; title: string; body: string; author: string;
-  trust: Item['trust']; url: string; state: 'open' | 'closed'; thread: Comment[]; updatedAt: string;
+  trust: Item['trust']; url: string; state: 'open' | 'closed'; thread: Comment[]; updatedAt: string; headSha?: string;
 }
 
-export async function upsertRemoteItem(projectId: string, remote: RemoteItem) {
-  const existing = await row('SELECT id, thread FROM items WHERE project_id = ? AND source = ? AND external_id = ?', [projectId, 'github', remote.externalId]);
-  if (existing) {
-    await exec(`UPDATE items SET title = ?, body = ?, state = ?, thread = ?, remote_updated_at = ? WHERE id = ?`,
-      [remote.title, remote.body, remote.state, json(remote.thread), remote.updatedAt, existing.id]);
-    return { id: existing.id as string, created: false, previous: existing.thread as Comment[] };
-  }
-  const id = randomUUID();
-  await exec(`INSERT INTO items (id, project_id, source, kind, external_id, number, title, body, author, trust, url, state, thread, notes, remote_updated_at)
-    VALUES (?, ?, 'github', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)`, [id, projectId, remote.kind, remote.externalId, remote.number, remote.title,
-    remote.body, remote.author, remote.trust, remote.url, remote.state, json(remote.thread), remote.updatedAt]);
-  return { id, created: true, previous: [] };
+interface FeedbackNote extends Comment { headSha?: string; repository?: string; number?: number; delivery?: boolean }
+interface FeedbackBatch { phase: Run['phase']; status: RunStatus; waiting: Run['waiting']; error: string | null; finishedAt: string | null; notes: FeedbackNote[] }
+
+export function newFeedback(thread: Comment[], previous: Comment[]) {
+  const known = new Set(previous.filter(comment => !comment.informational).map(comment => comment.id));
+  return thread.filter(comment => !comment.mine && !comment.informational && !known.has(comment.id));
+}
+
+export async function upsertRemoteItem(projectId: string, remote: RemoteItem, ownRun?: Run | null) {
+  return tx(async conn => {
+    const [[existing]] = await conn.query<Row[]>('SELECT id, thread, remote_head FROM items WHERE project_id = ? AND source = ? AND external_id = ? FOR UPDATE', [projectId, 'github', remote.externalId]);
+    const id: string = existing?.id ?? randomUUID();
+    await conn.query(`INSERT INTO items (id, project_id, source, kind, external_id, number, title, body, author, trust, url, state, thread, notes, remote_updated_at, remote_head)
+      VALUES (?, ?, 'github', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?) ON DUPLICATE KEY UPDATE title=VALUES(title), body=VALUES(body), state=VALUES(state), trust=VALUES(trust), thread=VALUES(thread), remote_updated_at=VALUES(remote_updated_at), remote_head=VALUES(remote_head)`,
+    [id, projectId, remote.kind, remote.externalId, remote.number, remote.title, remote.body, remote.author, remote.trust, remote.url, remote.state, json(remote.thread), remote.updatedAt, remote.headSha ?? null]);
+    const [[last]] = await conn.query<Row[]>(`SELECT r.id, r.status, r.base_sha, p.policy FROM runs r JOIN projects p ON p.id=r.project_id
+      WHERE ${ownRun ? 'r.id = ?' : 'r.item_id = ? AND r.replay_of IS NULL'} ORDER BY r.created_at DESC, r.id DESC LIMIT 1`, [ownRun?.id ?? id]);
+    if (!last || remote.state !== 'open' || last.status === 'cancelled') return { id, newRun: !last && !ownRun && remote.state === 'open', updated: false };
+    const delivery = Boolean(ownRun);
+    const repository = new URL(remote.url).pathname.split('/').slice(1, 3).join('/');
+    const notes: FeedbackNote[] = newFeedback(remote.thread, existing?.thread ?? []).filter(note => last.policy?.codeTrustedOnly === false || note.trust !== 'other')
+      .map(note => ({ ...note, delivery, body: `${remote.url} · ${note.author}：\n${note.body}` }));
+    const observed = existing?.remote_head ?? (delivery ? ownRun?.verify?.repositories?.find(repo => repo.path === (ownRun.repositories?.find(repo => repo.repo === repository)?.path ?? '.'))?.sha : last.base_sha);
+    if (remote.headSha && observed && observed !== remote.headSha) notes.push({ id: `head:${remote.externalId}`, author: remote.author, trust: delivery ? 'other' : remote.trust,
+      body: `PR #${remote.number} 更新至 ${remote.headSha}`, at: remote.updatedAt, headSha: remote.headSha, number: remote.number, repository, delivery });
+    for (const note of notes) await conn.query(`INSERT INTO pr_feedback (run_id, comment_id, note) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE ${note.headSha ? 'note=VALUES(note), consumed=FALSE' : 'comment_id=comment_id'}`,
+      [last.id, note.id, json(note)]);
+    return { id, newRun: false, updated: Boolean(notes.length) };
+  });
 }
 
 export async function addNote(itemId: string, body: string) {
-  const item = await getItem(itemId);
-  if (!item) return;
   const note: Comment = { id: randomUUID(), author: 'maintainer', trust: 'owner', body: body.trim(), at: new Date().toISOString() };
-  await exec('UPDATE items SET notes = ? WHERE id = ?', [json([...item.notes, note]), itemId]);
+  await exec(`UPDATE items SET notes = JSON_ARRAY_APPEND(notes, '$', CAST(? AS JSON)) WHERE id = ?`, [json(note), itemId]);
+}
+
+export async function noteExternalHead(itemId: string, sha: string) {
+  const note: Comment = { id: `external-head:${sha}`, author: 'GitHub', trust: 'other', body: `PR 出现平台未推送的提交 ${sha}；使用 Docker 复验。`, at: new Date().toISOString() };
+  await exec(`UPDATE items SET notes=JSON_ARRAY_APPEND(notes, '$', CAST(? AS JSON)) WHERE id=? AND NOT JSON_CONTAINS(notes, JSON_OBJECT('id', ?))`, [json(note), itemId, note.id]);
 }
 
 export async function setItemState(itemId: string, state: 'open' | 'closed') {
@@ -223,7 +244,7 @@ const runSelect = `SELECT r.*, p.name AS project_name FROM runs r JOIN projects 
 export const toRun = (r: Row): Run => ({
   id: r.id, projectId: r.project_id, projectName: r.project_name, itemId: r.item_id, replayOf: r.replay_of, phase: r.phase, status: r.status,
   decision: r.decision, result: r.result, agent: r.agent, providerId: r.provider_id, model: r.model, execution: r.execution,
-  baseSha: r.base_sha, headSha: r.head_sha, branch: r.branch, round: r.round, verify: r.verify, steps: r.steps, stepQueue: r.step_queue, diff: r.diff,
+  baseSha: r.base_sha, headSha: r.head_sha, repositories: r.repositories, branch: r.branch, round: r.round, verify: r.verify, steps: r.steps, stepQueue: r.step_queue, diff: r.diff,
   waiting: r.waiting, error: r.error, usage: r.usage_stats, createdAt: iso(r.created_at)!, updatedAt: iso(r.updated_at)!, finishedAt: iso(r.finished_at),
 });
 
@@ -248,20 +269,51 @@ export async function getSnapshot(runId: string) {
   return found?.snapshot as RunSnapshot;
 }
 
+export async function refreshControls(run: Run) {
+  const snapshot = await getSnapshot(run.id);
+  if (run.replayOf) return snapshot;
+  const live = await getProject(run.projectId);
+  if (!live) return snapshot;
+  const controls = (project: Project) => [project.policy, project.settings.flow, project.settings.triage, project.settings.coding];
+  if (json(controls(live)) !== json(controls(snapshot.project))) {
+    snapshot.project.policy = live.policy;
+    Object.assign(snapshot.project.settings, { flow: live.settings.flow, triage: live.settings.triage, coding: live.settings.coding });
+    await exec('UPDATE runs SET snapshot=? WHERE id=?', [json(snapshot), run.id]);
+  }
+  return snapshot;
+}
+
+export function sameProjectSource(left: Project, right: Project) {
+  return left.repo === right.repo && (left.repo !== null || left.localPath === right.localPath);
+}
+
 export async function refreshSnapshot(runId: string, projectId: string) {
   const project = await getProject(projectId);
   if (!project) return;
+  const previous = await row('SELECT base_sha, snapshot, replay_of FROM runs WHERE id = ?', [runId]);
+  if (previous?.replay_of) return;
+  if (previous) {
+    const original = (previous.snapshot as RunSnapshot).project;
+    if (!sameProjectSource(original, project)) return;
+    if (previous.base_sha) {
+      project.baseBranch = original.baseBranch;
+      project.settings.workspace = original.settings.workspace;
+    }
+  }
   await exec('UPDATE runs SET snapshot = ?, execution = ? WHERE id = ?', [json(await snapshotOf(project)), project.settings.execution, runId]);
 }
 
 export async function createRun(project: Project, itemId: string, options: { replayOf?: Run; decision?: Decision; agent?: string; providerId?: string | null; model?: string; phase?: Run['phase'] } = {}) {
   const id = randomUUID();
   const replay = options.replayOf;
-  const phase = options.phase ?? (replay ? 'work' : 'triage');
-  await exec(`INSERT INTO runs (id, project_id, item_id, replay_of, phase, status, decision, agent, provider_id, model, execution, base_sha, usage_stats, snapshot)
-    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, [id, project.id, itemId, replay?.id ?? null, phase,
+  const phase = options.phase ?? (replay ? ['merge_pr', 'release'].includes(options.decision?.action ?? '') ? 'verify' : 'work' : 'triage');
+  const snapshot = replay ? await getSnapshot(replay.id) : await snapshotOf(project);
+  const revisions = replay?.repositories?.map(({ mergedSha: _, ...entry }) => entry);
+  await exec(`INSERT INTO runs (id, project_id, item_id, replay_of, phase, status, decision, agent, provider_id, model, execution, base_sha, repositories, usage_stats, snapshot)
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [id, project.id, itemId, replay?.id ?? null, phase,
     options.decision ? json(options.decision) : null, options.agent ?? null, options.providerId ?? null, options.model ?? null,
-    project.settings.execution, replay?.baseSha ?? null, json(emptyUsage()), json(await snapshotOf(project))]);
+    phase === 'verify' ? snapshot.project.settings.verifyExecution : snapshot.project.settings.execution,
+    replay?.baseSha ?? null, revisions ? json(revisions) : null, json(emptyUsage()), json(snapshot)]);
   return id;
 }
 
@@ -270,8 +322,9 @@ type RunColumns = {
   model: string | null; base_sha: string | null; head_sha: string | null; branch: string | null; round: number;
   verify: Run['verify']; steps: Run['steps']; step_queue: Run['stepQueue']; diff: Run['diff']; waiting: Run['waiting']; error: string | null; usage_stats: Usage; finished_at: Date | null;
   lease_owner: string | null; lease_until: Date | null;
+  repositories: Run['repositories'];
 };
-const jsonColumns = new Set(['decision', 'result', 'verify', 'steps', 'step_queue', 'diff', 'waiting', 'usage_stats']);
+const jsonColumns = new Set(['decision', 'result', 'verify', 'steps', 'step_queue', 'diff', 'waiting', 'usage_stats', 'repositories']);
 
 export async function patchRun(id: string, fields: Partial<RunColumns>) {
   const entries = Object.entries(fields);
@@ -318,27 +371,83 @@ export async function getAction(id: string) {
 }
 
 export async function addActions(runId: string, list: { kind: ActionKind; level: Autonomy; requires?: ActionKind; payload: Record<string, unknown> }[]) {
+  if (!list.length) return;
   const last = await row('SELECT COALESCE(MAX(position), -1) AS position FROM actions WHERE run_id = ?', [runId]);
   let position = Number(last?.position ?? -1);
-  for (const action of list) {
-    await exec(`INSERT INTO actions (id, run_id, position, kind, status, level, requires_kind, payload) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
-      [randomUUID(), runId, ++position, action.kind, action.level, action.requires ?? null, json(action.payload)]);
-  }
+  await exec('INSERT INTO actions (id, run_id, position, kind, status, level, requires_kind, payload) VALUES ?',
+    [list.map(action => [randomUUID(), runId, ++position, action.kind, 'pending', action.level, action.requires ?? null, json(action.payload)])]);
+}
+
+export async function replacePlannedActions(runId: string) {
+  await exec(`DELETE FROM actions WHERE run_id = ? AND status IN ('pending', 'proposed', 'approved', 'failed') AND result IS NULL`, [runId]);
+}
+
+export async function cancelRun(runId: string) {
+  return tx(async conn => {
+    const [found] = await conn.query<Row[]>('SELECT project_id, status FROM runs WHERE id = ? FOR UPDATE', [runId]);
+    const run = found[0];
+    if (!run || ['done', 'cancelled'].includes(run.status)) return null;
+    await conn.query(`UPDATE actions SET status = 'rejected', error = '运行已停止' WHERE run_id = ? AND status = 'proposed'`, [runId]);
+    await conn.query(`UPDATE runs SET status = 'cancelled', finished_at = NOW(3), lease_owner = NULL, lease_until = NULL WHERE id = ?`, [runId]);
+    return { projectId: run.project_id as string };
+  });
+}
+
+export async function resolveAction(actionId: string, status: 'approved' | 'rejected', payload: Record<string, unknown>, expectedVersion: unknown) {
+  return tx(async conn => {
+    const [found] = await conn.query<Row[]>(`SELECT a.*, r.project_id, r.status AS run_status, r.waiting
+      FROM actions a JOIN runs r ON r.id = a.run_id WHERE a.id = ? FOR UPDATE`, [actionId]);
+    const action = found[0];
+    if (!action || action.status !== 'proposed' || action.run_status !== 'waiting' || action.waiting?.kind !== 'approval' || action.payload.version !== expectedVersion) return null;
+    await conn.query('UPDATE actions SET status = ?, payload = ?, error = NULL WHERE id = ?', [status, json(payload), actionId]);
+    await conn.query('UPDATE runs SET status = \'queued\', waiting = NULL WHERE id = ?', [action.run_id]);
+    return { runId: action.run_id as string, projectId: action.project_id as string };
+  });
 }
 
 export async function retryFailedActions(runId: string) {
-  await exec(`UPDATE actions SET status = CASE WHEN level = 'ask' THEN 'approved' ELSE 'pending' END, error = NULL WHERE run_id = ? AND status = 'failed'`, [runId]);
+  await exec(`UPDATE actions SET status = CASE WHEN level = 'ask' THEN 'approved' ELSE 'pending' END, error = NULL,
+    result = CASE WHEN kind = 'release' THEN JSON_REMOVE(result, '$.reruns', '$.message') ELSE result END WHERE run_id = ? AND status = 'failed'`, [runId]);
 }
 
-export async function resetProposedActions(runId: string) {
-  await exec(`UPDATE actions SET status = 'pending' WHERE run_id = ? AND status = 'proposed'`, [runId]);
+export async function applyPrFeedback(runId: string, running = false) {
+  return tx(async conn => {
+    const [runs] = await conn.query<Row[]>('SELECT status, phase, waiting, error, finished_at, feedback FROM runs WHERE id = ? FOR UPDATE', [runId]);
+    const run = runs[0];
+    if (!run || run.feedback || run.status === 'cancelled' || (run.status === 'running') !== running) return false;
+    const [feedback] = await conn.query<Row[]>('SELECT comment_id, note FROM pr_feedback WHERE run_id = ? AND consumed = FALSE ORDER BY comment_id FOR UPDATE', [runId]);
+    if (!feedback.length) return false;
+    const batch: FeedbackBatch = { status: run.status, phase: run.phase, waiting: run.waiting, error: run.error, finishedAt: iso(run.finished_at), notes: feedback.map(entry => entry.note) };
+    await conn.query(`UPDATE runs SET phase='feedback', status='queued', feedback=?, waiting=NULL, error=NULL, finished_at=NULL, lease_until=NULL, lease_owner=NULL WHERE id=?`, [json(batch), runId]);
+    await conn.query('UPDATE pr_feedback SET consumed = TRUE WHERE run_id = ? AND consumed = FALSE', [runId]);
+    return true;
+  });
+}
+
+export async function feedbackBatch(runId: string): Promise<FeedbackBatch> {
+  return (await row('SELECT feedback FROM runs WHERE id=?', [runId]))!.feedback;
+}
+
+export async function finishFeedback(run: Run, batch: FeedbackBatch, phase: 'triage' | 'verify' | null, resetBase = false) {
+  return tx(async conn => {
+    const [[live]] = await conn.query<Row[]>('SELECT status, phase FROM runs WHERE id=? FOR UPDATE', [run.id]);
+    if (live?.status !== 'running' || live.phase !== 'feedback') return;
+    if (!phase) {
+      await conn.query(`UPDATE runs SET phase=?, status=?, waiting=?, error=?, finished_at=?, feedback=NULL WHERE id=?`, [batch.phase, batch.status === 'running' ? 'queued' : batch.status,
+        batch.waiting ? json(batch.waiting) : null, batch.error, batch.finishedAt ? new Date(batch.finishedAt) : null, run.id]);
+    } else {
+      await conn.query(`UPDATE items SET notes=JSON_MERGE_PRESERVE(notes, CAST(? AS JSON)) WHERE id=?`, [json(batch.notes), run.itemId]);
+      await conn.query(`UPDATE runs SET phase=?, status='queued', feedback=NULL, step_queue=NULL, verify=NULL, round=round+1 ${resetBase ? ', base_sha=NULL, repositories=NULL, decision=NULL' : ''} WHERE id=?`, [phase, run.id]);
+    }
+    await conn.query('UPDATE runs SET lease_owner=NULL, lease_until=NULL WHERE id=?', [run.id]);
+  });
 }
 
 export async function requiredKind(actionId: string) {
   return (await row('SELECT requires_kind FROM actions WHERE id = ?', [actionId]))?.requires_kind as ActionKind | null;
 }
 
-export async function patchAction(id: string, fields: Partial<{ status: Action['status']; payload: Record<string, unknown>; result: Record<string, unknown>; error: string | null }>) {
+export async function patchAction(id: string, fields: Partial<{ status: Action['status']; level: Autonomy; payload: Record<string, unknown>; result: Record<string, unknown>; error: string | null }>) {
   const entries = Object.entries(fields);
   await exec(`UPDATE actions SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`,
     [...entries.map(([column, value]) => ['payload', 'result'].includes(column) ? json(value) : value), id]);
@@ -512,20 +621,24 @@ export async function codingElsewhere(projectId: string, runId: string) {
 }
 
 export async function liveRuns() {
-  const runs = (await rows(`${runSelect} WHERE r.status IN ('queued', 'running') ORDER BY r.created_at`)).map(toRun);
+  const live = await rows(`SELECT r.*, p.name AS project_name,
+    (SELECT e.created_at FROM run_events e WHERE e.run_id = r.id AND e.type = 'phase' AND e.data->>'$.phase' = r.phase ORDER BY e.seq DESC LIMIT 1) AS phase_started
+    FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.status IN ('queued', 'running') ORDER BY r.created_at`);
+  const runs = live.map(toRun);
   if (!runs.length) return [];
-  const [items, leases, sessions] = await Promise.all([
-    rows('SELECT id, title FROM items WHERE id IN (?)', [runs.map(run => run.itemId)]),
-    rows('SELECT id, lease_until FROM runs WHERE id IN (?)', [runs.map(run => run.id)]),
+  const [items, sessions] = await Promise.all([
+    rows('SELECT id, title, kind FROM items WHERE id IN (?)', [runs.map(run => run.itemId)]),
     rows(`SELECT * FROM sessions WHERE run_id IN (?) AND status = 'running'`, [runs.map(run => run.id)]),
   ]);
   const activity = await Promise.all(runs.map(run => row(`SELECT type, data, created_at FROM run_events WHERE run_id = ?
     AND type IN ('tool', 'command', 'phase', 'message', 'note', 'action') ORDER BY seq DESC LIMIT 1`, [run.id])));
   const started = await Promise.all(runs.map(run => row(`SELECT data FROM run_events WHERE run_id = ? AND type = 'session' ORDER BY seq DESC LIMIT 1`, [run.id])));
+  const byItem = new Map(items.map(item => [item.id, item]));
   return runs.map((run, index) => ({
     run,
-    title: run.decision?.title ?? items.find(item => item.id === run.itemId)?.title ?? '',
-    leaseUntil: iso(leases.find(lease => lease.id === run.id)?.lease_until ?? null),
+    title: run.decision?.title ?? byItem.get(run.itemId)?.title ?? '',
+    kind: byItem.get(run.itemId)?.kind as Item['kind'] | undefined,
+    leaseUntil: iso(live[index]!.lease_until), phaseStartedAt: iso(live[index]!.phase_started),
     session: sessions.filter(session => session.run_id === run.id).map(toSession).at(-1) ?? null,
     label: (started[index]?.data?.label as string | undefined) ?? null,
     activity: activity[index] ? { type: activity[index]!.type as string, data: activity[index]!.data as Record<string, any>, at: iso(activity[index]!.created_at)! } : null,
@@ -549,11 +662,11 @@ export async function recentDecisions(projectId: string, excludeItemId: string) 
     WHERE r.project_id = ? AND r.item_id <> ? AND r.decision IS NOT NULL AND r.replay_of IS NULL ORDER BY r.created_at DESC LIMIT 15`, [projectId, excludeItemId]);
 }
 
-export async function findRunForPr(projectId: string, prNumber: number): Promise<Run | null> {
+export async function findRunForPr(repo: string, prNumber: number): Promise<Run | null> {
   const found = await row(`${runSelect} JOIN actions a ON a.run_id = r.id
-    WHERE r.project_id = ? AND r.replay_of IS NULL AND a.kind = 'pr' AND a.status = 'done'
+    WHERE COALESCE(a.payload->>'$.repository', r.snapshot->>'$.project.repo') = ? AND r.replay_of IS NULL AND a.kind = 'pr'
     AND CAST(JSON_EXTRACT(a.result, '$.number') AS UNSIGNED) = ?
-    ORDER BY r.created_at DESC LIMIT 1`, [projectId, prNumber]);
+    ORDER BY r.created_at DESC LIMIT 1`, [repo, prNumber]);
   return found ? toRun(found) : null;
 }
 

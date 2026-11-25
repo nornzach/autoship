@@ -16,22 +16,27 @@ import { Badge, CopyButton, GithubMark, Markdown, Modal, ModelPicker, Skeleton, 
 import { Containers, useMonitor } from './monitor.js';
 
 const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
-const after: Partial<Record<Phase, StepPoint>> = { triage: 'after_triage', verify: 'after_verify', deliver: 'after_deliver' };
+const after: Partial<Record<Phase, StepPoint>> = { triage: 'after_triage', work: 'after_work', verify: 'after_verify', deliver: 'after_deliver' };
 
 function Rail({ detail }: { detail: RunDetail }) {
   const { run, item, flow } = detail;
   const skipsCode = run.decision && run.decision.action !== 'implement';
+  const skipsVerify = skipsCode && run.decision?.action !== 'merge_pr' && run.decision?.action !== 'release';
   const nodes: { key: string; label: string; phase: Phase; stepId?: string }[] = [];
   if (item.kind === 'onboarding') {
     nodes.push({ key: 'analyze', label: '深度分析', phase: 'analyze' }, { key: 'review', label: '交叉审查', phase: 'review' }, { key: 'done', label: '完成', phase: 'done' });
   } else if (item.kind === 'consolidate') {
     nodes.push({ key: 'analyze', label: '整理记忆', phase: 'analyze' }, { key: 'done', label: '完成', phase: 'done' });
+  } else if (item.kind === 'acceptance') {
+    nodes.push({ key: 'verify', label: '验收', phase: 'verify' }, { key: 'done', label: '完成', phase: 'done' });
   } else {
+    if (run.phase === 'feedback') nodes.push({ key: 'feedback', label: phaseLabel.feedback, phase: 'feedback' });
+    if (!run.replayOf) for (const step of flow.filter(entry => entry.enabled && entry.at === 'before_triage')) nodes.push({ key: step.id, label: step.name, phase: 'step', stepId: step.id });
     for (const phase of ['triage', 'work', 'verify', 'deliver', 'done'] as Phase[]) {
-      if (skipsCode && (phase === 'work' || phase === 'verify')) continue;
+      if (phase === 'work' && skipsCode || phase === 'verify' && skipsVerify) continue;
       nodes.push({ key: phase, label: phase === 'work' && run.round > 1 ? `编码 · 第 ${run.round} 轮` : phaseLabel[phase], phase });
       const point = after[phase];
-      if (point && !(skipsCode && point === 'after_verify') && !run.replayOf) {
+      if (point && !run.replayOf) {
         for (const step of flow.filter(entry => entry.enabled && entry.at === point)) nodes.push({ key: step.id, label: step.name, phase: 'step', stepId: step.id });
       }
     }
@@ -103,15 +108,15 @@ function ToolRow({ event, result }: { event: RunEvent; result?: RunEvent }) {
   </details>;
 }
 
-function CommandRow({ event, final }: { event: RunEvent; final?: RunEvent }) {
+function CommandRow({ event, final, active }: { event: RunEvent; final?: RunEvent; active: boolean }) {
   const data = (final ?? event).data;
   const done = data.exitCode !== undefined;
   return <details className="t-tool">
     <summary>{data.purpose === 'environment' ? <Boxes size={14} className="tool-icon" /> : <Terminal size={14} className="tool-icon" />}
       <span className="tool-name">{data.purpose === 'environment' ? '环境' : '验证'}</span><span className="tool-arg">{String(data.command)}</span>
-      <span className="tool-state">{!done ? <span className="live-dot" /> : <>
+      <span className="tool-state">{!done ? (active ? <span className="live-dot" /> : '无结束记录') : <>
         <span>{duration(Number(data.durationMs))}</span>
-        {data.exitCode === 0 ? <Check size={13} className="tone-ok" /> : <span className="tone-bad">{data.exitCode === null ? '超时' : `退出码 ${data.exitCode}`}</span>}
+        {data.interrupted ? '已中止' : data.exitCode === 0 ? <Check size={13} className="tone-ok" /> : <span className="tone-bad">{data.exitCode === null ? '无退出码' : `退出码 ${data.exitCode}`}</span>}
       </>}</span></summary>
     {done && <pre>{String(data.tail || '（无输出）')}</pre>}
   </details>;
@@ -124,13 +129,13 @@ function Note({ icon: Icon, tone, children }: { icon: LucideIcon; tone?: 'ok' | 
 function NoteRow({ event }: { event: RunEvent }) {
   const data = event.data as Record<string, any>;
   switch (data.kind) {
-    case 'decision': return <Note icon={Signpost}><strong>判断：{decisionLabel[data.decision.action as keyof typeof decisionLabel]}</strong>　{data.decision.reason}</Note>;
+    case 'decision': return <Note icon={Signpost}><strong>判断：{decisionLabel[data.decision.action as keyof typeof decisionLabel]}</strong><Markdown>{data.decision.reason}</Markdown></Note>;
     case 'diff': return <Note icon={FileDiff}>改动 {data.diff.files.length} 个文件 <span className="diffstat"><span className="add">+{data.diff.added}</span><span className="del">−{data.diff.removed}</span></span></Note>;
     case 'step': return <Note icon={data.verdict === 'pass' ? ShieldCheck : ShieldAlert} tone={data.verdict === 'pass' ? 'ok' : 'bad'}>
-      <strong>{data.name}{data.verdict === 'pass' ? ' 通过' : ' 没通过'}</strong>　{data.summary}{data.edited ? '（改了代码）' : ''}
-      {data.issues?.length > 0 && <ul>{data.issues.map((issue: string, index: number) => <li key={index}>{issue}</li>)}</ul>}
+      <strong>{data.name}{data.verdict === 'pass' ? ' 通过' : ' 没通过'}{data.edited ? '（改了代码）' : ''}</strong><Markdown>{data.summary}</Markdown>
+      {data.issues?.length > 0 && <ul>{data.issues.map((issue: string, index: number) => <li key={index}><Markdown>{issue}</Markdown></li>)}</ul>}
     </Note>;
-    case 'waiting': return <Note icon={CircleAlert} tone="signal">{data.message}</Note>;
+    case 'waiting': return <Note icon={CircleAlert} tone="signal"><Markdown>{data.message}</Markdown></Note>;
     case 'notify': return <Note icon={data.ok ? Bell : BellOff} tone={data.ok ? undefined : 'bad'}>{data.message}</Note>;
     case 'retry': return <Note icon={RotateCcw}>{data.message}</Note>;
     case 'sync': return <Note icon={GitMerge} tone={data.conflicts?.length ? 'signal' : undefined}>{data.message}</Note>;
@@ -145,14 +150,19 @@ function NoteRow({ event }: { event: RunEvent }) {
 function Timeline({ events, streaming, running }: { events: RunEvent[]; streaming: { sessionId: string; text: string } | null; running: boolean }) {
   const results = useMemo(() => new Map(events.filter(event => event.type === 'tool_result').map(event => [String(event.data.id), event])), [events]);
   const sessions = useMemo(() => new Map(events.filter(event => event.type === 'session' && event.data.state === 'started').map(event => [event.sessionId, event.data])), [events]);
-  const commandFinals = useMemo(() => {
-    const map = new Map<number, RunEvent>();
-    events.forEach((event, index) => {
-      if (event.type !== 'command' || event.data.state !== 'running') return;
-      const final = events.slice(index + 1).find(next => next.type === 'command' && next.data.command === event.data.command && next.data.state === undefined);
-      if (final) map.set(event.seq, final);
-    });
-    return map;
+  const { commandFinals, activeCommands } = useMemo(() => {
+    const pending = new Map<string, number>(), commandFinals = new Map<number, RunEvent>();
+    for (const event of events) {
+      if (event.type === 'phase') pending.clear();
+      if (event.type !== 'command') continue;
+      const key = String(event.data.command);
+      if (event.data.state === 'running') pending.set(key, event.seq);
+      else if (pending.has(key)) {
+        commandFinals.set(pending.get(key)!, event);
+        pending.delete(key);
+      }
+    }
+    return { commandFinals, activeCommands: new Set(pending.values()) };
   }, [events]);
   const consumed = new Set([...commandFinals.values()].map(event => event.seq));
   const who = (sessionId: string | null) => {
@@ -188,10 +198,12 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
     } else if (event.type === 'tool') {
       pushItem(<ToolRow key={event.seq} event={event} result={results.get(String(data.id))} />);
     } else if (event.type === 'command' && !consumed.has(event.seq)) {
-      pushItem(<CommandRow key={event.seq} event={event} final={commandFinals.get(event.seq)} />);
+      pushItem(<CommandRow key={event.seq} event={event} final={commandFinals.get(event.seq)} active={running && activeCommands.has(event.seq)} />);
     } else if (event.type === 'note') {
       pushItem(<NoteRow key={event.seq} event={event} />);
     } else if (event.type === 'action') {
+      const group = groups.at(-1);
+      if (data.kind === 'code' && group?.label === phaseLabel.deliver) group.label = '开始编码';
       const Icon = actionIcon[data.kind as ActionKind] ?? Info;
       const tone = data.status === 'failed' || data.status === 'rejected' ? 'bad' : data.status === 'proposed' ? 'signal' : data.status === 'done' ? 'ok' : undefined;
       if (data.kind === 'reply' && data.status === 'done' && data.result?.text) {
@@ -229,18 +241,19 @@ function Timeline({ events, streaming, running }: { events: RunEvent[]; streamin
 }
 
 function Attention({ detail }: { detail: RunDetail }) {
-  const { run, actions } = detail;
-  const queryClient = useQueryClient();
+  const { run, item, actions } = detail;
+  const queryClient = useQueryClient(), navigate = useNavigate();
   const pending = actions.find(action => action.status === 'proposed');
   const [text, setText] = useState(() => String(pending?.payload.text ?? ''));
   const [message, setMessage] = useState('');
   useEffect(() => setText(String(pending?.payload.text ?? '')), [pending?.id]);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['run', run.id] });
   const decide = useMutation({
-    mutationFn: (verdict: 'approve' | 'reject') => api(`/actions/${pending!.id}/${verdict}`, { body: pending?.kind === 'reply' ? { text } : {} }),
+    mutationFn: (verdict: 'approve' | 'reject') => api(`/actions/${pending!.id}/${verdict}`, { body: { version: pending!.payload.version, ...(pending?.kind === 'reply' ? { text } : {}) } }),
     onSuccess: (_, verdict) => { toast(verdict === 'approve' ? '已批准，继续处理' : '已拒绝'); void refresh(); },
   });
-  const retry = useMutation({ mutationFn: (options: { phase?: 'verify'; skip?: boolean }) => api(`/runs/${run.id}/retry`, { body: { message, ...options } }), onSuccess: () => { setMessage(''); void refresh(); } });
+  const retry = useMutation({ mutationFn: (options: { phase?: 'verify'; skip?: boolean }) => api<{ runId: string }>(`/runs/${run.id}/retry`, { body: { message, ...options } }),
+    onSuccess: ({ runId }) => { setMessage(''); if (runId !== run.id) navigate(`/runs/${runId}`); else void refresh(); } });
   const cancel = useMutation({ mutationFn: () => api(`/runs/${run.id}/cancel`, { body: {} }), onSuccess: refresh });
   const busy = retry.isPending || cancel.isPending;
   const error = decide.error ?? retry.error ?? cancel.error;
@@ -250,10 +263,11 @@ function Attention({ detail }: { detail: RunDetail }) {
     return <div className="attention bad">
       <div className="attention-title"><CircleX size={17} />出错了</div>
       <p className="attention-brief">{errorBrief(run.error)}</p>
-      {next && <Link className="link small" to={next.to}>{next.label} →</Link>}
+      {item.kind === 'acceptance' ? <Link className="link small" to={`/projects/${run.projectId}/settings`}>检查验收配置 →</Link>
+        : next && <Link className="link small" to={next.to}>{next.label} →</Link>}
       <details className="raw-log"><summary><ChevronRight size={12} />查看原始日志</summary><pre className="log">{run.error}</pre></details>
-      <Textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />
-      <div className="row"><button className="primary" disabled={busy} onClick={() => retry.mutate({})}><RotateCcw size={14} />重试</button><button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>放弃</button></div>
+      {item.kind !== 'acceptance' && <Textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />}
+      <div className="row"><button className="primary" disabled={busy} onClick={() => retry.mutate({})}><RotateCcw size={14} />{item.kind === 'acceptance' ? '按当前配置重跑' : '重试'}</button><button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>放弃</button></div>
       {errorLine}
     </div>;
   }
@@ -262,19 +276,20 @@ function Attention({ detail }: { detail: RunDetail }) {
     <div className="attention-title"><CircleAlert size={17} />等你确认：{run.waiting.message}</div>
     {pending.kind === 'reply' && <Textarea rows={6} value={text} onChange={event => setText(event.target.value)} />}
     {pending.kind === 'code' && run.decision?.plan && <Markdown>{run.decision.plan}</Markdown>}
+    {pending.kind === 'release' && <details><summary>查看发布提案</summary><pre className="log">{JSON.stringify(pending.payload.publication, null, 2)}</pre></details>}
     <div className="row"><button className="primary" disabled={decide.isPending} onClick={() => decide.mutate('approve')}><Check size={14} />{pending.kind === 'reply' ? '发送' : '批准'}</button>
       <button disabled={decide.isPending} onClick={() => decide.mutate('reject')}><X size={14} />不要</button></div>
     {errorLine}
   </div>;
   const kind = run.waiting?.kind ?? 'question';
-  const question = kind === 'question', stepFailed = kind === 'step_failed', beforeWork = run.stepQueue?.at === 'after_triage';
-  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? (beforeWork ? '可选：补充说明，带着它重新判断' : '可选：补充说明，重新跑这个节点') : '可选：告诉 agent 该怎么改，再来一轮';
+  const question = kind === 'question', stepFailed = kind === 'step_failed' || kind === 'plan_input';
+  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? '可选：补充说明，重新跑这个节点' : '可选：告诉 agent 该怎么改，再来一轮';
   return <div className="attention">
     <div className="attention-title"><CircleAlert size={17} />{question ? '它在问你' : waitingLabel[kind]}</div>
     <Markdown>{run.waiting?.message ?? ''}</Markdown>
     <Textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
     <div className="row wrap"><button className="primary" disabled={busy || question && !message.trim()} onClick={() => retry.mutate({})}>
-      {question ? '回答并继续' : stepFailed ? (beforeWork ? '重新判断' : '重新检查') : '再来一轮'}</button>
+      {question ? '回答并继续' : stepFailed ? '重新检查' : '再来一轮'}</button>
       {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={busy} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
       {stepFailed && <button disabled={busy} onClick={() => retry.mutate({ skip: true })}>忽略，继续</button>}
       <button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>结束</button></div>
@@ -291,15 +306,21 @@ function DiffModal({ runId, onClose }: { runId: string; onClose: () => void }) {
 }
 
 function ActionList({ actions }: { actions: Action[] }) {
-  const state = (action: Action) => action.status === 'skipped' ? (action.level === 'off' ? '策略为不做' : '前置动作没完成')
+  const state = (action: Action) => action.kind === 'release' && ['pending', 'approved', 'skipped'].includes(action.status) && typeof action.result?.message === 'string' ? action.result.message
+    : action.status === 'skipped' ? (action.level === 'off' ? '策略为不做' : '前置动作没完成')
+    : action.kind === 'release' && action.status === 'done' ? (Array.isArray(action.result?.assets)
+      ? action.result.assets.length ? `已核对 ${action.result.assets.length} 个附件` : 'Release 已发布，无指定附件'
+      : '标签已核对')
     : action.status === 'pending' ? `策略：${{ auto: '自动', ask: '问我', off: '不做' }[action.level]}`
     : { proposed: '等你确认', approved: '已批准', done: '完成', failed: '失败', rejected: '你拒绝了', pending: '' }[action.status];
   return <div>{actions.map(action => {
     const Icon = actionIcon[action.kind];
     const tone = action.status === 'done' ? 'tone-ok' : action.status === 'failed' || action.status === 'rejected' ? 'tone-bad' : action.status === 'proposed' ? 'tone-signal' : 'faint';
     return <div key={action.id} className="line-item">
-      <Icon size={14} className={tone} /><span className="ellipsis">{actionLabel[action.kind]}</span><span className="faint small">{state(action)}</span>
+      <Icon size={14} className={tone} /><span className="ellipsis">{actionLabel[action.kind]}{typeof action.payload.tag === 'string' && ` · ${action.payload.tag}`}{typeof action.payload.repository === 'string' && ` · ${action.payload.repository}`}</span><span className="faint small">{state(action)}</span>
       {typeof action.result?.url === 'string' && <a className="link small" href={action.result.url} target="_blank" rel="noreferrer">打开</a>}
+      {action.kind === 'release' && Array.isArray(action.result?.workflows) && action.result.workflows.length > 0 && <details className="small"><summary>构建记录</summary>
+        {action.result.workflows.map(build => <div key={build.id}><a className="link" href={build.url} target="_blank" rel="noreferrer">{String(build.workflow)} #{build.id} · 第 {build.attempt} 次</a></div>)}</details>}
     </div>;
   })}</div>;
 }
@@ -392,7 +413,7 @@ function More({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void }) {
-  const { run, item, actions, sessions, replays } = detail;
+  const { run, item, actions, sessions, replays, verification } = detail;
   const [diff, setDiff] = useState(false);
   const providers = useProviders().data ?? [];
   const provider = providers.find(entry => entry.id === run.providerId);
@@ -402,8 +423,13 @@ function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void
   const risk = run.decision && { low: ['低', 'ok'], medium: ['中', 'signal'], high: ['高', 'bad'] }[run.decision.risk] as [string, 'ok' | 'signal' | 'bad'];
   return <aside className="facts">
     {run.decision && <Fact title="判断" side={<><Badge>{decisionLabel[run.decision.action]}</Badge>{risk && <Badge tone={risk[1]}>风险{risk[0]}</Badge>}</>}>
-      <p>{run.decision.reason}</p>
+      <Markdown>{run.decision.reason}</Markdown>
       {run.decision.plan && <More label="计划"><Markdown>{run.decision.plan}</Markdown></More>}
+      {run.decision.acceptance?.map((criterion, index) => {
+        const evidence = run.verify?.commands.find(entry => entry.command === criterion.command);
+        const status = evidence ? `第 ${run.verify!.round} 轮${evidence.exitCode === 0 ? '通过' : '失败'}` : '尚无执行结果';
+        return <More key={index} label={`AC${index + 1} · ${criterion.expected} · ${status}`}><ol>{criterion.steps.map((step, order) => <li key={order}>{step}</li>)}</ol><pre className="log">{criterion.command}</pre>{evidence?.tail && <pre className="log">{evidence.tail}</pre>}</More>;
+      })}
       {run.decision.reply && <More label="回复草稿"><Markdown>{run.decision.reply}</Markdown></More>}
       {run.decision.verify.length > 0 && <More label="验证计划"><div className="stack tight">{run.decision.verify.map(command => <code key={command}>{command}</code>)}</div></More>}
     </Fact>}
@@ -412,25 +438,37 @@ function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void
       {run.diff.files.slice(0, 12).map(file => <div className="line-item" key={file.path}><span className="ellipsis mono small" title={file.path}>{file.path}</span>
         <span className="diffstat"><span className="add">+{file.added}</span><span className="del">−{file.removed}</span></span></div>)}
       {run.diff.files.length > 12 && <p className="faint small">还有 {run.diff.files.length - 12} 个文件</p>}
-      {run.result?.summary && <p style={{ marginTop: 8 }}>{run.result.summary}</p>}
+      {run.result?.summary && <Markdown>{run.result.summary}</Markdown>}
     </Fact>}
-    {run.verify && <Fact title={`验证 · 第 ${run.verify.round} 轮`} side={<Badge tone={run.verify.passed ? 'ok' : 'bad'}>{run.verify.passed ? '通过' : '没通过'}</Badge>}>
-      {run.verify.commands.length ? run.verify.commands.map(command => <div key={command.command} className="line-item">
-        {command.exitCode === 0 ? <Check size={14} className="tone-ok" /> : <X size={14} className="tone-bad" />}<code className="ellipsis">{command.command}</code><span className="faint small">{duration(command.durationMs)}</span>
-      </div>) : <p className="faint">agent 判断这次改动不需要命令验证</p>}
+    {(item.kind === 'acceptance' || run.verify) && <Fact title={item.kind === 'acceptance' ? '项目验收' : `验证 · 第 ${run.verify!.round} 轮`} side={
+      run.verify?.commands.length ? <Badge tone={run.verify.passed ? 'ok' : 'bad'}>{run.verify.passed ? '通过' : '没通过'}</Badge>
+        : <Badge>{run.status === 'running' ? '运行中' : run.status === 'queued' ? '排队' : '未执行'}</Badge>}>
+      {verification && <dl className="kv">
+        <dt>环境</dt><dd>{verification.execution === 'docker' ? 'Docker' : '宿主机'}</dd>
+        {run.verify?.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt>实测 · {repo.path}</dt><dd title={repo.sha} className="mono small">{repo.sha.slice(0, 12)}</dd></div>)}
+        {run.verify && !run.verify.repositories?.length && <><dt>实测版本</dt><dd>旧记录未保存提交，交付前会补验</dd></>}
+        {verification.execution === 'docker' && <><dt>镜像</dt><dd className="mono small" title={run.verify?.image ?? verification.image}>{verification.image}{run.verify?.image && run.verify.image !== verification.image && ` · ${run.verify.image.slice(0, 19)}`}</dd></>}
+        {verification.services.map(service => <div key={service.name} style={{ display: 'contents' }}><dt>{service.name}</dt>
+          <dd className="mono small" title={run.verify?.serviceImages?.[service.name] ?? service.image}>{service.image}</dd></div>)}
+      </dl>}
+      {run.verify?.commands.map(command => <More key={command.command} label={command.exitCode === 0 ? `通过 · ${duration(command.durationMs)}` : '未通过'}>
+        <pre className="log">{command.command}</pre>{command.tail && <pre className="log">{command.tail}</pre>}
+      </More>)}
     </Fact>}
     {run.steps.length > 0 && <Fact title="节点">{run.steps.map((step, index) => <details key={`${step.stepId}-${index}`} style={{ marginTop: 0 }}>
       <summary className="line-item" style={{ marginTop: 0, color: 'inherit' }}>{step.verdict === 'pass' ? <ShieldCheck size={14} className="tone-ok" /> : <ShieldAlert size={14} className="tone-bad" />}
         <span className="ellipsis">{step.name}</span><span className="faint small">{pointLabel[step.at]}{step.round ? ` · 第 ${step.round} 轮` : ''}</span></summary>
-      <div className="muted" style={{ padding: '2px 0 6px 22px' }}>{step.summary}{step.edited ? '（改了代码）' : ''}
-        {step.issues.length > 0 && <ul style={{ margin: '4px 0 0', paddingLeft: 16 }}>{step.issues.map((issue, position) => <li key={position}>{issue}</li>)}</ul>}</div>
+      <div className="muted" style={{ padding: '2px 0 6px 22px' }}><Markdown>{step.summary}</Markdown>{step.edited ? '（改了代码）' : ''}
+        {step.issues.length > 0 && <ul style={{ margin: '4px 0 0', paddingLeft: 16 }}>{step.issues.map((issue, position) => <li key={position}><Markdown>{issue}</Markdown></li>)}</ul>}</div>
     </details>)}</Fact>}
     {actions.length > 0 && <Fact title="对外动作"><ActionList actions={actions} /></Fact>}
     <Fact title="运行">
       <dl className="kv">
         <dt>Agent</dt><dd>{run.agent ? agentName[run.agent] : '—'}{run.model ? ` · ${run.model}` : ''}{provider ? <span className="faint"> · {provider.name}</span> : ''}</dd>
-        <dt>环境</dt><dd>{run.execution === 'docker' ? 'Docker' : '宿主机'}</dd>
+        <dt>会话环境</dt><dd>{(sessions.at(-1)?.execution ?? run.execution) === 'docker' ? 'Docker' : '宿主机'}</dd>
         {run.branch && <><dt>分支</dt><dd className="mono small">{run.branch}</dd></>}
+        {run.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt>基线 · {repo.path}</dt><dd title={repo.baseSha} className="mono small">{repo.repo ?? repo.localPath} @ {repo.baseSha.slice(0, 12)}</dd></div>)}
+        {actions.filter(action => action.kind === 'merge' && action.status === 'done' && typeof action.result?.sha === 'string').map(action => <div key={action.id} style={{ display: 'contents' }}><dt>已合并 · {String(action.payload.path ?? '.')}</dt><dd className="mono small" title={String(action.result!.sha)}>{String(action.result!.sha).slice(0, 12)}</dd></div>)}
         {run.baseSha && <><dt>基线</dt><dd className="mono small">{run.baseSha.slice(0, 10)}</dd></>}
         <dt>用量</dt><dd>{tokens(run.usage.inputTokens)} 入 · {tokens(run.usage.outputTokens)} 出{run.usage.cacheReadTokens ? ` · ${tokens(run.usage.cacheReadTokens)} 缓存` : ''}{run.usage.costUsd ? ` · ${money(run.usage.costUsd)}` : ''}</dd>
         <dt>开始</dt><dd>{ago(run.createdAt)}</dd>
@@ -487,6 +525,7 @@ export function RunPage() {
           <span className="sep" />{item.url ? <a className="row" style={{ gap: 4 }} href={item.url} target="_blank" rel="noreferrer"><GithubMark size={12} />{item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}</a>
             : item.kind === 'onboarding' ? <span className="row" style={{ gap: 4 }}><Sparkles size={12} />项目分析</span>
             : item.kind === 'consolidate' ? <span className="row" style={{ gap: 4 }}><Sparkles size={12} />记忆整理</span>
+            : item.kind === 'acceptance' ? <span className="row" style={{ gap: 4 }}><PackageCheck size={12} />项目验收</span>
             : <span className="row" style={{ gap: 4 }}><MessageSquare size={12} />消息</span>}
           {run.agent && <><span className="sep" /><span>{agentName[run.agent]}</span></>}
           {!live && <><span className="sep" /><span>{duration(elapsed)}</span></>}
@@ -498,17 +537,18 @@ export function RunPage() {
         {run.decision && run.baseSha && !run.replayOf && !live && <button className="ghost" onClick={() => setReplay(true)}><Repeat size={15} />重放</button>}
         <button className="ghost" onClick={() => { window.location.href = `/api/runs/${run.id}/bundle`; }}><Download size={15} />导出</button>
         {live && <button className="danger" onClick={() => cancel.mutate()} disabled={cancel.isPending}><Square size={13} fill="currentColor" />停止</button>}
-        {['done', 'cancelled'].includes(run.status) && !run.replayOf && <button onClick={() => again.mutate()} disabled={again.isPending}><RotateCcw size={15} />重新处理</button>}
+        {['done', 'cancelled'].includes(run.status) && !run.replayOf && <button onClick={() => again.mutate()} disabled={again.isPending}><RotateCcw size={15} />{item.kind === 'acceptance' ? '按当前配置重跑' : '重新处理'}</button>}
       </div>
     </header>
     <Rail detail={detail.data} />
     <div className="run-layout">
       <div>
         <Attention detail={detail.data} />
+        {(again.error || cancel.error) && <p className="error-text" role="alert">{errorText(again.error ?? cancel.error)}</p>}
         {!live && <section className="summary"><div className="summary-head"><h2>总结</h2><CopyButton text={detail.data.brief} /></div><Markdown>{detail.data.brief}</Markdown></section>}
         <div className="section-label">{live && <span className="live-dot" />}过程</div>
         <Timeline events={events} streaming={streaming} running={run.status === 'running'} />
-        {live && <InterjectBar runId={run.id} running={run.status === 'running'} />}
+        {live && item.kind !== 'acceptance' && <InterjectBar runId={run.id} running={run.status === 'running'} />}
         <div ref={bottom} />
       </div>
       <Facts detail={detail.data} onCompare={() => setCompare(true)} />

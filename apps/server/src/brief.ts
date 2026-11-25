@@ -2,7 +2,7 @@ import type { Action, Item, Run } from '../../../packages/contracts/src/index.js
 import { actionLabel, decisionLabel } from '../../../packages/contracts/src/index.js';
 
 const waitingLabel = {
-  approval: '等你确认', question: '等你回答', stuck: '卡住了，等你指示', blocked: 'agent 停下了，等你指示', no_changes: '没有改动，等你指示', step_failed: '节点没通过，等你处理',
+  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了，等你指示', blocked: 'agent 停下了，等你指示', no_changes: '没有改动，等你指示', step_failed: '节点没通过，等你处理',
 } as const;
 
 export function runStateLabel(run: Run) {
@@ -22,7 +22,11 @@ function delivered(action: Action, item: Item) {
     case 'label': return `打了标签 ${(action.payload.labels as string[]).join('、')}`;
     case 'close': return `关闭了${target}`;
     case 'merge': return `合并了 PR${action.result?.number ? ` #${action.result.number}` : ''}`;
-    case 'release': return url ? `发布了 [${action.result?.tag}](${url})` : `打了 tag \`${action.result?.tag}\``;
+    case 'release': {
+      if (!url) return `打了 tag \`${action.result?.tag}\``;
+      const count = Array.isArray(action.result?.assets) ? action.result.assets.length : 0;
+      return `创建了 [${action.result?.tag}](${url})${count ? `，已核对 ${count} 个附件` : ''}`;
+    }
     case 'code': return '';
   }
 }
@@ -32,6 +36,7 @@ function deliveryLine(actions: Action[], item: Item) {
   const parts = [
     ...visible.filter(action => action.status === 'done').map(action => delivered(action, item)),
     ...visible.filter(action => action.status === 'proposed').map(action => `${actionLabel[action.kind]}等你确认`),
+    ...visible.filter(action => action.kind === 'release' && ['approved', 'pending'].includes(action.status) && typeof action.result?.message === 'string').map(action => action.result!.message),
     ...visible.filter(action => action.status === 'failed').map(action => `${actionLabel[action.kind]}失败（${action.error}）`),
     ...visible.filter(action => action.status === 'rejected').map(action => `${actionLabel[action.kind]}被你拒绝`),
   ];
@@ -51,6 +56,13 @@ function tokens(count: number) {
   return count >= 1000 ? `${(count / 1000).toFixed(1)}k` : String(count);
 }
 
+function verificationLine(command: string, passed: boolean) {
+  const status = passed ? '✓' : '✕';
+  return command.includes('\n')
+    ? `**验证**　${status}\n\n\`\`\`sh\n${command}\n\`\`\``
+    : `**验证**　\`${command}\` ${status}`;
+}
+
 export function composeBrief(run: Run, item: Item, actions: Action[]) {
   const title = run.decision?.title ?? item.title;
   const reference = item.source === 'github' ? `${item.kind === 'pull_request' ? 'PR' : 'Issue'} #${item.number} · ` : '';
@@ -59,8 +71,9 @@ export function composeBrief(run: Run, item: Item, actions: Action[]) {
   else if (run.result?.summary) lines.push(`**结论**　${run.result.summary}`);
   if (run.diff?.files.length) lines.push(`**改动**　${run.result?.summary ?? ''}（${run.diff.files.length} 个文件，+${run.diff.added} −${run.diff.removed}）`);
   if (run.verify) {
-    const list = run.verify.commands.map(command => `\`${command.command}\` ${command.exitCode === 0 ? '✓' : '✕'}`).join('、');
-    lines.push(`**验证**　${run.verify.commands.length ? `${run.verify.passed ? '通过' : '没通过'}（第 ${run.verify.round} 轮）${list}` : 'agent 判断不需要命令验证'}`);
+    lines.push(run.verify.commands.length
+      ? `**验证**　${run.verify.passed ? '通过' : '没通过'}（第 ${run.verify.round} 轮）\n\n${run.verify.commands.map(command => verificationLine(command.command, command.exitCode === 0)).join('\n\n')}`
+      : '**验证**　未执行（没有验证命令）');
   }
   const latest = new Map(run.steps.map(step => [step.stepId, step]));
   if (latest.size) lines.push(`**节点**　${[...latest.values()].map(step => `${step.name} ${step.verdict === 'pass' ? '✓' : '✕'} ${step.summary}`).join('；')}`);

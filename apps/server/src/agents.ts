@@ -11,6 +11,7 @@ export interface LaunchInput {
   prompt: string;
   system: string;
   readOnly: boolean;
+  dialogue?: boolean;
   provider: ResolvedProvider | null;
   baseUrl: string | null;
   model: string;
@@ -32,6 +33,7 @@ export type Parsed =
   | { type: 'tool_result'; id: string; ok: boolean; output: string }
   | { type: 'usage'; usage: Usage; total: boolean }
   | { type: 'model'; model: string }
+  | { type: 'recovered' }
   | { type: 'error'; message: string };
 
 export interface Adapter {
@@ -51,6 +53,13 @@ const textOf = (content: unknown): string => {
   return content.map(part => part && typeof part === 'object' && 'text' in part ? String(part.text) : '').join('');
 };
 
+export function parseJson(text: string | null): Record<string, any> | null {
+  if (!text) return null;
+  const start = text.indexOf('{'), end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+}
+
 const piApi: Record<Protocol, string> = {
   'openai-chat': 'openai-completions',
   'openai-responses': 'openai-responses',
@@ -64,22 +73,25 @@ const pi: Adapter = {
   npmPackage: '@mariozechner/pi-coding-agent',
   version: '0.73.1',
   protocols: ['openai-chat', 'openai-responses', 'anthropic-messages'],
-  launch({ prompt, system, readOnly, provider, baseUrl, model, sessionDir }): Launch {
+  launch({ prompt, system, readOnly, dialogue, provider, baseUrl, model, sessionDir }): Launch {
     const tools = readOnly ? 'read,bash,grep,find,ls' : 'read,bash,edit,write,grep,find,ls';
-    const args = ['--print', '--mode', 'json', '--no-session', '--tools', tools, '--append-system-prompt', system];
-    if (!provider) return { args: [...args, ...(model ? ['--model', model] : []), prompt], env: { PI_OFFLINE: '1' }, files: [] };
+    const args = ['--print', '--mode', 'json', '--no-session', ...(dialogue
+      ? ['--no-tools', '--no-extensions', '--no-skills', '--no-context-files', '--system-prompt', system]
+      : ['--tools', tools, '--append-system-prompt', system])];
+    const message = dialogue ? [] : [prompt];
+    if (!provider) return { args: [...args, ...(model ? ['--model', model] : []), ...message], env: { PI_OFFLINE: '1' }, files: [] };
     const official = /api\.openai\.com$/.test(new URL(baseUrl!).hostname);
     const models = {
       providers: {
         autoship: {
-          baseUrl, api: piApi[provider.protocol], apiKey: 'AUTOSHIP_MODEL_KEY',
+          baseUrl, api: piApi[provider.protocol], apiKey: '!printenv AUTOSHIP_MODEL_KEY',
           ...(provider.protocol === 'openai-chat' && !official ? { compat: { supportsDeveloperRole: false, supportsReasoningEffort: false } } : {}),
           models: [{ id: model }],
         },
       },
     };
     return {
-      args: [...args, '--provider', 'autoship', '--model', model, prompt],
+      args: [...args, '--provider', 'autoship', '--model', model, ...message],
       env: { PI_CODING_AGENT_DIR: `${sessionDir}/pi`, PI_OFFLINE: '1', AUTOSHIP_MODEL_KEY: provider.apiKey },
       files: [{ path: 'pi/models.json', content: JSON.stringify(models, null, 2) }],
     };
@@ -114,6 +126,8 @@ const pi: Adapter = {
           return [{ type: 'tool_result', id: String(event.toolCallId), ok: !event.isError, output: textOf(event.result?.content ?? event.result) }];
         case 'auto_retry_start':
           return [{ type: 'message', text: `（模型请求失败，第 ${event.attempt} 次重试：${event.errorMessage}）` }];
+        case 'auto_retry_end':
+          return event.success ? [{ type: 'recovered' }] : [{ type: 'error', message: String(event.finalError ?? event.errorMessage ?? '模型重试失败') }];
         default:
           return [];
       }
@@ -128,10 +142,10 @@ const claudeCode: Adapter = {
   npmPackage: '@anthropic-ai/claude-code',
   version: '2.1.329',
   protocols: ['anthropic-messages'],
-  launch({ prompt, system, readOnly, provider, baseUrl, model, sessionDir }): Launch {
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-      '--dangerously-skip-permissions', '--append-system-prompt', system, ...(model ? ['--model', model] : []),
-      ...(readOnly ? ['--disallowedTools', 'Edit,Write,NotebookEdit'] : [])];
+  launch({ prompt, system, readOnly, dialogue, provider, baseUrl, model, sessionDir }): Launch {
+    const args = ['-p', ...(dialogue ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ...(model ? ['--model', model] : []),
+      ...(dialogue ? ['--tools', '', '--strict-mcp-config', '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--system-prompt', system]
+        : ['--dangerously-skip-permissions', '--append-system-prompt', system, ...(readOnly ? ['--disallowedTools', 'Edit,Write,NotebookEdit'] : [])])];
     const env: Record<string, string> = { DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
     if (provider) {
       const official = new URL(baseUrl!).hostname === 'api.anthropic.com';
@@ -220,10 +234,10 @@ export async function installOnHost(agent: Adapter, log: (text: string) => void)
   const dir = path.join(config.agentsDir, agent.id);
   await mkdir(dir, { recursive: true });
   log(`npm install ${agent.npmPackage}@${agent.version}\n`);
-  log(await output('npm', ['install', '--prefix', dir, '--save-exact', `${agent.npmPackage}@${agent.version}`], { timeoutMs: 600_000 }));
+  log(await output('npm', ['install', '--prefix', dir, '--save-exact', `${agent.npmPackage}@${agent.version}`]));
   if (agent.id === 'claude-code') {
     log('\nnode install.cjs\n');
-    log(await output('node', [path.join(dir, 'node_modules', agent.npmPackage, 'install.cjs')], { timeoutMs: 600_000 }));
+    log(await output('node', [path.join(dir, 'node_modules', agent.npmPackage, 'install.cjs')]));
   }
   const version = await hostVersion(agent);
   log(`\n已安装：${version?.path} ${version?.version ?? ''}\n`);

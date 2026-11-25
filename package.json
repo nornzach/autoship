@@ -21,8 +21,10 @@
     "@fastify/cookie": "11.1.5",
     "@fastify/static": "10.1.12",
     "@octokit/rest": "22.0.1",
+    "fast-json-patch": "3.1.1",
     "fastify": "5.12.8",
-    "mysql2": "3.24.6"
+    "mysql2": "3.24.6",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

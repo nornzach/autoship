@@ -1,0 +1,5 @@
+{
+  "primary": ".",
+  "repositories": [{ "path": "packages/gui", "repo": "nornzach/oh-my-pi-gui", "baseBranch": "main" }],
+  "pins": [{ "consumer": "packages/gui", "dependency": ".", "file": "sidecar-source.json", "key": "commit" }]
+}

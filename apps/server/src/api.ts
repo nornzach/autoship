@@ -6,14 +6,18 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type {
   AgentId, AgentStatus, ChannelKind, FlowStep, Job, LiveEvent, ModelChoice, Policy, Project, ProjectDraft, ProjectSettings, Protocol, RunDetail, Settings,
 } from '../../../packages/contracts/src/index.js';
-import { channelKinds, notifyEvents, protocols, stepPoints } from '../../../packages/contracts/src/index.js';
+import { channelKinds, notifyEvents, protocols, stepPoints, workbenchImage } from '../../../packages/contracts/src/index.js';
+import { githubRepository, imageReference, workspaceSchema } from '../../../packages/contracts/src/workspace.js';
+import { environmentChatSchema } from '../../../packages/contracts/src/environment.js';
+import { executionProject, regressionChecks } from './acceptance.js';
 import { adapter, adapters, agentIds, hostVersion, installOnHost } from './agents.js';
 import { authenticated, checkPassword, closeSession, initialized, openSession, setPassword } from './auth.js';
 import { composeBrief } from './brief.js';
 import { writeBundle } from './bundle.js';
-import { rows } from './db.js';
+import { exec, rows } from './db.js';
 import { detect } from './detect.js';
-import { buildWorkbench, cleanupProjectDocker, imageExists, workbenchImage } from './docker.js';
+import { draftEnvironment } from './environment.js';
+import { buildWorkbench, cleanupProjectDocker, imageExists } from './docker.js';
 import { bus, eventsAfter, record, touched } from './events.js';
 import { stopRun, waitRunStop } from './flow.js';
 import { cleanupProjectFiles, runDir } from './git.js';
@@ -22,10 +26,10 @@ import { monitor } from './monitor.js';
 import { defaultPublicUrl, sendTest } from './notify.js';
 import { seal } from './secrets.js';
 import {
-  addMemory, addNote, createManualItem, defaultSettings, createProject, createRun, deleteChannel, deleteMemory, deleteProject, deleteProvider, getAction,
+  addMemory, addNote, cancelRun, createManualItem, createSystemItem, defaultSettings, createProject, createRun, deleteChannel, deleteMemory, deleteProject, deleteProvider, getAction,
   getChannel, getItem, getProject, latestOnboardingRun, listChannels, saveChannel,
-  getProvider, getRun, getSetting, getSnapshot, listActions, listInbox, listMemories, listProjects, listProviders, listSessions, patchAction, patchRun,
-  patchRunningRun, refreshSnapshot, retryFailedActions, saveProvider, setSetting, triggerSystemRun, updateMemory, updateProject, verifiedCombos,
+  getProvider, getRun, getSetting, getSnapshot, listActions, listInbox, listMemories, listProjects, listProviders, listSessions, patchRun, patchRunningRun,
+  refreshSnapshot, resolveAction, retryFailedActions, sameProjectSource, saveProvider, setSetting, triggerSystemRun, updateMemory, updateProject, verifiedCombos,
 } from './store.js';
 import type { ChannelInput, ProviderInput } from './store.js';
 import { syncProject } from './worker.js';
@@ -56,15 +60,33 @@ function validModel(choice: unknown): ModelChoice {
   return { providerId: typeof value?.providerId === 'string' && value.providerId ? value.providerId : null, model: typeof value?.model === 'string' ? value.model.trim() : '' };
 }
 
+function projectSource(body: Partial<ProjectDraft>, previous?: Project) {
+  let repo = body.repo?.trim() || null;
+  let localPath = body.localPath?.trim() || null;
+  if (body.repo === undefined && !localPath) repo = previous?.repo ?? null;
+  if (body.localPath === undefined && !repo) localPath = previous?.localPath ?? null;
+  if (Boolean(repo) === Boolean(localPath)) fail(400, '请选择一个项目来源：GitHub 仓库或本地目录');
+  if (repo) {
+    const parsed = githubRepository.safeParse(repo);
+    if (!parsed.success) return fail(400, parsed.error.issues[0]!.message);
+    repo = parsed.data;
+  }
+  return { repo, localPath };
+}
+
 function validFlow(input: unknown[]): FlowStep[] {
+  const ids = new Set<string>();
   return input.map((entry, index) => {
     const raw = entry as Partial<FlowStep>;
     const name = text(raw?.name, `第 ${index + 1} 个节点的名称`, 60);
     const at = stepPoints.find(point => point === raw?.at) ?? fail(400, `节点「${name}」的位置不正确`);
+    const id = typeof raw.id === 'string' && raw.id ? raw.id : randomUUID();
+    if (ids.has(id)) fail(400, `节点「${name}」和另一节点共用了 ID，请为它分配独立 ID`);
+    ids.add(id);
     return {
-      id: typeof raw.id === 'string' && raw.id ? raw.id : randomUUID(),
+      id,
       name, at, instruction: text(raw.instruction, `节点「${name}」的要求`, 20_000),
-      edit: at === 'after_verify' && Boolean(raw.edit), enabled: raw.enabled !== false,
+      edit: (at === 'after_work' || at === 'after_verify') && Boolean(raw.edit), enabled: raw.enabled !== false,
       agent: agentIds.find(id => id === raw.agent) ?? null, model: validModel(raw.model),
     };
   });
@@ -72,6 +94,13 @@ function validFlow(input: unknown[]): FlowStep[] {
 
 function validSettings(input: unknown, current: ProjectSettings): ProjectSettings {
   const value = input as Partial<ProjectSettings>;
+  const image = typeof value.image === 'string' ? imageReference.safeParse(value.image.trim() || workbenchImage) : null;
+  if (image && !image.success) fail(400, image.error.issues[0]!.message);
+  const parsed = value.workspace == null ? null : workspaceSchema.safeParse(value.workspace);
+  if (parsed && !parsed.success) fail(400, `工作区配置不正确：${parsed.error.issues.map(issue => `${issue.path.join('.')} ${issue.message}`).join('；')}`);
+  const workspace = value.workspace === undefined ? current.workspace : parsed?.data ?? null;
+  const verifyExecution = Object.keys(workspace?.services ?? {}).length ? 'docker'
+    : value.verifyExecution === 'docker' || value.verifyExecution === 'host' ? value.verifyExecution : current.verifyExecution;
   const agents = { ...current.coding.agents };
   for (const id of agentIds) {
     const entry = value.coding?.agents?.[id];
@@ -81,18 +110,19 @@ function validSettings(input: unknown, current: ProjectSettings): ProjectSetting
   if (!coding.agents[coding.default]?.enabled) coding.agents[coding.default] = { ...coding.agents[coding.default]!, enabled: true };
   return {
     ...current,
+    ...(value.workspace !== undefined ? { workspace } : {}),
     ...(value.execution === 'docker' || value.execution === 'host' ? { execution: value.execution } : {}),
-    ...(value.verifyExecution === 'docker' || value.verifyExecution === 'host' ? { verifyExecution: value.verifyExecution } : {}),
-    ...(typeof value.image === 'string' && value.image.trim() ? { image: value.image.trim() } : {}),
+    verifyExecution,
+    ...(image?.success ? { image: image.data } : {}),
     coding,
     ...(value.triage ? { triage: { agent: agentIds.includes(value.triage.agent) ? value.triage.agent : current.triage.agent, model: validModel(value.triage.model) } } : {}),
     ...(Array.isArray(value.flow) ? { flow: validFlow(value.flow) } : {}),
     ...(typeof value.environment === 'string' ? { environment: value.environment.length > 20_000 ? fail(400, '环境初始化脚本太长') : value.environment.trim() } : {}),
+    ...(typeof value.verifyScript === 'string' ? { verifyScript: value.verifyScript.length > 20_000 ? fail(400, '独立验收脚本太长') : value.verifyScript.trim() } : {}),
     ...(typeof value.language === 'string' && value.language.trim() ? { language: value.language.trim() } : {}),
     ...(value.watch ? { watch: { issues: Boolean(value.watch.issues), pulls: Boolean(value.watch.pulls),
       labels: (value.watch.labels ?? []).map(String).map(label => label.trim()).filter(Boolean), since: value.watch.since === 'all' ? 'all' : 'connected' } } : {}),
     ...(['squash', 'merge', 'rebase'].includes(value.mergeMethod as string) ? { mergeMethod: value.mergeMethod! } : {}),
-    ...(typeof value.tagPrefix === 'string' ? { tagPrefix: value.tagPrefix.trim() } : {}),
   };
 }
 
@@ -106,6 +136,7 @@ function validPolicy(input: unknown, current: Policy): Policy {
   return {
     levels,
     codeTrustedOnly: typeof value.codeTrustedOnly === 'boolean' ? value.codeTrustedOnly : current.codeTrustedOnly,
+    askOnHighRisk: typeof value.askOnHighRisk === 'boolean' ? value.askOnHighRisk : current.askOnHighRisk,
     askBeforeReplyingStrangers: typeof value.askBeforeReplyingStrangers === 'boolean' ? value.askBeforeReplyingStrangers : current.askBeforeReplyingStrangers,
   };
 }
@@ -200,8 +231,10 @@ async function runDetail(id: string): Promise<RunDetail> {
   const [item, actions, sessions, snapshot, replays] = await Promise.all([getItem(run.itemId), listActions(id), listSessions(id), getSnapshot(id),
     rows('SELECT id, agent, model, status, verify, round, usage_stats, diff, created_at, updated_at, finished_at FROM runs WHERE replay_of = ? ORDER BY created_at', [id])]);
   const found = need(item, '条目不存在');
+  const settings = snapshot.project.settings;
   return {
-    run, item: found, actions, sessions, flow: snapshot.project.settings.flow, brief: composeBrief(run, found, actions),
+    run, item: found, actions, sessions, flow: settings.flow, brief: composeBrief(run, found, actions),
+    verification: { execution: run.verify?.execution ?? executionProject(snapshot.project, found).settings.verifyExecution, image: settings.image, services: Object.entries(settings.workspace?.services ?? {}).map(([name, spec]) => ({ name, image: spec.image })) },
     replays: replays.map(replay => {
       const start = new Date(replay.created_at).getTime();
       const end = new Date(replay.finished_at ?? replay.updated_at).getTime();
@@ -211,6 +244,14 @@ async function runDetail(id: string): Promise<RunDetail> {
       };
     }),
   };
+}
+
+async function startAcceptance(project: Project) {
+  if (!project.settings.verifyScript.trim()) fail(400, '请在项目设置填写并保存独立验收脚本');
+  const itemId = await createSystemItem(project.id, 'acceptance', '项目验收试跑', '仅对项目基础分支与锁定依赖执行已保存的验收脚本，不调用 agent，不交付。');
+  const runId = await createRun(project, itemId, { phase: 'verify' });
+  touched(runId, project.id);
+  return { runId };
 }
 
 function stream(request: FastifyRequest, reply: FastifyReply) {
@@ -261,23 +302,35 @@ export function registerApi(app: FastifyInstance) {
   app.get('/api/projects', async () => listProjects());
   app.post('/api/projects/detect', async request => {
     const body = request.body as { repo?: string; localPath?: string };
-    return detect({ repo: body?.repo?.trim() || null, localPath: body?.localPath?.trim() || null });
+    return detect(projectSource(body ?? {}));
+  });
+  app.post('/api/projects/environment-draft', async (request, reply) => {
+    const parsed = environmentChatSchema.safeParse(request.body);
+    if (!parsed.success) return fail(400, parsed.error.issues.map(issue => `${issue.path.join('.')} ${issue.message}`).join('；'));
+    const disconnect = new AbortController();
+    const abort = () => disconnect.abort();
+    reply.raw.once('close', abort);
+    try { return await draftEnvironment(parsed.data, disconnect.signal); }
+    finally { reply.raw.off('close', abort); }
   });
   app.post('/api/projects', async request => {
     const body = request.body as ProjectDraft & { settings?: Partial<ProjectSettings> };
     const name = text(body?.name, '项目名称', 100);
-    if (!body.repo && !body.localPath) fail(400, '填写 GitHub 仓库或本地目录');
+    const source = projectSource(body);
     const base = validSettings(body.settings ?? {}, defaultSettings());
     const id = await createProject({
-      name, repo: body.repo?.trim() || null, localPath: body.localPath?.trim() || null, baseBranch: text(body.baseBranch, '基础分支', 200),
+      name, ...source, baseBranch: text(body.baseBranch, '基础分支', 200),
       brief: typeof body.brief === 'string' ? body.brief : '',
     }, base).catch((error: Error) => { if (error.message.includes('Duplicate')) fail(409, '项目名称已存在'); throw error; });
     const created = (await getProject(id))!;
     const onboard = await triggerSystemRun(created, 'onboarding', '项目历史深度分析与初始化', '自动分析仓库 Git 历史、维护记录、代码架构与习惯，生成项目说明、规则与专有记忆。');
     touched(onboard.runId, created.id);
+    if (created.repo) void syncProject(created.id).catch(error => request.log.warn({ err: error }, '创建后拉取 GitHub 失败'));
     return { ...created, onboardingRunId: onboard.runId };
   });
   app.get<{ Params: { id: string } }>('/api/projects/:id', async request => need(await getProject(request.params.id), '项目不存在'));
+  app.post<{ Params: { id: string } }>('/api/projects/:id/verify', async request =>
+    startAcceptance(need(await getProject(request.params.id), '项目不存在')));
   app.get<{ Params: { id: string } }>('/api/projects/:id/onboarding', async request => {
     need(await getProject(request.params.id), '项目不存在');
     return latestOnboardingRun(request.params.id);
@@ -297,19 +350,36 @@ export function registerApi(app: FastifyInstance) {
   app.patch<{ Params: { id: string } }>('/api/projects/:id', async request => {
     const project = need(await getProject(request.params.id), '项目不存在');
     const body = request.body as Partial<Project>;
-    const nextRepo = body.repo !== undefined ? body.repo?.trim() || null : undefined;
+    const source = body.repo !== undefined || body.localPath !== undefined ? projectSource(body, project) : undefined;
+    const settings = body.settings ? validSettings(body.settings, project.settings) : undefined;
+    const previous = project.settings.watch;
+    const watch = settings?.watch;
+    const expanded = watch && (watch.since === 'all' && previous.since !== 'all' || watch.issues && !previous.issues || watch.pulls && !previous.pulls || previous.labels.length > 0 && (!watch.labels.length || watch.labels.some(label => !previous.labels.includes(label))));
     await updateProject(project.id, {
       ...(typeof body.name === 'string' ? { name: text(body.name, '项目名称', 100) } : {}),
-      ...(nextRepo !== undefined ? { repo: nextRepo } : {}),
-      ...(body.localPath !== undefined ? { localPath: body.localPath?.trim() || null } : {}),
+      ...source,
       ...(typeof body.baseBranch === 'string' ? { baseBranch: text(body.baseBranch, '基础分支', 200) } : {}),
       ...(typeof body.brief === 'string' ? { brief: body.brief } : {}),
       ...(typeof body.rules === 'string' ? { rules: body.rules } : {}),
       ...(body.policy ? { policy: validPolicy(body.policy, project.policy) } : {}),
-      ...(body.settings ? { settings: validSettings(body.settings, project.settings) } : {}),
+      ...(settings ? { settings } : {}),
       ...(typeof body.paused === 'boolean' ? { paused: body.paused } : {}),
-    }, { resetCursor: nextRepo !== undefined && nextRepo !== project.repo });
-    return getProject(project.id);
+    }, { resetCursor: source !== undefined && source.repo !== project.repo || expanded });
+    const updated = need(await getProject(project.id), '项目不存在');
+    if (body.policy && JSON.stringify(updated.policy) !== JSON.stringify(project.policy)) {
+      await exec(`UPDATE runs SET status='queued', waiting=NULL WHERE project_id=? AND status='waiting' AND waiting->>'$.kind'='approval'`, [project.id]);
+    }
+    const flowChanged = settings && JSON.stringify(settings.flow) !== JSON.stringify(project.settings.flow);
+    if (flowChanged || settings && JSON.stringify(settings.triage) !== JSON.stringify(project.settings.triage)) {
+      await exec(`UPDATE runs SET status='queued', phase='triage', step_queue=NULL, waiting=NULL WHERE project_id=? AND status='waiting' AND waiting->>'$.kind'='plan_input'`, [project.id]);
+    }
+    if (flowChanged) {
+      await exec(`UPDATE runs SET status='queued', waiting=NULL WHERE project_id=? AND status='waiting' AND phase='step' AND waiting->>'$.kind'='step_failed'`, [project.id]);
+    }
+    if (updated.repo && !updated.paused && (updated.repo !== project.repo || project.paused || JSON.stringify(updated.settings.watch) !== JSON.stringify(previous))) {
+      void syncProject(project.id).catch(error => request.log.warn({ err: error }, '保存后拉取 GitHub 失败'));
+    }
+    return updated;
   });
   app.delete<{ Params: { id: string } }>('/api/projects/:id', async request => {
     const active = await rows(`SELECT id FROM runs WHERE project_id = ? AND status = 'running'`, [request.params.id]);
@@ -319,7 +389,12 @@ export function registerApi(app: FastifyInstance) {
     void cleanupProjectDocker(request.params.id);
     return { ok: true };
   });
-  app.post<{ Params: { id: string } }>('/api/projects/:id/sync', async request => syncProject(request.params.id));
+  app.post<{ Params: { id: string } }>('/api/projects/:id/sync', async request => {
+    const project = need(await getProject(request.params.id), '项目不存在');
+    if (project.paused) fail(409, '项目已暂停，恢复后会自动拉取');
+    if (!project.repo) fail(400, '请先在项目设置中填写 GitHub 仓库');
+    return syncProject(project.id, true);
+  });
   app.get<{ Params: { id: string } }>('/api/projects/:id/memories', async request => listMemories(request.params.id));
   app.post<{ Params: { id: string } }>('/api/projects/:id/memories', async request => {
     const body = request.body as { content?: string; pinned?: boolean };
@@ -386,9 +461,10 @@ export function registerApi(app: FastifyInstance) {
     const run = need(await getRun(request.params.id), '运行不存在');
     if (['done', 'cancelled'].includes(run.status)) return runDetail(run.id);
     stopRun(run.id);
-    await patchRun(run.id, { status: 'cancelled', finished_at: new Date(), lease_owner: null, lease_until: null });
+    const cancelled = await cancelRun(run.id);
+    if (!cancelled) return runDetail(run.id);
     await record(run.id, 'note', { kind: 'cancelled', message: '已停止' });
-    touched(run.id, run.projectId);
+    touched(run.id, cancelled.projectId);
     return runDetail(run.id);
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/note', async request => {
@@ -413,12 +489,18 @@ export function registerApi(app: FastifyInstance) {
   });
   app.post<{ Params: { id: string } }>('/api/runs/:id/retry', async request => {
     const run = need(await getRun(request.params.id), '运行不存在');
+    const item = need(await getItem(run.itemId), '条目不存在');
+    if (item.kind === 'acceptance') {
+      if (run.status === 'running' || run.status === 'queued') fail(409, '请先等待或停止当前验收');
+      return startAcceptance(need(await getProject(run.projectId), '项目不存在'));
+    }
     const message = typeof (request.body as any)?.message === 'string' ? (request.body as any).message.trim() : '';
     if (message) await addNote(run.itemId, message);
     if (['done', 'cancelled'].includes(run.status)) {
       const project = need(await getProject(run.projectId), '项目不存在');
-      const item = need(await getItem(run.itemId), '条目不存在');
-      const runId = await createRun(project, run.itemId, { phase: ['onboarding', 'consolidate'].includes(item.kind) ? 'analyze' : 'triage' });
+      const original = (await getSnapshot(run.id)).project;
+      const runId = await createRun(sameProjectSource(project, original) ? project : original, run.itemId,
+        { phase: ['onboarding', 'consolidate'].includes(item.kind) ? 'analyze' : 'triage' });
       touched(runId, run.projectId);
       return { runId };
     }
@@ -435,15 +517,13 @@ export function registerApi(app: FastifyInstance) {
       note = message ? note : '重新验证';
     } else if (waiting === 'stuck' || waiting === 'blocked' || waiting === 'no_changes') {
       await patchRun(run.id, { status: 'queued', phase: 'work', waiting: null, step_queue: null, round: run.round + 1 });
-    } else if (waiting === 'question') {
-      await patchRun(run.id, { status: 'queued', phase: 'triage', waiting: null });
-    } else if (waiting === 'step_failed' && queue && body?.skip) {
-      await patchRun(run.id, { status: 'queued', phase: 'step', waiting: null, step_queue: { ...queue, ids: queue.ids.slice(1) } });
+    } else if (waiting === 'question' || waiting === 'plan_input' && !body?.skip) {
+      await patchRun(run.id, { status: 'queued', phase: 'triage', waiting: null, step_queue: null });
+    } else if ((waiting === 'step_failed' || waiting === 'plan_input') && queue && body?.skip) {
+      await patchRun(run.id, { status: 'queued', phase: 'step', waiting: null, step_queue: { ...queue, completed: [...(queue.completed ?? []), ...queue.ids.slice(0, 1)], ids: queue.ids.slice(1) } });
       note = message ? note : `跳过「${run.steps.at(-1)?.name ?? '节点'}」，继续`;
     } else if (waiting === 'step_failed' && queue) {
-      await patchRun(run.id, queue.at === 'after_triage'
-        ? { status: 'queued', phase: 'triage', waiting: null, step_queue: null }
-        : { status: 'queued', phase: 'step', waiting: null });
+      await patchRun(run.id, { status: 'queued', phase: 'step', waiting: null });
     } else {
       fail(409, '当前状态不能重试');
     }
@@ -457,7 +537,7 @@ export function registerApi(app: FastifyInstance) {
     const body = request.body as { agent?: AgentId; providerId?: string | null; model?: string };
     adapter(String(body?.agent));
     const project = need(await getProject(run.projectId), '项目不存在');
-    const decision = { ...run.decision!, verify: run.result?.verify.length ? run.result.verify : run.decision!.verify };
+    const decision = { ...run.decision!, verify: regressionChecks(run) };
     const runId = await createRun(project, run.itemId, { replayOf: run, decision, agent: body.agent!, providerId: body.providerId || null, model: body.model?.trim() ?? '' });
     touched(runId, run.projectId);
     return { runId };
@@ -469,24 +549,22 @@ export function registerApi(app: FastifyInstance) {
     const replyText = (request.body as any)?.text;
     const original = typeof action.payload.text === 'string' ? action.payload.text : null;
     const edited = typeof replyText === 'string' && original !== null && replyText.trim() !== original.trim();
-    await patchAction(action.id, {
-      status: 'approved',
-      ...(typeof replyText === 'string' ? { payload: { ...action.payload, ...(edited ? { originalText: original } : {}), text: replyText } } : {}),
-    });
-    await patchRun(action.runId, { status: 'queued', waiting: null });
+    const payload = typeof replyText === 'string'
+      ? { ...action.payload, ...(edited ? { originalText: original } : {}), text: replyText }
+      : action.payload;
+    const resolved = await resolveAction(action.id, 'approved', payload, (request.body as { version?: string } | null)?.version);
+    const projectId = resolved?.projectId ?? fail(409, '动作状态或目标版本已更新，请刷新后确认');
     await record(action.runId, 'action', { kind: action.kind, status: 'approved', summary: '维护者已批准' });
-    const run = await getRun(action.runId);
-    touched(action.runId, run!.projectId);
+    touched(action.runId, projectId);
     return runDetail(action.runId);
   });
   app.post<{ Params: { id: string } }>('/api/actions/:id/reject', async request => {
     const action = need(await getAction(request.params.id), '动作不存在');
     if (action.status !== 'proposed') fail(409, '这个动作不在等待确认');
-    await patchAction(action.id, { status: 'rejected' });
-    await patchRun(action.runId, { status: 'queued', waiting: null });
+    const resolved = await resolveAction(action.id, 'rejected', action.payload, (request.body as { version?: string } | null)?.version);
+    const projectId = resolved?.projectId ?? fail(409, '这次运行已经不在等待确认');
     await record(action.runId, 'action', { kind: action.kind, status: 'rejected', summary: '维护者已拒绝' });
-    const run = await getRun(action.runId);
-    touched(action.runId, run!.projectId);
+    touched(action.runId, projectId);
     return runDetail(action.runId);
   });
 

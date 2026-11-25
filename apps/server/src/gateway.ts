@@ -1,20 +1,23 @@
 import { randomBytes } from 'node:crypto';
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Protocol } from '../../../packages/contracts/src/index.js';
 import type { ResolvedProvider } from './agents.js';
 import { config } from './config.js';
 
-interface Route { provider: ResolvedProvider; model: string }
+interface Route { provider: ResolvedProvider; model: string; native: boolean }
 
 const routes = new Map<string, Route>();
 
 export function openGateway(provider: ResolvedProvider, client: Protocol, model: string) {
-  if (client !== 'anthropic-messages' || provider.protocol !== 'openai-chat') {
+  const native = client === provider.protocol;
+  if (!native && (client !== 'anthropic-messages' || provider.protocol !== 'openai-chat')) {
     throw new Error(`暂不支持把 ${client} 转换到 ${provider.protocol}；请为这个 agent 选择 ${client} 或 openai-chat 协议的模型`);
   }
   const token = randomBytes(24).toString('hex');
-  routes.set(token, { provider, model });
-  return { token, url: `http://127.0.0.1:${config.port}/gateway/${token}`, close: () => { routes.delete(token); } };
+  routes.set(token, { provider, model, native });
+  const prefix = native && client !== 'anthropic-messages' ? '/v1' : '';
+  return { token, url: `http://127.0.0.1:${config.port}/gateway/${token}${prefix}`, close: () => { routes.delete(token); } };
 }
 
 type Block = Record<string, any>;
@@ -146,6 +149,25 @@ async function streamChat(upstream: Response, reply: FastifyReply, model: string
 }
 
 export function registerGateway(app: FastifyInstance) {
+  const relay = async (route: Route, endpoint: string, body: Block, reply: FastifyReply, inboundBeta?: string) => {
+    const anthropic = route.provider.protocol === 'anthropic-messages';
+    const base = route.provider.baseUrl.replace(/\/+$/, '');
+    const abort = new AbortController();
+    reply.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
+    const upstream = await fetch(`${base}${anthropic && !base.endsWith('/v1') ? '/v1' : ''}/${endpoint}`, {
+      method: 'POST', redirect: 'error', signal: abort.signal,
+      headers: { 'content-type': 'application/json', ...(anthropic ? { 'x-api-key': route.provider.apiKey, 'anthropic-version': '2023-06-01', ...(inboundBeta ? { 'anthropic-beta': inboundBeta } : {}) } : { authorization: `Bearer ${route.provider.apiKey}` }) },
+      body: JSON.stringify({ ...body, model: route.model }),
+    });
+    return reply.code(upstream.status).type(upstream.headers.get('content-type') ?? 'application/json').send(upstream.body ? Readable.fromWeb(upstream.body) : '');
+  };
+  for (const [protocol, endpoint] of [['openai-chat', 'chat/completions'], ['openai-responses', 'responses']] as const) {
+    app.post<{ Params: { token: string } }>(`/gateway/:token/v1/${endpoint}`, async (request, reply) => {
+      const route = routes.get(request.params.token);
+      if (!route?.native || route.provider.protocol !== protocol) return reply.code(401).send({ error: 'unknown session' });
+      return relay(route, endpoint, request.body as Block, reply);
+    });
+  }
   app.post<{ Params: { token: string } }>('/gateway/:token/v1/messages/count_tokens', async (request, reply) => {
     if (!routes.has(request.params.token)) return reply.code(401).send({ error: 'unknown session' });
     return { input_tokens: Math.ceil(JSON.stringify(request.body ?? {}).length / 4) };
@@ -154,9 +176,10 @@ export function registerGateway(app: FastifyInstance) {
     const route = routes.get(request.params.token);
     if (!route) return reply.code(401).send({ type: 'error', error: { type: 'authentication_error', message: 'unknown session' } });
     const body = request.body as Block;
+    if (route.native) return route.provider.protocol === 'anthropic-messages' ? relay(route, 'messages', body, reply, request.headers['anthropic-beta'] as string) : reply.code(401).send({ error: 'unknown session' });
     const model = route.model;
     const abort = new AbortController();
-    request.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
+    reply.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
     const sendUpstream = (includeUsage: boolean) => fetch(`${route.provider.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${route.provider.apiKey}` },

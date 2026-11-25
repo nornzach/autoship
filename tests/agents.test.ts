@@ -44,6 +44,12 @@ test('claude code stream-json becomes the same event shapes with a total usage',
   ]);
 });
 
+test('a successful pi retry clears a transient failure while exhausted retries preserve the final error', () => {
+  const attempt = { type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'terminated' } };
+  assert.deepEqual(parse('pi', [attempt, { type: 'auto_retry_end', success: true }]), [{ type: 'error', message: 'terminated' }, { type: 'recovered' }]);
+  assert.deepEqual(parse('pi', [{ type: 'auto_retry_end', success: false, finalError: 'unavailable' }]), [{ type: 'error', message: 'unavailable' }]);
+});
+
 test('claude code gets the configured model injected for every model slot', () => {
   const provider = { id: 'p', name: 'p', protocol: 'anthropic-messages' as const, baseUrl: 'https://example.com/anthropic', models: ['glm-5'], hasKey: true, createdAt: '', apiKey: 'k' };
   const launch = adapters['claude-code'].launch({ prompt: 'x', system: 's', readOnly: true, provider, baseUrl: provider.baseUrl, model: 'glm-5', execution: 'docker', sessionDir: '/s' });
@@ -53,4 +59,12 @@ test('claude code gets the configured model injected for every model slot', () =
     assert.equal(launch.env[key], 'glm-5');
   }
   assert.ok(launch.args.includes('--disallowedTools'));
+});
+
+test('pi resolves the provider key at request time without persisting it in the session config', () => {
+  const provider = { id: 'local', name: 'test', protocol: 'openai-chat' as const, baseUrl: 'https://example.test/v1', models: ['test'], hasKey: true, createdAt: '', apiKey: 'fixture-secret' };
+  const launch = adapters.pi.launch({ prompt: 'check', system: '', readOnly: true, provider, baseUrl: provider.baseUrl, model: 'test', execution: 'host', sessionDir: '/session' });
+  assert.equal(launch.env.AUTOSHIP_MODEL_KEY, provider.apiKey);
+  assert.equal(JSON.parse(launch.files[0]!.content).providers.autoship.apiKey, '!printenv AUTOSHIP_MODEL_KEY');
+  assert.ok(!JSON.stringify([launch.files, launch.args]).includes(provider.apiKey));
 });

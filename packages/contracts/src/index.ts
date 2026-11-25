@@ -1,3 +1,7 @@
+import type { RepositoryRevision, WorkspaceConfig } from './workspace.js';
+import type { ReleaseProposal } from './release.js';
+export type { RepositoryRevision, WorkspaceConfig } from './workspace.js';
+
 export type Protocol = 'openai-chat' | 'openai-responses' | 'anthropic-messages';
 export const protocols: Protocol[] = ['openai-chat', 'openai-responses', 'anthropic-messages'];
 
@@ -13,6 +17,7 @@ export interface Provider {
 
 export type AgentId = 'pi' | 'claude-code';
 export type Execution = 'docker' | 'host';
+export const workbenchImage = 'autoship/workbench:latest';
 
 export interface AgentStatus {
   id: AgentId;
@@ -38,6 +43,7 @@ export type Autonomy = 'auto' | 'ask' | 'off';
 export interface Policy {
   levels: Record<ActionKind, Autonomy>;
   codeTrustedOnly: boolean;
+  askOnHighRisk: boolean;
   askBeforeReplyingStrangers: boolean;
 }
 
@@ -46,8 +52,8 @@ export interface ModelChoice {
   model: string;
 }
 
-export type StepPoint = 'after_triage' | 'after_verify' | 'after_deliver';
-export const stepPoints: StepPoint[] = ['after_triage', 'after_verify', 'after_deliver'];
+export const stepPoints = ['before_triage', 'after_triage', 'after_work', 'after_verify', 'after_deliver'] as const;
+export type StepPoint = typeof stepPoints[number];
 
 export interface FlowStep {
   id: string;
@@ -69,6 +75,9 @@ export interface StepResult {
   summary: string;
   issues: string[];
   edited: boolean;
+  inputKey?: string;
+  releases?: ReleaseProposal[];
+  correction?: { reply: string | null; labels: string[] };
   sessionId: string;
   finishedAt: string;
 }
@@ -81,10 +90,11 @@ export interface ProjectSettings {
   triage: { agent: AgentId; model: ModelChoice };
   flow: FlowStep[];
   environment: string;
+  verifyScript: string;
+  workspace?: WorkspaceConfig | null;
   language: string;
   watch: { issues: boolean; pulls: boolean; labels: string[]; since: 'connected' | 'all' };
   mergeMethod: 'squash' | 'merge' | 'rebase';
-  tagPrefix: string;
 }
 
 export interface Project {
@@ -117,13 +127,14 @@ export interface Comment {
   body: string;
   at: string;
   mine?: boolean;
+  informational?: boolean;
 }
 
 export interface Item {
   id: string;
   projectId: string;
   source: 'github' | 'manual' | 'system';
-  kind: 'issue' | 'pull_request' | 'message' | 'onboarding' | 'consolidate';
+  kind: 'issue' | 'pull_request' | 'message' | 'onboarding' | 'consolidate' | 'acceptance';
   number: number | null;
   title: string;
   body: string;
@@ -137,11 +148,11 @@ export interface Item {
 }
 
 export type DecisionAction =
-  | 'implement' | 'reply' | 'label' | 'close' | 'duplicate' | 'merge_pr' | 'ignore' | 'ask_owner';
+  | 'implement' | 'reply' | 'label' | 'close' | 'duplicate' | 'merge_pr' | 'release' | 'ignore' | 'ask_owner';
 export const decisionActions: DecisionAction[] =
-  ['implement', 'reply', 'label', 'close', 'duplicate', 'merge_pr', 'ignore', 'ask_owner'];
+  ['implement', 'reply', 'label', 'close', 'duplicate', 'merge_pr', 'release', 'ignore', 'ask_owner'];
 export const decisionLabel: Record<DecisionAction, string> = {
-  implement: '动手做', reply: '回复', label: '打标签', close: '关闭', duplicate: '标记重复', merge_pr: '合并 PR', ignore: '忽略', ask_owner: '问你',
+  implement: '动手做', reply: '回复', label: '打标签', close: '关闭', duplicate: '标记重复', merge_pr: '合并 PR', release: '发布已有提交', ignore: '忽略', ask_owner: '问你',
 };
 
 export interface Decision {
@@ -154,6 +165,9 @@ export interface Decision {
   labels: string[];
   duplicateOf: number | null;
   plan: string | null;
+  revisionEvidence?: string;
+  acceptance?: { steps: string[]; expected: string; command: string }[];
+  releases?: ReleaseProposal[];
   verify: string[];
   agent: AgentId | null;
   question: string | null;
@@ -168,15 +182,16 @@ export interface WorkResult {
   reply: string;
   verify: string[];
   environment: { command: string; reason: string }[];
+  releases?: ReleaseProposal[];
   blocked: string | null;
   memory: string[];
 }
 
-export type Phase = 'analyze' | 'review' | 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
+export type Phase = 'analyze' | 'review' | 'feedback' | 'triage' | 'work' | 'verify' | 'step' | 'deliver' | 'done';
 export type RunStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
 
 export interface Waiting {
-  kind: 'approval' | 'question' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed';
+  kind: 'approval' | 'question' | 'plan_input' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed';
   message: string;
 }
 
@@ -190,6 +205,11 @@ export interface Usage {
 export interface VerifyResult {
   round: number;
   passed: boolean;
+  inputKey?: string;
+  execution?: Execution;
+  image?: string;
+  serviceImages?: Record<string, string>;
+  repositories?: { path: string; sha: string }[];
   commands: { command: string; exitCode: number | null; durationMs: number; tail: string }[];
 }
 
@@ -215,11 +235,12 @@ export interface Run {
   execution: Execution;
   baseSha: string | null;
   headSha: string | null;
+  repositories?: RepositoryRevision[] | null;
   branch: string | null;
   round: number;
   verify: VerifyResult | null;
   steps: StepResult[];
-  stepQueue: { at: StepPoint; ids: string[] } | null;
+  stepQueue: { at: StepPoint; ids: string[]; completed?: string[] } | null;
   diff: DiffStat | null;
   waiting: Waiting | null;
   error: string | null;
@@ -273,6 +294,7 @@ export interface RunDetail {
   sessions: Session[];
   flow: FlowStep[];
   brief: string;
+  verification: { execution: Execution; image: string; services: { name: string; image: string }[] };
   replays: { id: string; agent: AgentId | null; model: string | null; status: RunStatus; passed: boolean | null; round: number; usage: Usage; diff: DiffStat | null; elapsedMs: number }[];
 }
 
@@ -346,9 +368,9 @@ export type LiveEvent =
 export interface MonitorContainer {
   name: string;
   role: string;
-  cpu: number;
-  memoryBytes: number;
-  memoryLimitBytes: number;
+  cpu: number | null;
+  memoryBytes: number | null;
+  memoryLimitBytes: number | null;
 }
 
 export interface MonitorActive {
@@ -357,22 +379,25 @@ export interface MonitorActive {
   session: { role: Session['role']; label: string | null; agent: AgentId; model: string | null; startedAt: string } | null;
   activity: { text: string; at: string } | null;
   heartbeatAt: string | null;
+  phaseStartedAt: string | null;
   containers: MonitorContainer[];
 }
 
 export interface MonitorQueued {
   run: Run;
   title: string;
-  reason: 'capacity' | 'project_busy' | 'project_paused' | 'next';
+  reason: 'capacity' | 'project_busy' | 'project_paused' | 'onboarding' | 'ci' | 'next';
 }
+
+export interface SyncResult { checked: number; created: number; updated: number }
 
 export interface Monitor {
   worker: { id: string; capacity: number; active: number; startedAt: string; pollSeconds: number };
   docker: { available: boolean; version: string | null; cpus: number | null; memoryBytes: number | null; limits: { cpus: number; memoryBytes: number } | null };
-  sources: { projectId: string; projectName: string; at: string | null; created: number; error: string | null }[];
+  sources: (SyncResult & { projectId: string; projectName: string; at: string | null; error: string | null })[];
   active: MonitorActive[];
   queued: MonitorQueued[];
   waiting: number;
   builds: { image: string; projectName: string; startedAt: string }[];
-  images: { name: string; sizeBytes: number; createdAt: string }[];
+  images: { name: string; sizeBytes: number | null; createdAt: string }[];
 }

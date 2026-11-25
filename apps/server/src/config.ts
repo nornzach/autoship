@@ -14,6 +14,7 @@ export const config = {
   host: process.env.HOST ?? '127.0.0.1',
   port: Number(process.env.PORT ?? 4100),
   webDist: path.resolve(process.env.AUTOSHIP_WEB_DIST ?? 'dist/web'),
+  dockerNetwork: process.env.AUTOSHIP_DOCKER_NETWORK?.trim() || null,
   workerId: `${os.hostname()}:${process.pid}`,
   instance: createHash('sha256').update(home).digest('hex').slice(0, 8),
 };

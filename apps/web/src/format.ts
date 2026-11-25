@@ -25,19 +25,24 @@ export const money = (usd: number) => usd ? `$${usd < 0.01 ? usd.toFixed(4) : us
 export const levelLabel: Record<Autonomy, string> = { auto: '自动', ask: '问我', off: '不做' };
 
 export const phaseLabel: Record<Phase, string> = {
-  analyze: '深度分析', review: '交叉审查', triage: '判断', work: '编码', verify: '验证', step: '节点', deliver: '交付', done: '完成',
+  analyze: '深度分析', review: '交叉审查', feedback: '判断新反馈', triage: '判断', work: '编码', verify: '验证', step: '节点', deliver: '交付', done: '完成',
 };
-export const pointLabel: Record<StepPoint, string> = { after_triage: '判断之后', after_verify: '验证通过之后', after_deliver: '交付之后' };
+export const pointLabel: Record<StepPoint, string> = { before_triage: '接入之后', after_triage: '判断之后', after_work: '编码之后', after_verify: '验证通过之后', after_deliver: '交付之后' };
 
 export const waitingLabel = {
-  approval: '等你确认', question: '等你回答', stuck: '卡住了', blocked: 'agent 停下了', no_changes: '没有改动', step_failed: '节点没通过',
+  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了', blocked: 'agent 停下了', no_changes: '没有改动', step_failed: '节点没通过',
 } as const;
 
+export function nextPhase(run: Run) {
+  if (run.phase === 'step') return run.stepQueue ? { before_triage: '接入检查', after_triage: '方案检查', after_work: '编码后检查', after_verify: '验收检查', after_deliver: '交付后检查' }[run.stepQueue.at] : '流程检查';
+  return run.phase === 'done' ? '收尾' : phaseLabel[run.phase];
+}
+
 export function runState(run: Run) {
-  if (run.status === 'queued') return run.phase === 'analyze' ? '等待分析' : run.phase === 'triage' && !run.decision ? '排队中' : `等待${phaseLabel[run.phase]}`;
+  if (run.status === 'queued') return `排队 · ${nextPhase(run)}`;
   if (run.status === 'running') {
     if (run.phase === 'work') return `编码中 · 第 ${run.round || 1} 轮`;
-    if (run.phase === 'step') return '节点运行中';
+    if (run.phase === 'step') return `${nextPhase(run)}中`;
     return `${phaseLabel[run.phase]}中`;
   }
   if (run.status === 'waiting') return waitingLabel[run.waiting?.kind ?? 'approval'];
@@ -49,6 +54,7 @@ export function runState(run: Run) {
 export function sourceLabel(item: InboxEntry['item']) {
   if (item.kind === 'onboarding') return '项目分析';
   if (item.kind === 'consolidate') return '记忆整理';
+  if (item.kind === 'acceptance') return '项目验收';
   if (item.source === 'manual') return '消息';
   return item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`;
 }

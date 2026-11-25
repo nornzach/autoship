@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, Sparkles, X } from 'lucide-react';
+import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, PackageCheck, Sparkles, X } from 'lucide-react';
 import type { AgentStatus, InboxEntry, Project } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { ago, decisionLabel, errorBrief, runState } from '../format.js';
@@ -31,6 +31,7 @@ function Setup() {
 function Source({ item }: { item: InboxEntry['item'] }) {
   if (item.kind === 'onboarding') return <><Sparkles size={12} />项目分析</>;
   if (item.kind === 'consolidate') return <><Sparkles size={12} />记忆整理</>;
+  if (item.kind === 'acceptance') return <><PackageCheck size={12} />项目验收</>;
   if (item.source === 'manual') return <><MessageSquare size={12} />消息</>;
   return <><GithubMark size={12} />{item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}</>;
 }
@@ -39,7 +40,7 @@ export function EntryRow({ entry, showProject = true }: { entry: InboxEntry; sho
   const { run, item, pending } = entry;
   const queryClient = useQueryClient(), navigate = useNavigate();
   const decide = useMutation({
-    mutationFn: (verdict: 'approve' | 'reject') => api(`/actions/${pending!.id}/${verdict}`, { body: {} }),
+    mutationFn: (verdict: 'approve' | 'reject') => api(`/actions/${pending!.id}/${verdict}`, { body: { version: pending!.payload.version } }),
     onSuccess: (_, verdict) => { toast(verdict === 'approve' ? '已批准，继续处理' : '已拒绝'); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
   });
   const finished = run.status === 'done' || run.status === 'cancelled';

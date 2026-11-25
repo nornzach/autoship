@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { MonitorContainer, Project } from '../../../packages/contracts/src/index.js';
+import { aborted } from 'node:util';
+import { workbenchImage, type MonitorContainer, type Project } from '../../../packages/contracts/src/index.js';
 import { adapters } from './agents.js';
 import { config } from './config.js';
 import { output, run } from './process.js';
 
-export const workbenchImage = 'autoship/workbench:latest';
 const contextDir = path.resolve('images/workbench');
 
 export async function dockerAvailable() {
@@ -44,10 +44,18 @@ export async function imageExists(image: string) {
   return Boolean(await imageId(image));
 }
 
+export async function resolveImage(image: string, signal: AbortSignal) {
+  const local = await imageId(image);
+  if (local) return local;
+  if (image === workbenchImage) throw new Error(`镜像 ${image} 不存在，请到「设置 → Agents」构建工作镜像`);
+  await output('docker', ['pull', image], { signal });
+  return output('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { signal });
+}
+
 export async function buildWorkbench(log: (text: string) => void) {
   const result = await run('docker', ['build', '-t', workbenchImage,
     '--build-arg', `PI_VERSION=${adapters.pi.version}`, '--build-arg', `CLAUDE_CODE_VERSION=${adapters['claude-code'].version}`, contextDir],
-  { timeoutMs: 60 * 60_000, onLine: line => log(`${line}\n`) });
+  { onLine: line => log(`${line}\n`) });
   if (result.code !== 0) throw new Error('镜像构建失败，详见日志');
 }
 
@@ -55,29 +63,39 @@ export const instanceLabel = `autoship.instance=${config.instance}`;
 export const cacheVolume = (project: Pick<Project, 'id'>) => `autoship-cache-${config.instance}-${project.id.slice(0, 8)}`;
 
 export function environmentDockerfile(base: string) {
-  return `FROM ${base}\nCOPY setup.sh /tmp/autoship-setup.sh\nRUN bash -ex /tmp/autoship-setup.sh && rm /tmp/autoship-setup.sh\n`;
+  return `FROM ${base}\nCOPY setup.sh /tmp/autoship-setup.sh\nRUN shell=$(command -v bash || command -v sh) && "$shell" -ex /tmp/autoship-setup.sh && rm /tmp/autoship-setup.sh\n`;
 }
 
-export const builds = new Map<string, { projectName: string; startedAt: string; done: Promise<void> }>();
+export const builds = new Map<string, { projectName: string; startedAt: string; signal: AbortSignal; done: Promise<void> }>();
 
-export async function projectImage(project: Project, hooks: { start: (image: string) => void; line: (text: string) => void }, extraSetup = ''): Promise<{ image: string; built: boolean }> {
+export async function projectImage(project: Project, hooks: { start: (image: string) => void; line: (text: string) => void }, signal: AbortSignal, extraSetup = ''): Promise<{ image: string; built: boolean }> {
+  signal.throwIfAborted();
   const base = project.settings.image;
   const setup = [project.settings.environment.trim(), extraSetup.trim()].filter(Boolean).join('\n\n');
   if (!setup) return { image: base, built: false };
-  const baseId = await imageId(base);
-  if (!baseId) throw new Error(`镜像 ${base} 不存在：到「设置 → Agents」构建工作镜像，或在项目设置里换一个镜像`);
+  const baseId = await resolveImage(base, signal);
   const hash = createHash('sha256').update(`${baseId}\n${setup}`).digest('hex').slice(0, 12);
   const image = `autoship/env-${project.id.slice(0, 8)}:${hash}`;
   if (await imageExists(image)) return { image, built: false };
   const running = builds.get(image);
-  if (running) { await running.done; return { image, built: false }; }
+  if (running) {
+    try { await Promise.race([running.done, aborted(signal, running)]); }
+    catch (error) {
+      signal.throwIfAborted();
+      if (running.signal.aborted) return projectImage(project, hooks, signal, extraSetup);
+      throw error;
+    }
+    signal.throwIfAborted();
+    return { image, built: false };
+  }
   hooks.start(image);
   const done = (async () => {
     const dir = path.join(config.home, 'environments', project.id, hash);
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, 'Dockerfile'), environmentDockerfile(base));
     await writeFile(path.join(dir, 'setup.sh'), `${setup}\n`);
-    const result = await run('docker', ['build', '-t', image, '--label', instanceLabel, dir], { timeoutMs: 60 * 60_000, onLine: hooks.line });
+    const result = await run('docker', ['build', '-t', image, '--label', instanceLabel, dir], { signal, onLine: hooks.line });
+    signal.throwIfAborted();
     if (result.code !== 0) throw new Error(`项目环境构建失败：${result.stderr.trim().split('\n').slice(-3).join(' ') || `退出码 ${result.code}`}`);
     if (!extraSetup.trim()) {
       const old = await output('docker', ['images', `autoship/env-${project.id.slice(0, 8)}`, '--format', '{{.Repository}}:{{.Tag}}'], { timeoutMs: 15_000 }).catch(() => '');
@@ -85,7 +103,7 @@ export async function projectImage(project: Project, hooks: { start: (image: str
       if (stale.length) await run('docker', ['rmi', ...stale], { timeoutMs: 60_000 }).catch(() => undefined);
     }
   })();
-  builds.set(image, { projectName: project.name, startedAt: new Date().toISOString(), done });
+  builds.set(image, { projectName: project.name, startedAt: new Date().toISOString(), signal, done });
   try { await done; } finally { builds.delete(image); }
   return { image, built: true };
 }
@@ -99,22 +117,28 @@ export async function cleanupProjectDocker(projectId: string) {
   await run('docker', ['volume', 'rm', '-f', cacheVolume({ id: projectId })], { timeoutMs: 30_000 }).catch(() => undefined);
 }
 
-export async function containerArgs(input: { name: string; image: string; runId: string; role: string; cache: string | null;
-  mounts: [string, string][]; env: string[]; command: string[] }) {
+export interface TestNetwork { network: string; memoryBytes: number; images: Record<string, string> }
+export type ContainerMount = [source: string, target: string, readOnly?: boolean];
+
+export async function containerArgs(input: { name: string; image: string; runId: string; role: string; cache: string | null; stack?: TestNetwork; dialogue?: boolean;
+  mounts: ContainerMount[]; env: string[]; command: [string, ...string[]] }) {
   const limits = await containerLimits();
-  return ['run', '--rm', '--name', input.name, '--label', instanceLabel, '--label', `autoship.run=${input.runId}`, '--label', `autoship.role=${input.role}`,
-    '--add-host', 'host.docker.internal:host-gateway', '--pids-limit', '4096',
-    ...(limits ? ['--cpus', String(limits.cpus), '--memory', String(limits.memoryBytes)] : []),
+  const networks = [input.stack?.network, config.dockerNetwork].filter((name): name is string => Boolean(name));
+  const stdin = input.dialogue ? ['-i', ...(process.platform === 'win32' ? [] : ['--user', `${os.userInfo().uid}:${os.userInfo().gid}`])] : [];
+  return ['run', '--rm', ...stdin, '--name', input.name, '--label', instanceLabel, '--label', `autoship.run=${input.runId}`, '--label', `autoship.role=${input.role}`,
+    ...(!config.dockerNetwork ? ['--add-host', 'host.docker.internal:host-gateway'] : []), '--security-opt', 'no-new-privileges', '--cap-drop', 'NET_RAW', '--pids-limit', '4096',
+    ...(limits ? ['--cpus', String(limits.cpus), '--memory', String(input.stack?.memoryBytes ?? limits.memoryBytes)] : []),
+    ...networks.flatMap(name => ['--network', name]),
     ...(input.cache ? ['-v', `${input.cache}:/cache`] : []),
-    ...input.mounts.flatMap(([source, target]) => ['-v', `${source}:${target}`]), ...input.env.flatMap(key => ['-e', key]),
-    '-w', '/workspace', input.image, ...input.command];
+    ...input.mounts.flatMap(([source, target, readOnly]) => ['-v', `${source}:${target}${readOnly ? ':ro' : ''}`]), ...input.env.flatMap(key => ['-e', key]),
+    '-w', '/workspace', '--entrypoint', input.command[0], input.image, ...input.command.slice(1)];
 }
 
 export async function restoreOwnership(image: string, paths: string[]) {
   if (process.platform === 'darwin' || !paths.length) return;
   const { uid, gid } = os.userInfo();
-  await run('docker', ['run', '--rm', ...paths.flatMap((source, index) => ['-v', `${source}:/own/${index}`]), image,
-    'chown', '-R', `${uid}:${gid}`, ...paths.map((_, index) => `/own/${index}`)], { timeoutMs: 120_000 }).catch(() => undefined);
+  await run('docker', ['run', '--rm', '--network', 'none', '--user', '0:0', ...paths.flatMap((source, index) => ['-v', `${source}:/own/${index}`]),
+    '--entrypoint', 'chown', image, '-R', `${uid}:${gid}`, ...paths.map((_, index) => `/own/${index}`)], { timeoutMs: 120_000 }).catch(() => undefined);
 }
 
 export async function removeContainer(name: string) {
@@ -124,15 +148,17 @@ export async function removeContainer(name: string) {
 export async function removeStaleContainers() {
   const result = await run('docker', ['ps', '-aq', '--filter', `label=${instanceLabel}`], { timeoutMs: 15_000 }).catch(() => null);
   const ids = result?.stdout.split('\n').map(id => id.trim()).filter(Boolean) ?? [];
-  if (ids.length) await run('docker', ['rm', '-f', ...ids], { timeoutMs: 60_000 });
+  if (ids.length) await output('docker', ['rm', '-fv', ...ids], { timeoutMs: 60_000 });
+  const networks = await output('docker', ['network', 'ls', '-q', '--filter', `label=${instanceLabel}`]);
+  if (networks) await output('docker', ['network', 'rm', ...networks.split('\n')]);
 }
 
 const bytes = (text: string) => {
   const match = text.trim().match(/^([\d.]+)\s*([KMGT]?i?B)$/i);
-  if (!match) return 0;
-  const unit = match[2]!.toUpperCase().replace('I', '');
-  const power = { B: 0, KB: 1, MB: 2, GB: 3, TB: 4 }[unit] ?? 0;
-  return Math.round(Number(match[1]) * 1024 ** power);
+  if (!match) return null;
+  const unit = match[2]!.toUpperCase();
+  const power = 'BKMGT'.indexOf(unit[0]!);
+  return Math.round(Number(match[1]) * (unit.includes('I') ? 1024 : 1000) ** power);
 };
 
 export async function runningContainers(): Promise<(MonitorContainer & { runId: string })[]> {
@@ -143,9 +169,10 @@ export async function runningContainers(): Promise<(MonitorContainer & { runId: 
   const byName = new Map(stats.split('\n').filter(Boolean).map(line => {
     const [name, cpu, memory] = line.split('\t');
     const [used, limit] = (memory ?? '').split('/');
-    return [name!, { cpu: Number.parseFloat(cpu ?? '0') || 0, memoryBytes: bytes(used ?? ''), memoryLimitBytes: bytes(limit ?? '') }];
+    const percent = Number.parseFloat(cpu ?? '');
+    return [name!.trim(), { cpu: Number.isFinite(percent) ? percent : null, memoryBytes: bytes(used ?? ''), memoryLimitBytes: bytes(limit ?? '') }];
   }));
-  return containers.map(container => ({ ...container, ...(byName.get(container.name) ?? { cpu: 0, memoryBytes: 0, memoryLimitBytes: 0 }) }));
+  return containers.map(container => ({ ...container, ...(byName.get(container.name) ?? { cpu: null, memoryBytes: null, memoryLimitBytes: null }) }));
 }
 
 export async function autoshipImages() {

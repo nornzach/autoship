@@ -9,22 +9,25 @@ import { pointLabel } from '../format.js';
 import { ModelPicker, SaveBar, Textarea, toast } from '../ui.js';
 
 const templates: { name: string; at: StepPoint; instruction: string }[] = [
-  { name: '方案评审', at: 'after_triage', instruction: '评审这次判断：值不值得做、风险评估是否准确、计划是否可行、验证命令能不能真正证明改动正确、回复草稿是否准确得体。' },
-  { name: '代码审核', at: 'after_verify', instruction: '像这个项目最严格的维护者一样审查这次改动：正确性、边界情况、错误处理、是否符合项目规则和现有风格、有没有和需求无关的改动。只把确实需要修改的问题列为 issues，个人风格偏好不算。' },
-  { name: '需求复核', at: 'after_verify', instruction: '对照条目原文和讨论，逐条确认这次改动完整满足了需求：没有遗漏、没有偏题、没有多做。该有测试却没有，也算问题。' },
+  { name: '方案评审', at: 'after_triage', instruction: '检查方案是否回应原始需求，拟执行的验证能否发现结果不符合要求。复审时优先核对上次指出的缺口。' },
+  { name: '代码审核', at: 'after_verify', instruction: '检查这次改动引入的具体回归或违反项目规则的行为。写出受影响的行为和证据，将可选改进写入摘要。' },
+  { name: '需求复核', at: 'after_verify', instruction: '按条目要求的可观察结果验收，结合独立验证记录指出仍未满足的要求。' },
   { name: '数据检查', at: 'after_verify', instruction: '检查改动涉及的数据、配置、迁移、示例和文档是否一致且有效。需要时运行脚本或命令核对真实输出，不要只读代码。' },
-  { name: '交付后检查', at: 'after_deliver', instruction: '检查交付结果：用 gh 查看 PR 的内容和 CI 状态，确认回复准确、链接有效，没有遗漏该关闭或该标记的条目。' },
+  { name: '交付后检查', at: 'after_deliver', instruction: '根据交付动作的真实结果检查回复、链接、标签和关闭状态。遵守已跳过或拒绝的动作，不要求沙箱持有 GitHub 凭据。' },
 ];
 
 const failure: Record<StepPoint, string> = {
-  after_triage: '没通过：停下来给你看，什么都不做',
+  before_triage: '判断前收集上下文，结论随条目交给判断 agent',
+  after_triage: '没通过：按评审意见修订方案，再次评审',
   after_verify: '没通过：把问题交回编码 agent 再改一轮',
-  after_deliver: '没通过：提醒你，已经交付的不撤回',
+  after_work: '没通过：按意见修改；通过后仍会执行独立验收',
+  after_deliver: '遗漏的标签或回复按自治策略补正，需要决策时提醒你',
 };
 
 const phases: { label: string; hint: string; icon: LucideIcon; slot?: StepPoint }[] = [
+  { label: '接入', hint: '接收条目和反馈', icon: Flag, slot: 'before_triage' },
   { label: '判断', hint: '读条目和代码，决定做不做、怎么做、怎么验证', icon: Signpost, slot: 'after_triage' },
-  { label: '编码', hint: '在工作区里实现，自己装依赖、跑测试', icon: Code },
+  { label: '编码', hint: '在工作区里实现，自己装依赖、跑测试', icon: Code, slot: 'after_work' },
   { label: '验证', hint: '在干净环境里跑 agent 选的命令，没通过就交回编码', icon: ShieldCheck, slot: 'after_verify' },
   { label: '交付', hint: '按自治策略推分支、开 PR、回复、合并、发布', icon: Send, slot: 'after_deliver' },
   { label: '完成', hint: '生成总结、推送通知、导出记录', icon: Flag },
@@ -48,7 +51,7 @@ function StepCard({ step, agents, onChange, onRemove, onMove }: {
         <option value="">用判断的 agent 和模型</option>
         {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
       </select>
-      {step.at === 'after_verify' ? <label className="check small"><input type="checkbox" checked={step.edit} onChange={event => set({ edit: event.target.checked })} />允许直接改代码（改了会重新验证）</label> : <span />}
+      {['after_work', 'after_verify'].includes(step.at) ? <label className="check small"><input type="checkbox" checked={step.edit} onChange={event => set({ edit: event.target.checked })} />允许直接改代码（改动必须经过独立验证）</label> : <span />}
     </div>
     {step.agent && <ModelPicker value={step.model} onChange={model => set({ model })} allowNative protocols={agents.find(agent => agent.id === step.agent)?.protocols} />}
     <p className="faint small">{failure[step.at]}</p>
@@ -90,7 +93,7 @@ export function FlowTab({ project }: { project: Project }) {
     setFlow([...flow.filter(step => step.at !== at), ...same]);
   };
   return <div>
-    <p className="muted" style={{ marginBottom: 22, maxWidth: 640 }}>主流程固定五步。在判断之后、验证通过之后、交付之后可以插入自己的 agent 节点：写明要求，它读同样的上下文，给出通过或不通过。</p>
+    <p className="muted" style={{ marginBottom: 22, maxWidth: 640 }}>在各阶段之间按需插入、排序或停用 agent，节点可使用独立模型。保存后，进行中的运行从下一个节点读取新配置；已执行的动作不会重做。未配置节点时流程直接继续。</p>
     <div className="flow">
       {phases.map(phase => <div key={phase.label}>
         <div className="flow-phase"><span className="node"><phase.icon size={14} /></span><div className="text"><strong>{phase.label}</strong><span className="faint small">{phase.hint}</span></div></div>

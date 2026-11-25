@@ -131,12 +131,12 @@ export function Segmented<T extends string>({ value, options, onChange }: { valu
     className={`${value === option.value ? 'on' : ''} ${option.tone ?? ''}`} onClick={() => onChange(option.value)}>{option.label}</button>)}</div>;
 }
 
-export function SaveBar({ dirty, saving, error, onSave, onReset }: { dirty: boolean; saving: boolean; error?: unknown; onSave: () => void; onReset: () => void }) {
+export function SaveBar({ dirty, saving, disabled, error, onSave, onReset }: { dirty: boolean; saving: boolean; disabled?: boolean; error?: unknown; onSave: () => void; onReset: () => void }) {
   if (!dirty && !error) return null;
   return <div className="save-bar">
     <span className="grow">{error ? <span className="error">{error instanceof Error ? error.message : String(error)}</span> : '有未保存的修改'}</span>
     <button className="ghost small" disabled={saving} onClick={onReset}>放弃</button>
-    <button className="primary small" disabled={saving} onClick={onSave}>{saving ? '保存中…' : '保存'}</button>
+    <button className="primary small" disabled={saving || disabled} onClick={onSave}>{saving ? '保存中…' : '保存'}</button>
   </div>;
 }
 

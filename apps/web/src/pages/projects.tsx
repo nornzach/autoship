@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, CircleAlert, Folder, FolderGit2, GitBranch, Plus } from 'lucide-react';
 import type { AgentId, AgentStatus, Execution, ModelChoice, Project, ProjectDraft } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { Empty, GithubMark, ModelPicker, Segmented, Setting, SettingsGroup, Textarea, toast } from '../ui.js';
+import { EnvironmentFields, parseWorkspace } from '../workspace-field.js';
 
 export function Projects() {
   const projects = useQuery({ queryKey: ['projects'], queryFn: () => api<Project[]>('/projects') }).data ?? [];
@@ -26,16 +27,22 @@ export function NewProject() {
   const [execution, setExecution] = useState<Execution>('docker');
   const [agent, setAgent] = useState<AgentId>('pi');
   const [model, setModel] = useState<ModelChoice>({ providerId: null, model: '' });
+  const [workspace, setWorkspace] = useState('');
+  const [verification, setVerification] = useState(emptyVerification);
+  const drafting = useIsMutating({ mutationKey: ['environment-draft'] }) > 0;
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api<AgentStatus[]>('/agents') }).data ?? [];
   const navigate = useNavigate(), queryClient = useQueryClient();
   const detect = useMutation({
     mutationFn: () => api<ProjectDraft>('/projects/detect', { body: source === 'github' ? { repo: input } : { localPath: input } }),
-    onSuccess: setDraft,
+    onSuccess: next => { if (!draft || next.repo !== draft.repo || next.localPath !== draft.localPath) { setWorkspace(''); setVerification(emptyVerification); } setDraft(next); },
   });
   const create = useMutation({
-    mutationFn: () => api<Project>('/projects', { body: { ...draft, settings: {
-      execution, coding: { default: agent, agents: { [agent]: { enabled: true, model } } }, triage: { agent, model },
-    } } }),
+    mutationFn: async () => {
+      return api<Project>('/projects', { body: { ...draft, settings: {
+        ...verification, execution, workspace: parseWorkspace(workspace),
+        coding: { default: agent, agents: { [agent]: { enabled: true, model } } }, triage: { agent, model },
+      } } });
+    },
     onSuccess: project => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已创建，正在后台自动深度分析仓库历史…'); navigate(`/projects/${project.id}`); },
   });
   const status = agents.find(entry => entry.id === agent);
@@ -43,18 +50,20 @@ export function NewProject() {
   return <div className="page narrow">
     <header className="page-head"><div className="title"><h1>添加项目</h1><div className="sub">告诉它代码在哪里。怎么验证、怎么改，由 agent 自己判断。</div></div></header>
     <div className="stack">
-      <Segmented value={source} onChange={next => { setSource(next); setDraft(null); }} options={[{ value: 'github', label: 'GitHub 仓库' }, { value: 'local', label: '本地目录' }]} />
-      <div className="row">
-        <input className="code" autoFocus placeholder={source === 'github' ? 'owner/repo' : '/Users/you/code/project'} value={input}
-          onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && input.trim() && !detect.isPending) detect.mutate(); }} />
-        <button className="primary" disabled={!input.trim() || detect.isPending} onClick={() => detect.mutate()}>{detect.isPending ? '识别中…' : <>识别<ArrowRight size={14} /></>}</button>
-      </div>
+      <fieldset className="source-picker stack" disabled={detect.isPending}>
+        <Segmented value={source} onChange={next => { setSource(next); setDraft(null); }} options={[{ value: 'github', label: 'GitHub 仓库' }, { value: 'local', label: '本地目录' }]} />
+        <div className="row">
+          <input className="code" autoFocus placeholder={source === 'github' ? 'owner/repo' : '/Users/you/code/project'} value={input}
+            onChange={event => { setInput(event.target.value); setDraft(null); }} onKeyDown={event => { if (event.key === 'Enter' && input.trim() && !detect.isPending) detect.mutate(); }} />
+          <button className="primary" disabled={!input.trim() || detect.isPending} onClick={() => detect.mutate()}>{detect.isPending ? '识别中…' : <>识别<ArrowRight size={14} /></>}</button>
+        </div>
+      </fieldset>
       {detect.error && <div className="notice bad"><CircleAlert size={15} />{errorText(detect.error)}</div>}
     </div>
     {draft && <div className="settings" style={{ marginTop: 30, animation: 'enter .24s var(--ease) both' }}>
       <SettingsGroup title="项目">
         <Setting label="名称"><input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></Setting>
-        <Setting label="基础分支"><input className="code" value={draft.baseBranch} onChange={event => setDraft({ ...draft, baseBranch: event.target.value })} /></Setting>
+        <Setting label="基础分支"><input className="code" required placeholder="填写要跟踪的本地分支" value={draft.baseBranch} onChange={event => setDraft({ ...draft, baseBranch: event.target.value })} /></Setting>
         <Setting label="交付到" description={draft.repo ? '推分支、开 PR、评论 issue。' : '把分支推回这个目录。'}>
           <input className="code" readOnly value={draft.repo ? `github.com/${draft.repo}` : draft.localPath ?? ''} /></Setting>
         <Setting label="项目说明" description="背景、目标、约束。已读入仓库里的 AGENTS.md / CLAUDE.md / README，可以改。">
@@ -69,11 +78,16 @@ export function NewProject() {
             <Link className="link" to="/settings/agents"> 去准备</Link>，不准备也能先建项目。</span></div>}
         </Setting>
       </SettingsGroup>
+      <SettingsGroup title="工作区与验收">
+        <EnvironmentFields context={{ project: draft, agent, model, execution }} value={workspace} onWorkspace={setWorkspace} settings={verification} onSettings={patch => setVerification(current => ({ ...current, ...patch }))} />
+      </SettingsGroup>
       <div className="row" style={{ marginTop: -14 }}>
-        <button className="primary" disabled={create.isPending || !draft.name.trim()} onClick={() => create.mutate()}>{create.isPending ? '创建中…' : '创建项目'}</button>
+        <button className="primary" disabled={create.isPending || drafting || !draft.name.trim() || !draft.baseBranch.trim()} onClick={() => create.mutate()}>{create.isPending ? '创建中…' : '创建项目'}</button>
         <span className="faint small">创建后自动启动两轮 agent 历史分析与交叉审查，自动生成项目说明、规则与记忆。</span>
       </div>
       {create.error && <p className="error-text" style={{ marginTop: 10 }}>{errorText(create.error)}</p>}
     </div>}
   </div>;
 }
+
+const emptyVerification = { verifyExecution: 'docker' as Execution, image: '', environment: '', verifyScript: '' };

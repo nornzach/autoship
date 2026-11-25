@@ -26,23 +26,26 @@ export async function monitor(): Promise<Monitor> {
   const running = live.filter(entry => entry.run.status === 'running');
   const busy = new Set(running.filter(entry => coding.includes(entry.run.phase)).map(entry => entry.run.projectId));
   const active: MonitorActive[] = running.map(entry => ({
-    run: entry.run, title: entry.title,
+    run: entry.run, title: entry.title, phaseStartedAt: entry.phaseStartedAt,
     session: entry.session && { role: entry.session.role, label: entry.label, agent: entry.session.agent, model: entry.session.model, startedAt: entry.session.startedAt },
     activity: entry.activity && { text: describe(entry.activity.type, entry.activity.data), at: entry.activity.at },
     heartbeatAt: entry.leaseUntil ? new Date(new Date(entry.leaseUntil).getTime() - 90_000).toISOString() : null,
     containers: containers.filter(container => container.runId === entry.run.id).map(({ runId: _, ...container }) => container),
   }));
   const paused = new Set(projects.filter(project => project.paused).map(project => project.id));
+  const initializing = new Set(live.filter(entry => entry.kind === 'onboarding').map(entry => entry.run.projectId));
   const queued: MonitorQueued[] = live.filter(entry => entry.run.status === 'queued').map(entry => ({
     run: entry.run, title: entry.title,
-    reason: paused.has(entry.run.projectId) ? 'project_paused' : running.length >= capacity ? 'capacity' : coding.includes(entry.run.phase) && busy.has(entry.run.projectId) ? 'project_busy' : 'next',
+    reason: entry.kind !== 'acceptance' && paused.has(entry.run.projectId) ? 'project_paused' : entry.run.phase === 'deliver' && entry.leaseUntil && Date.parse(entry.leaseUntil) > Date.now() ? 'ci'
+      : entry.kind !== 'onboarding' && entry.kind !== 'acceptance' && initializing.has(entry.run.projectId) ? 'onboarding' : coding.includes(entry.run.phase) && busy.has(entry.run.projectId) ? 'project_busy'
+      : running.length >= capacity ? 'capacity' : 'next',
   }));
   return {
     worker: { id: config.workerId, capacity, active: running.length, startedAt: workerStatus.startedAt, pollSeconds },
     docker: { available: Boolean(host), version: host?.version ?? null, cpus: host?.cpus ?? null, memoryBytes: host?.memoryBytes ?? null, limits },
     sources: projects.filter(project => project.repo).map(project => {
       const status = workerStatus.sources.get(project.id);
-      return { projectId: project.id, projectName: project.name, at: status?.at ?? null, created: status?.created ?? 0, error: project.paused ? '项目已暂停' : status?.error ?? null };
+      return { projectId: project.id, projectName: project.name, at: status?.at ?? null, checked: status?.checked ?? 0, updated: status?.updated ?? 0, created: status?.created ?? 0, error: project.paused ? '项目已暂停' : status?.error ?? null };
     }),
     active, queued, waiting,
     builds: [...builds.entries()].map(([image, build]) => ({ image, projectName: build.projectName, startedAt: build.startedAt })),

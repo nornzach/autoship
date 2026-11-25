@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CircleAlert, Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Sparkles, Trash } from 'lucide-react';
-import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Phase, Policy, Project, ProjectSettings, RunStatus } from '../../../../packages/contracts/src/index.js';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { CircleAlert, FlaskConical, Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Sparkles, Trash } from 'lucide-react';
+import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Phase, Policy, Project, ProjectSettings, RunStatus, SyncResult } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { actionLabel, ago, errorBrief, phaseLabel } from '../format.js';
 import { Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, Textarea, toast } from '../ui.js';
 import { FlowTab } from './flow.js';
 import { EntryGroups } from './inbox.js';
 import { NotifyTab } from './notify.js';
+import { EnvironmentFields, parseWorkspace } from '../workspace-field.js';
 
 const tabs = [
   { id: '', label: '运行' }, { id: 'brief', label: '说明与规则' }, { id: 'memory', label: '记忆' }, { id: 'flow', label: '流程' },
@@ -64,7 +65,7 @@ function Brief({ project, onboarding, onAnalyze, analyzing }: { project: Project
 
 const kinds: { kind: ActionKind; hint: string }[] = [
   { kind: 'reply', hint: '在 issue / PR 下回复' }, { kind: 'label', hint: '打标签、标记重复' }, { kind: 'code', hint: '判断要做之后开始写代码' },
-  { kind: 'pr', hint: '验证通过后推分支、开 PR' }, { kind: 'close', hint: '关闭 issue' }, { kind: 'merge', hint: 'CI 通过后合并 PR' }, { kind: 'release', hint: '合并后打 tag 发布' },
+  { kind: 'pr', hint: '验证通过后推分支、开 PR' }, { kind: 'close', hint: '关闭 issue' }, { kind: 'merge', hint: 'CI 通过后合并 PR' }, { kind: 'release', hint: '按 Agent 提议发布' },
 ];
 
 function PolicyTab({ project }: { project: Project }) {
@@ -72,14 +73,16 @@ function PolicyTab({ project }: { project: Project }) {
   const save = useSave(project);
   const set = (kind: ActionKind, level: Autonomy) => setPolicy({ ...policy, levels: { ...policy.levels, [kind]: level } });
   return <div className="settings">
-    <SettingsGroup title="对外动作" description="每一类动作自动做、先问你，还是不做。判断为高风险时，「自动」会降为「问我」。">
+    <SettingsGroup title="对外动作" description="每一类动作自动做、先问你，还是不做；新版本不继承旧版本的批准。">
       {kinds.map(({ kind, hint }) => <Setting key={kind} label={actionLabel[kind]} description={hint}>
         <div><Segmented<Autonomy> value={policy.levels[kind]} onChange={level => set(kind, level)}
           options={[{ value: 'auto', label: '自动' }, { value: 'ask', label: '问我', tone: 'signal' }, { value: 'off', label: '不做', tone: 'muted' }]} /></div>
       </Setting>)}
+      <Setting label="高风险时先问我" description="开启时，高风险的编码和交付动作从「自动」改为「问我」。关闭后遵循各动作策略，不影响独立验收。">
+        <label className="check"><input type="checkbox" checked={policy.askOnHighRisk} onChange={event => setPolicy({ ...policy, askOnHighRisk: event.target.checked })} />开启</label></Setting>
     </SettingsGroup>
     <SettingsGroup title="外部用户">
-      <Setting label="编码前先问我" description="外部用户提的条目，开始写代码前等你确认。仓库所有者和协作者照常。">
+      <Setting label="外部贡献的编码、合并或直接发版先问我" description="仅信任所有者和协作者的新评论来唤醒任务。外部代码始终在 Docker 内执行。">
         <label className="check"><input type="checkbox" checked={policy.codeTrustedOnly} onChange={event => setPolicy({ ...policy, codeTrustedOnly: event.target.checked })} />开启</label></Setting>
       <Setting label="回复前先给我看" description="给外部用户的回复，发出去之前等你确认。">
         <label className="check"><input type="checkbox" checked={policy.askBeforeReplyingStrangers} onChange={event => setPolicy({ ...policy, askBeforeReplyingStrangers: event.target.checked })} />开启</label></Setting>
@@ -122,7 +125,7 @@ function MemoryTab({ project }: { project: Project }) {
   return <div className="settings">
     <SettingsGroup title="前置记忆" description="你写的准确事实，每份指令都放在最前面。适合写进沙盒后必须知道的：依赖和版本、测试要启动的服务、环境变量、不能跑的命令。">
       <div className="settings-pad stack">
-        <Textarea rows={3} placeholder={'比如：测试需要 MySQL 8，先运行 docker run -d -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
+        <Textarea rows={3} placeholder={'比如：集成测试通过 mysql:3306 连接临时数据库\n只能用 pnpm，不要生成 package-lock.json'} value={draft}
           onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && draft.trim() && !add.isPending) add.mutate(); }} />
         <div className="row"><button className="primary" disabled={!draft.trim() || add.isPending} onClick={() => add.mutate()}>添加</button><span className="faint small"><kbd>⌘</kbd> <kbd>↵</kbd></span>
           {add.error && <span className="error-text">{errorText(add.error)}</span>}</div>
@@ -141,10 +144,18 @@ function MemoryTab({ project }: { project: Project }) {
   </div>;
 }
 
+const repositoryForm = (project: Project) => ({ name: project.name, source: project.repo ? 'github' as const : 'local' as const,
+  repo: project.repo ?? '', localPath: project.localPath ?? '', baseBranch: project.baseBranch });
+
 function SettingsTab({ project }: { project: Project }) {
-  const initial = { name: project.name, repo: project.repo ?? '', localPath: project.localPath ?? '', baseBranch: project.baseBranch };
+  const initial = repositoryForm(project);
+  const drafting = useIsMutating({ mutationKey: ['environment-draft'] }) > 0;
   const [form, setForm] = useState(initial);
+  const github = form.source === 'github';
+  const source = { repo: github ? form.repo.trim() || null : null, localPath: github ? null : form.localPath.trim() || null };
   const [settings, setSettings] = useState<ProjectSettings>(project.settings);
+  const [workspaceDraft, setWorkspaceDraft] = useState<string | null>(null);
+  const workspaceText = workspaceDraft ?? (project.settings.workspace ? JSON.stringify(project.settings.workspace, null, 2) : '');
   const [touched, setTouched] = useState<Set<keyof ProjectSettings>>(() => new Set());
   const touchedRef = useRef(touched);
   touchedRef.current = touched;
@@ -161,6 +172,8 @@ function SettingsTab({ project }: { project: Project }) {
   const save = useSave(project);
   const navigate = useNavigate(), queryClient = useQueryClient();
   const remove = useMutation({ mutationFn: () => api(`/projects/${project.id}`, { method: 'DELETE' }), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已删除'); navigate('/'); } });
+  const tryVerify = useMutation({ mutationFn: () => api<{ runId: string }>(`/projects/${project.id}/verify`, { body: {} }),
+    onSuccess: ({ runId }) => navigate(`/runs/${runId}`) });
   const patch = (next: Partial<ProjectSettings>) => {
     setSettings(current => ({ ...current, ...next }));
     setTouched(current => new Set([...current, ...(Object.keys(next) as (keyof ProjectSettings)[])]));
@@ -176,17 +189,18 @@ function SettingsTab({ project }: { project: Project }) {
     }
     return diff;
   };
+  const dirty = workspaceDraft !== null || !same(form, initial) || Object.keys(changedSettings()).length > 0;
   const where = [{ value: 'docker' as const, label: 'Docker 容器' }, { value: 'host' as const, label: '宿主机' }];
   return <div className="settings">
     <SettingsGroup title="仓库">
       <Setting label="名称"><input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} /></Setting>
       <Setting label="基础分支"><input className="code" value={form.baseBranch} onChange={event => setForm({ ...form, baseBranch: event.target.value })} /></Setting>
-      <Setting label="GitHub 仓库" description="填了就从 GitHub 拉取，交付到 GitHub。"><input className="code" placeholder="owner/repo" value={form.repo} onChange={event => setForm({ ...form, repo: event.target.value })} /></Setting>
-      <Setting label="本地目录" description="没有 GitHub 仓库时，从这里克隆，并把分支推回这里。"><input className="code" value={form.localPath} onChange={event => setForm({ ...form, localPath: event.target.value })} /></Setting>
+      <Setting label="项目来源"><Segmented value={form.source} onChange={source => setForm({ ...form, source })} options={[{ value: 'github', label: 'GitHub 仓库' }, { value: 'local', label: '本地目录' }]} /></Setting>
+      {github ? <Setting label="GitHub 仓库" description="从这个仓库拉取条目并交付。"><input className="code" placeholder="owner/repo" value={form.repo} onChange={event => setForm({ ...form, repo: event.target.value })} /></Setting>
+        : <Setting label="本地目录" description="从这个目录克隆，并把分支推回这里。"><input className="code" value={form.localPath} onChange={event => setForm({ ...form, localPath: event.target.value })} /></Setting>}
     </SettingsGroup>
     <SettingsGroup title="Agent 与模型">
       <Setting label="Agent 在哪里跑"><div><Segmented value={settings.execution} options={where} onChange={execution => patch({ execution })} /></div></Setting>
-      <Setting label="验证在哪里跑" description="验证命令由 agent 判断，在这里的干净环境里独立运行。"><div><Segmented value={settings.verifyExecution} options={where} onChange={verifyExecution => patch({ verifyExecution })} /></div></Setting>
       <Setting label="判断用" description="读条目、看代码，决定怎么处理。流程节点默认也用它。">
         <select value={settings.triage.agent} onChange={event => patch({ triage: { ...settings.triage, agent: event.target.value as AgentId } })}>{agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select>
         <ModelPicker value={settings.triage.model} onChange={model => patch({ triage: { ...settings.triage, model } })} allowNative={native} protocols={agents.find(agent => agent.id === settings.triage.agent)?.protocols} />
@@ -199,19 +213,21 @@ function SettingsTab({ project }: { project: Project }) {
         </div>; })}
       </Setting>
     </SettingsGroup>
-    <SettingsGroup title="环境" description="这个项目的所有 issue、PR 和消息都在同一个环境里跑：基础镜像加上下面的初始化脚本，构建成项目专属镜像，依赖缓存在项目内共享。每个任务一个新容器，以 root 运行。">
-      <Setting label="基础镜像" description="默认的工作镜像带 node、go、rust、java、python 和常用构建工具。"><input className="code" value={settings.image} onChange={event => patch({ image: event.target.value })} /></Setting>
-      <Setting label="初始化脚本" description="构建项目镜像时以 root 运行的 shell 脚本，比如装系统包、数据库客户端。编码 agent 发现缺系统依赖时也会追加到这里，你可以随时改。">
-        <Textarea className="code" rows={4} placeholder={'apt-get update\napt-get install -y postgresql-client libpq-dev'} value={settings.environment} onChange={event => patch({ environment: event.target.value })} />
+    <SettingsGroup title="工作区与验收">
+      <EnvironmentFields context={{ project: { name: form.name, baseBranch: form.baseBranch, ...source, brief: project.brief, rules: project.rules }, ...settings.triage, execution: settings.execution }}
+        value={workspaceText} onWorkspace={setWorkspaceDraft} settings={settings} onSettings={patch} />
+      <Setting label="项目验收" description="仅测试基础分支，不调用模型，不交付。">
+        <div className="row wrap"><span className="small faint">{dirty ? '有未保存的修改' : !settings.verifyScript.trim() ? '未配置验收脚本' : ''}</span>
+          <button disabled={dirty || drafting || save.isPending || tryVerify.isPending || !settings.verifyScript.trim()} onClick={() => tryVerify.mutate()}><FlaskConical size={15} />{tryVerify.isPending ? '启动中…' : '试跑验收'}</button></div>
+        {tryVerify.error && <p className="error-text">{errorText(tryVerify.error)}</p>}
       </Setting>
     </SettingsGroup>
     <SettingsGroup title="交付">
       <Setting label="说明语言" description="判断理由、计划和总结用的语言。"><input value={settings.language} onChange={event => patch({ language: event.target.value })} /></Setting>
       <Setting label="合并方式"><div><Segmented value={settings.mergeMethod} onChange={mergeMethod => patch({ mergeMethod })}
         options={[{ value: 'squash', label: 'Squash' }, { value: 'merge', label: 'Merge' }, { value: 'rebase', label: 'Rebase' }]} /></div></Setting>
-      <Setting label="发布 tag 前缀"><input className="code" value={settings.tagPrefix} onChange={event => patch({ tagPrefix: event.target.value })} /></Setting>
     </SettingsGroup>
-    {form.repo && <SettingsGroup title="拉取">
+    {source.repo && <SettingsGroup title="拉取">
       <Setting label="拉取哪些"><div className="row wrap" style={{ gap: 18 }}>
         <label className="check"><input type="checkbox" checked={settings.watch.issues} onChange={event => patch({ watch: { ...settings.watch, issues: event.target.checked } })} />Issues</label>
         <label className="check"><input type="checkbox" checked={settings.watch.pulls} onChange={event => patch({ watch: { ...settings.watch, pulls: event.target.checked } })} />Pull requests</label>
@@ -225,17 +241,22 @@ function SettingsTab({ project }: { project: Project }) {
         <div><button className="danger" disabled={remove.isPending} onClick={() => { if (confirm(`删除项目「${project.name}」和它的全部运行记录？`)) remove.mutate(); }}><Trash size={14} />删除项目</button></div>
       </Setting>
     </SettingsGroup>
-    <SaveBar dirty={!same(form, initial) || Object.keys(changedSettings()).length > 0} saving={save.isPending} error={save.error}
-      onReset={() => { setForm(initial); setSettings(project.settings); setTouched(new Set()); }}
+    <SaveBar dirty={dirty} saving={save.isPending} disabled={drafting} error={save.error}
+      onReset={() => { save.reset(); setForm(initial); setSettings(project.settings); setTouched(new Set()); setWorkspaceDraft(null); }}
       onSave={() => {
         const settingsPatch = changedSettings();
+        if (workspaceDraft !== null) {
+          try { settingsPatch.workspace = parseWorkspace(workspaceDraft); }
+          catch (error) { toast(errorText(error), true); return; }
+        }
         const body: Record<string, unknown> = {};
         if (form.name !== initial.name) body.name = form.name;
-        if (form.repo !== initial.repo) body.repo = form.repo || null;
-        if (form.localPath !== initial.localPath) body.localPath = form.localPath || null;
+        if (form.source !== initial.source || (github ? form.repo !== initial.repo : form.localPath !== initial.localPath)) Object.assign(body, source);
         if (form.baseBranch !== initial.baseBranch) body.baseBranch = form.baseBranch;
         if (Object.keys(settingsPatch).length) body.settings = settingsPatch;
-        save.mutate(body as Partial<Project>, { onSuccess: () => setTouched(new Set()) });
+        save.mutate(body as Partial<Project>, { onSuccess: updated => {
+          setForm(repositoryForm(updated)); setSettings(updated.settings); setTouched(new Set()); setWorkspaceDraft(null);
+        } });
       }} />
   </div>;
 }
@@ -246,8 +267,8 @@ export function ProjectPage({ compose }: { compose: () => void }) {
   const query = useQuery({ queryKey: ['project', projectId], queryFn: () => api<Project>(`/projects/${projectId}`) });
   const onboarding = useQuery({ queryKey: ['onboarding', projectId], queryFn: () => api<OnboardingInfo | null>(`/projects/${projectId}/onboarding`) }).data ?? null;
   const project = query.data;
-  const sync = useMutation({ mutationFn: () => api<{ created: number }>(`/projects/${projectId}/sync`, { body: {} }),
-    onSuccess: result => { toast(result.created ? `新增 ${result.created} 条` : '没有新内容'); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
+  const sync = useMutation({ mutationFn: () => api<SyncResult>(`/projects/${projectId}/sync`, { body: {} }),
+    onSuccess: result => { toast(`匹配 ${result.checked} 条，新建 ${result.created} 个运行，${result.updated} 条更新进入处理队列。${!result.checked ? '请检查监听范围、标签和起始时间。' : !result.created && !result.updated ? '没有新的可处理提交或评论。' : ''}`); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
     onError: error => toast(errorText(error), true) });
   const analyze = useMutation({
     mutationFn: () => api<{ runId: string; reused: boolean }>(`/projects/${projectId}/onboard`, { body: {} }),
@@ -272,7 +293,7 @@ export function ProjectPage({ compose }: { compose: () => void }) {
           {project.paused && <><span className="sep" /><span className="tone-signal">已暂停</span></>}</div></div>
       <div className="row">
         <button className="ghost" disabled={analyze.isPending || analyzing} onClick={() => analyze.mutate()}><Sparkles size={15} />{analyzing ? '分析中…' : '深度分析'}</button>
-        {project.repo && <button className="ghost" disabled={sync.isPending} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'spin' : ''} />拉取</button>}
+        {project.repo && <button className="ghost" disabled={sync.isPending || project.paused} title={project.paused ? '恢复项目后自动拉取' : undefined} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'spin' : ''} />拉取</button>}
         <button className="ghost" onClick={() => pause.mutate(!project.paused)}>{project.paused ? <><Play size={15} />恢复</> : <><Pause size={15} />暂停</>}</button>
       </div>
     </header>

@@ -1,21 +1,27 @@
-import { access, appendFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { access, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { DiffStat, Item, Project } from '../../../packages/contracts/src/index.js';
 import { config } from './config.js';
 import { githubToken } from './github.js';
 import { output, run } from './process.js';
-import { getSetting } from './store.js';
 
 const exists = (target: string) => access(target).then(() => true, () => false);
 const mirrorLocks = new Map<string, Promise<unknown>>();
+export const cancellation = new AsyncLocalStorage<AbortSignal>();
 
-function remoteUrl(project: Project) {
+type Source = Pick<Project, 'repo' | 'localPath'>;
+
+export function remoteUrl(project: Source) {
   if (project.repo) return `https://github.com/${project.repo}.git`;
-  if (project.localPath) return path.resolve(project.localPath);
+  if (project.localPath) {
+    if (!path.isAbsolute(project.localPath) && path.win32.isAbsolute(project.localPath)) throw new Error(`本地目录需要使用运行 autoship 的机器上的路径：${project.localPath}`);
+    return path.resolve(project.localPath);
+  }
   throw new Error('项目没有配置仓库地址或本地路径');
 }
 
-async function authArgs(project: Project) {
+async function authArgs(project: Source) {
   if (!project.repo) return [];
   const token = await githubToken();
   if (!token) return [];
@@ -23,16 +29,37 @@ async function authArgs(project: Project) {
   return ['-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
 }
 
-export async function git(cwd: string, args: string[], extra: string[] = [], timeoutMs = 10 * 60_000) {
+export async function git(cwd: string, args: string[], extra: string[] = []) {
   // safe.bareRepository=explicit 拒绝隐式 bare 仓库；自有镜像用显式 --git-dir 通过加固
   const bare = !await exists(path.join(cwd, '.git')) && await exists(path.join(cwd, 'HEAD'));
   const location = bare ? ['--git-dir', cwd] : [];
-  return output('git', ['-c', 'safe.directory=*', ...location, ...extra, ...args], { cwd: bare ? path.dirname(cwd) : cwd, timeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return output('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', ...location, ...extra, ...args], { cwd: bare ? path.dirname(cwd) : cwd, signal: cancellation.getStore(),
+    fullStdout: args[0] === 'diff' && args.includes('--binary'), env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 }
 
 export const mirrorDir = (project: Project) => path.join(config.reposDir, project.id);
 export const runDir = (runId: string) => path.join(config.runsDir, runId);
 export const workspaceDir = (runId: string) => path.join(runDir(runId), 'repo');
+
+export const isCommitId = (value: unknown): value is string => typeof value === 'string' && /^[a-f\d]{40}$/i.test(value);
+
+export async function sourceHead(source: Source) {
+  if (!source.repo && source.localPath) {
+    const dir = remoteUrl(source);
+    const symbolic = await git(dir, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '');
+    if (symbolic.startsWith('refs/heads/')) return { branch: symbolic.slice('refs/heads/'.length), ref: symbolic };
+    const sha = await git(dir, ['rev-parse', '--verify', 'HEAD^{commit}']);
+    const branches = (await git(dir, ['for-each-ref', '--format=%(refname:lstrip=2)', `--points-at=${sha}`, 'refs/heads'])).split('\n').filter(Boolean);
+    return { branch: branches.length === 1 ? branches[0]! : '', ref: sha };
+  }
+  const head = await output('git', [...await authArgs(source), 'ls-remote', '--symref', '--', remoteUrl(source), 'HEAD'],
+    { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, signal: cancellation.getStore(), timeoutMs: 60_000 });
+  const symbolic = head.match(/^ref: (refs\/heads\/(.+))\tHEAD$/m);
+  if (symbolic) return { branch: symbolic[2]!, ref: symbolic[1]! };
+  const sha = head.split('\t')[0];
+  if (isCommitId(sha)) return { branch: '', ref: sha };
+  throw new Error(`无法读取 ${source.repo} 的 HEAD，请确认仓库已有提交`);
+}
 
 export async function refreshMirror(project: Project): Promise<string> {
   const previous = mirrorLocks.get(project.id) ?? Promise.resolve();
@@ -40,7 +67,7 @@ export async function refreshMirror(project: Project): Promise<string> {
     const dir = mirrorDir(project);
     const auth = await authArgs(project);
     if (!await exists(dir)) {
-      await mkdir(config.reposDir, { recursive: true });
+      await mkdir(path.dirname(dir), { recursive: true });
       await git(config.reposDir, ['clone', '--bare', remoteUrl(project), dir], auth);
     }
     await git(dir, ['fetch', '--prune', remoteUrl(project), '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*'], auth);
@@ -56,33 +83,32 @@ export function branchFor(runId: string, item: Item) {
   return `autoship/${prefix}${item.number ? `-${item.number}` : ''}-${runId.slice(0, 8)}`;
 }
 
-export async function prepareWorkspace(project: Project, runId: string, item: Item, pinnedSha: string | null) {
-  const dir = workspaceDir(runId);
-  const branch = branchFor(runId, item);
-  if (await exists(path.join(dir, '.git'))) {
-    return { dir, branch, baseSha: pinnedSha ?? await git(dir, ['rev-parse', 'HEAD']) };
-  }
+export async function resolveRevision(project: Project, ref: string, pr?: number | null) {
   const mirror = await refreshMirror(project);
-  await mkdir(runDir(runId), { recursive: true });
-  await git(runDir(runId), ['clone', '--no-checkout', mirror, dir]);
-  await git(dir, ['remote', 'set-url', 'origin', remoteUrl(project)]);
-  let baseSha = pinnedSha ?? await git(mirror, ['rev-parse', `refs/heads/${project.baseBranch}`]);
-  if (item.kind === 'pull_request' && item.number && !pinnedSha) {
-    await git(dir, ['fetch', 'origin', `+refs/pull/${item.number}/head:refs/remotes/origin/pr-${item.number}`], await authArgs(project));
-    baseSha = await git(dir, ['rev-parse', `refs/remotes/origin/pr-${item.number}`]);
+  if (pr) {
+    ref = `refs/autoship/pr/${pr}`;
+    await git(mirror, ['fetch', remoteUrl(project), `+refs/pull/${pr}/head:${ref}`], await authArgs(project));
   }
-  await git(dir, ['checkout', '-q', '-b', branch, baseSha]);
-  const author = await getSetting('gitAuthor', { name: 'autoship', email: 'autoship@users.noreply.github.com' });
-  await git(dir, ['config', 'user.name', author.name]);
-  await git(dir, ['config', 'user.email', author.email]);
-  await appendFile(path.join(dir, '.git', 'info', 'exclude'), '\n.autoship/\n');
-  await mkdir(path.join(dir, '.autoship'), { recursive: true });
-  return { dir, branch, baseSha };
+  const resolve = () => git(mirror, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+  const sha = await resolve().catch(async error => {
+    if (!isCommitId(ref)) throw error;
+    await git(mirror, ['fetch', remoteUrl(project), ref], await authArgs(project));
+    return resolve();
+  });
+  await git(mirror, ['update-ref', `refs/autoship/snapshots/${sha}`, sha]);
+  return sha;
 }
 
 export async function discardChanges(dir: string, sha: string) {
   await git(dir, ['reset', '-q', '--hard', sha]);
   await git(dir, ['clean', '-fdq', '-e', '.autoship']);
+}
+
+export async function checkoutPullHead(project: Project, dir: string, number: number) {
+  await git(dir, ['fetch', remoteUrl(project), `refs/pull/${number}/head`], await authArgs(project));
+  const sha = await git(dir, ['rev-parse', 'FETCH_HEAD']);
+  await discardChanges(dir, sha);
+  return sha;
 }
 
 export async function latestBase(project: Project) {
@@ -101,7 +127,7 @@ export async function moveToBase(project: Project, dir: string, branch: string, 
     return { conflicts: [] as string[] };
   }
   await git(dir, ['commit', '-q', '--no-verify', '-m', 'autoship: work in progress']);
-  const rebased = await run('git', ['-c', 'safe.directory=*', 'rebase', '-q', '--onto', newBase, oldBase], { cwd: dir });
+  const rebased = await run('git', ['-c', 'safe.directory=*', 'rebase', '-q', '--onto', newBase, oldBase], { cwd: dir, signal: cancellation.getStore() });
   if (rebased.code === 0) {
     await git(dir, ['reset', '-q', '--soft', newBase]);
     return { conflicts: [] as string[] };
@@ -119,26 +145,14 @@ export async function conflictFiles(dir: string, baseSha: string) {
   return found.split('\n').filter(Boolean);
 }
 
-export async function snapshot(dir: string) {
-  await git(dir, ['add', '-A']);
-  const head = await git(dir, ['rev-parse', 'HEAD']);
-  const commit = await git(dir, ['commit-tree', await git(dir, ['write-tree']), '-p', head, '-m', 'autoship snapshot']);
-  return { head, commit };
-}
-
-export async function restore(dir: string, saved: { head: string; commit: string }) {
-  await discardChanges(dir, saved.commit);
-  await git(dir, ['reset', '-q', '--soft', saved.head]);
-}
-
-export async function diff(dir: string, baseSha: string): Promise<{ stat: DiffStat; patch: string }> {
+export async function diff(dir: string, baseSha: string, prefix = ''): Promise<{ stat: DiffStat; patch: string }> {
   await git(dir, ['add', '-A']);
   const numstat = await git(dir, ['diff', '--cached', '--numstat', baseSha]);
   const files = numstat.split('\n').filter(Boolean).map(line => {
     const [added, removed, ...rest] = line.split('\t');
     return { path: rest.join('\t'), added: Number(added) || 0, removed: Number(removed) || 0 };
   });
-  const patch = files.length ? await git(dir, ['diff', '--cached', baseSha]) : '';
+  const patch = files.length ? await git(dir, ['diff', '--cached', '--binary', `--src-prefix=a/${prefix}`, `--dst-prefix=b/${prefix}`, baseSha]) : '';
   return {
     stat: { files, added: files.reduce((sum, file) => sum + file.added, 0), removed: files.reduce((sum, file) => sum + file.removed, 0) },
     patch,
@@ -152,15 +166,29 @@ export async function commit(dir: string, message: string) {
   return git(dir, ['rev-parse', 'HEAD']);
 }
 
-export async function push(project: Project, dir: string, ref: string, options: { force?: boolean } = {}) {
+export async function push(project: Project, dir: string, ref: string, options?: { expectedHead?: string | null; sha?: string; beforeWrite?: () => Promise<void> }) {
   const checkedOut = project.repo ? [] : ['--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack'];
-  await git(dir, ['push', ...(options.force ? ['--force'] : []), ...checkedOut, 'origin', `HEAD:refs/heads/${ref}`], await authArgs(project));
+  const remote = remoteUrl(project), target = `refs/heads/${ref}`, auth = await authArgs(project);
+  const previous = (await git(dir, ['ls-remote', '--refs', remote, target], auth)).split('\t')[0];
+  const sha = options?.sha ?? await git(dir, ['rev-parse', 'HEAD']);
+  if (previous === sha) return;
+  await options?.beforeWrite?.();
+  await git(dir, ['push', ...(options?.expectedHead !== undefined ? [`--force-with-lease=${target}:${options.expectedHead ?? ''}`] : []), ...checkedOut, remote, `${sha}:${target}`], auth);
 }
 
-export async function pushTag(project: Project, dir: string, tag: string, sha: string) {
-  const existing = await run('git', ['-c', 'safe.directory=*', 'rev-parse', '-q', '--verify', `refs/tags/${tag}`], { cwd: dir });
-  if (existing.code !== 0) await git(dir, ['tag', tag, sha]);
-  await git(dir, ['push', 'origin', `refs/tags/${tag}`], await authArgs(project));
+export async function pushTag(project: Project, dir: string, tag: string, sha: string, beforeWrite: () => Promise<void>) {
+  const ref = `refs/tags/${tag}`, auth = await authArgs(project);
+  const read = async () => {
+    const refs = (await git(dir, ['ls-remote', remoteUrl(project), ref, `${ref}^{}`], auth)).split('\n').map(line => line.split('\t'));
+    return (refs.find(([, name]) => name === `${ref}^{}`) ?? refs.find(([, name]) => name === ref))?.[0];
+  };
+  let target = await read();
+  if (!target) {
+    await beforeWrite();
+    await git(dir, ['push', remoteUrl(project), `${sha}:${ref}`], auth).catch(async error => { if (await read() !== sha) throw error; });
+    target = await read();
+  }
+  if (target !== sha) throw new Error(`标签 ${tag} 缺失或指向不同的提交，不会覆盖`);
 }
 
 export async function readText(file: string) {
@@ -168,12 +196,19 @@ export async function readText(file: string) {
 }
 
 export async function pruneRunWorkspace(runId: string) {
-  await rm(workspaceDir(runId), { recursive: true, force: true }).catch(() => undefined);
+  const dir = runDir(runId);
+  try {
+    const names = await readdir(dir);
+    await Promise.all(names.filter(name => name === 'repo' || name.startsWith('verify-work-')).map(name => rm(path.join(dir, name), { recursive: true, force: true, maxRetries: 3 })));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`回收运行 ${runId} 的工作区失败`, error);
+  }
 }
 
 export async function cleanupProjectFiles(projectId: string, runIds: string[]) {
   await Promise.all([
     rm(path.join(config.reposDir, projectId), { recursive: true, force: true }).catch(() => undefined),
+    rm(path.join(config.reposDir, `${projectId}.related`), { recursive: true, force: true }),
     rm(path.join(config.home, 'environments', projectId), { recursive: true, force: true }).catch(() => undefined),
     ...runIds.map(runId => rm(runDir(runId), { recursive: true, force: true }).catch(() => undefined)),
   ]);

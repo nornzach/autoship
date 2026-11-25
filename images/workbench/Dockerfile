@@ -32,5 +32,5 @@ RUN mkdir -m 1777 -p /cache /tmp/home \
   && npm cache clean --force && rm -rf /cache/* \
   && go version && rustc --version && cargo --version && java -version && mvn -v && python3 --version && uv --version && node --version && pnpm --version && yarn --version && pi --version && claude --version
 
-ENV HOME=/tmp/home
+ENV HOME=/tmp/home BUN_INSTALL_CACHE_DIR=/cache/bun electron_config_cache=/cache/electron PLAYWRIGHT_BROWSERS_PATH=/cache/playwright
 WORKDIR /workspace

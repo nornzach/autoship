@@ -1,0 +1,14 @@
+{
+  "name": "autoship-full-stack-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@clickhouse/client": "1.25.0",
+    "kafkajs": "2.2.4",
+    "mysql2": "3.24.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "redis": "6.4.0",
+    "vue": "3.5.46"
+  }
+}

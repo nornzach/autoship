@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fromChat, toChat } from '../apps/server/src/gateway.js';
+import Fastify from 'fastify';
+import { fromChat, openGateway, registerGateway, toChat } from '../apps/server/src/gateway.js';
+import type { ResolvedProvider } from '../apps/server/src/agents.js';
+
+test('isolated native sessions have a revocable capability for one model, not a provider credential', async context => {
+  const app = Fastify();
+  registerGateway(app);
+  context.after(() => app.close());
+  const session = openGateway({ protocol: 'openai-responses', baseUrl: 'https://provider.invalid/v1', apiKey: 'fixture' } as ResolvedProvider, 'openai-responses', 'selected');
+  const url = `${new URL(session.url).pathname}/responses`;
+  context.mock.method(globalThis, 'fetch', async (upstream: string, options: RequestInit) => {
+    assert.equal(upstream, 'https://provider.invalid/v1/responses');
+    assert.equal(JSON.parse(String(options.body)).model, 'selected');
+    assert.notEqual(session.token, 'fixture');
+    return Response.json({ result: 'ok' });
+  });
+  const request = () => app.inject({ method: 'POST', url, payload: { model: 'different', input: 'test' } });
+  try { assert.deepEqual((await request()).json(), { result: 'ok' }); } finally { session.close(); }
+  assert.equal((await request()).statusCode, 401);
+});
 
 test('anthropic requests with tools and tool results become chat completions', () => {
   const chat = toChat({
