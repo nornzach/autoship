@@ -40,7 +40,7 @@ export function ServiceEditor({ workspace, name, onApply, onClose }: Controls & 
     <Field label="服务镜像"><input required className="code" placeholder="postgres:17-alpine" value={image} onChange={event => setImage(event.target.value)} /></Field>
     <Field label="健康检查" hint="可填容器内的命令或 Docker 检查参数。留空沿用镜像设置。镜像未提供检查时，可在验收脚本里等待服务可用。"><input className="code" placeholder="沿用镜像设置" value={probe} onChange={event => setProbe(event.target.value)} /></Field>
     <Field label="内存上限（MiB）"><input type="number" min="1" required value={memory} onChange={event => setMemory(event.target.value)} /></Field>
-    <div className="stack tight">{variables.map(([name, value], index) => <div className="row" key={index}>
+    <div className="stack tight">{variables.map(([name, value], index) => <div className="env-var-row" key={index}>
       <input aria-label="变量名" placeholder="变量名" value={name} onChange={event => setVariables(variables.map((pair, pos) => pos === index ? [event.target.value, value] : pair))} />
       <Textarea aria-label="测试变量值" rows={1} placeholder="测试值" value={value} onChange={event => setVariables(variables.map((pair, pos) => pos === index ? [name, event.target.value] : pair))} />
       <button type="button" className="ghost small" onClick={() => setVariables(variables.filter((_, pos) => pos !== index))}>移除</button></div>)}

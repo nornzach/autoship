@@ -42,7 +42,7 @@ function ActiveCard({ entry, now, cpus }: { entry: MonitorActive; now: number; c
   const stale = heartbeat !== null && heartbeat > 60;
   return <Link to={`/runs/${run.id}`} className="monitor-card">
     <div className="row"><StatusIcon run={run} /><strong className="grow ellipsis">{entry.title}</strong>
-      <span className="faint small">本阶段 {entry.phaseStartedAt ? duration(now - Date.parse(entry.phaseStartedAt)) : '—'}</span></div>
+      <span className="faint small nowrap">本阶段 {entry.phaseStartedAt ? duration(now - Date.parse(entry.phaseStartedAt)) : '—'}</span></div>
     <div className="monitor-meta">
       <span>{run.projectName}</span><span className="sep" />
       <span>{run.phase === 'step' ? session?.label || nextPhase(run) : `${phaseLabel[run.phase]}${run.phase === 'work' ? ` · 第 ${Math.max(run.round, 1)} 轮` : ''}`}</span>
@@ -50,7 +50,7 @@ function ActiveCard({ entry, now, cpus }: { entry: MonitorActive; now: number; c
       <span className="sep" /><span className={`row ${stale ? 'tone-bad' : ''}`} style={{ gap: 4 }}><HeartPulse size={12} />Worker 续租 {heartbeat === null ? '—' : `${heartbeat} 秒前`}</span>
       <span className="sep" /><span>总历时 {duration(now - Date.parse(run.createdAt))}</span>
     </div>
-    {activity && <div className="monitor-activity"><Activity size={13} /><span className="mono ellipsis grow">{activity.text}</span><span className="faint tiny">上次活动 {ago(activity.at)}</span></div>}
+    {activity && <div className="monitor-activity"><Activity size={13} /><span className="mono ellipsis grow">{activity.text}</span><span className="faint tiny nowrap">上次活动 {ago(activity.at)}</span></div>}
     <Containers containers={entry.containers} cpus={cpus} />
   </Link>;
 }
@@ -112,26 +112,28 @@ export function MonitorPage() {
       <div className="rows">{recent.map(entry => <EntryRow key={entry.run.id} entry={entry} />)}</div>
     </section>}
 
-    <section className="group">
-      <div className="group-title">来源</div>
-      {data.sources.length ? <div className="rows">{data.sources.map(source => <Link key={source.projectId} to={`/projects/${source.projectId}`} className="entry">
-        <span className="entry-icon"><GithubMark size={15} /></span>
-        <div className="entry-title">{source.projectName}</div>
-        <span className="entry-side">{source.at ? ago(source.at) : '还没拉取'}</span>
-        <div className="entry-meta">{source.error ? <span className="tone-bad ellipsis">{source.error}</span> : <span>{source.at ? `匹配 ${source.checked} · 新建 ${source.created} · 更新 ${source.updated}` : `启动后 ${data.worker.pollSeconds} 秒内拉取`}</span>}</div>
-      </Link>)}</div> : <p className="faint small" style={{ padding: '0 10px' }}>没有接入 GitHub 的项目。</p>}
-    </section>
+    <div className="monitor-split">
+      <section className="group">
+        <div className="group-title">来源</div>
+        {data.sources.length ? <div className="rows">{data.sources.map(source => <Link key={source.projectId} to={`/projects/${source.projectId}`} className="entry">
+          <span className="entry-icon"><GithubMark size={15} /></span>
+          <div className="entry-title"><span className="ellipsis">{source.projectName}</span></div>
+          <span className="entry-side">{source.at ? ago(source.at) : '还没拉取'}</span>
+          <div className="entry-meta">{source.error ? <span className="tone-bad ellipsis">{source.error}</span> : <span>{source.at ? `匹配 ${source.checked} · 新建 ${source.created} · 更新 ${source.updated}` : `启动后 ${data.worker.pollSeconds} 秒内拉取`}</span>}</div>
+        </Link>)}</div> : <p className="faint small" style={{ padding: '0 10px' }}>没有接入 GitHub 的项目。</p>}
+      </section>
 
-    <section className="group">
-      <div className="group-title">环境</div>
-      {data.builds.map(build => <div key={build.image} className="calm" style={{ marginBottom: 6 }}><Hammer size={15} className="tone-run" />正在构建 {build.projectName} 的环境 <span className="mono small">{build.image}</span> · {duration(now - new Date(build.startedAt).getTime())}</div>)}
-      {data.images.length ? <div className="rows">{data.images.map(image => <div key={image.name} className="entry" style={{ cursor: 'default' }}>
-        <span className="entry-icon">{image.name.startsWith('autoship/env-') ? <Layers size={15} className="faint" /> : <Boxes size={15} className="faint" />}</span>
-        <div className="entry-title mono small">{image.name}</div>
-        <span className="entry-side">{image.sizeBytes === null ? '—' : gigabytes(image.sizeBytes)}</span>
-        <div className="entry-meta">{image.name.startsWith('autoship/env-') ? '项目环境' : '工作镜像'} · 构建于 {ago(image.createdAt)}</div>
-      </div>)}</div> : <p className="faint small inline-empty"><Boxes size={14} />还没有镜像。到 <Link className="link" to="/settings/agents">设置 → Agents</Link> 构建工作镜像。</p>}
-    </section>
+      <section className="group">
+        <div className="group-title">环境</div>
+        {data.builds.map(build => <div key={build.image} className="calm" style={{ marginBottom: 6 }}><Hammer size={15} className="tone-run" /><span className="ellipsis">正在构建 {build.projectName} 的环境 <span className="mono small">{build.image}</span> · {duration(now - new Date(build.startedAt).getTime())}</span></div>)}
+        {data.images.length ? <div className="rows">{data.images.map(image => <div key={image.name} className="entry" style={{ cursor: 'default' }}>
+          <span className="entry-icon">{image.name.startsWith('autoship/env-') ? <Layers size={15} className="faint" /> : <Boxes size={15} className="faint" />}</span>
+          <div className="entry-title mono small"><span className="ellipsis" title={image.name}>{image.name}</span></div>
+          <span className="entry-side">{image.sizeBytes === null ? '—' : gigabytes(image.sizeBytes)}</span>
+          <div className="entry-meta">{image.name.startsWith('autoship/env-') ? '项目环境' : '工作镜像'} · 构建于 {ago(image.createdAt)}</div>
+        </div>)}</div> : <p className="faint small inline-empty"><Boxes size={14} />还没有镜像。到 <Link className="link" to="/settings/agents">设置 → Agents</Link> 构建工作镜像。</p>}
+      </section>
+    </div>
     {data.active.length === 0 && data.queued.length === 0 && <p className="faint small row" style={{ gap: 6 }}><GitPullRequest size={13} />新的 issue、PR 和消息进来后会出现在这里。</p>}
     {data.waiting > 0 && <Link className="link small" to="/"><Badge tone="signal">{data.waiting} 件需要你</Badge> 去收件箱处理</Link>}
   </div>;

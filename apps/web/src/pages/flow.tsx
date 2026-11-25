@@ -38,12 +38,14 @@ function StepCard({ step, agents, onChange, onRemove, onMove }: {
 }) {
   const set = (patch: Partial<FlowStep>) => onChange({ ...step, ...patch });
   return <div className={`flow-step ${step.enabled ? '' : 'off'}`}>
-    <div className="row">
-      <input className="flow-name" value={step.name} placeholder="节点名称" onChange={event => set({ name: event.target.value })} />
+    <div className="row wrap">
+      <input className="flow-name grow" style={{ minWidth: 160 }} value={step.name} placeholder="节点名称" onChange={event => set({ name: event.target.value })} />
       <label className="check small faint nowrap"><input type="checkbox" checked={step.enabled} onChange={event => set({ enabled: event.target.checked })} />启用</label>
-      <button className="ghost icon small" title="上移" aria-label="上移" onClick={() => onMove(-1)}><ArrowUp size={14} /></button>
-      <button className="ghost icon small" title="下移" aria-label="下移" onClick={() => onMove(1)}><ArrowDown size={14} /></button>
-      <button className="ghost icon small" title="删除" aria-label="删除" onClick={onRemove}><Trash size={14} /></button>
+      <div className="actions">
+        <button className="ghost icon small" title="上移" aria-label="上移" onClick={() => onMove(-1)}><ArrowUp size={14} /></button>
+        <button className="ghost icon small" title="下移" aria-label="下移" onClick={() => onMove(1)}><ArrowDown size={14} /></button>
+        <button className="ghost icon small" title="删除" aria-label="删除" onClick={onRemove}><Trash size={14} /></button>
+      </div>
     </div>
     <Textarea rows={4} placeholder="写明这个节点要做什么、什么情况算不通过" value={step.instruction} onChange={event => set({ instruction: event.target.value })} />
     <div className="grid-2">

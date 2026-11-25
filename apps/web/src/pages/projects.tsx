@@ -47,7 +47,7 @@ export function NewProject() {
   });
   const status = agents.find(entry => entry.id === agent);
   const agentReady = execution === 'docker' ? status?.image.built : status?.host.installed;
-  return <div className="page narrow">
+  return <div className="page">
     <header className="page-head"><div className="title"><h1>添加项目</h1><div className="sub">告诉它代码在哪里。怎么验证、怎么改，由 agent 自己判断。</div></div></header>
     <div className="stack">
       <fieldset className="source-picker stack" disabled={detect.isPending}>
@@ -60,13 +60,13 @@ export function NewProject() {
       </fieldset>
       {detect.error && <div className="notice bad"><CircleAlert size={15} />{errorText(detect.error)}</div>}
     </div>
-    {draft && <div className="settings" style={{ marginTop: 30, animation: 'enter .24s var(--ease) both' }}>
+    {draft && <div className="settings" style={{ marginTop: 22, animation: 'enter .24s var(--ease) both' }}>
       <SettingsGroup title="项目">
         <Setting label="名称"><input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></Setting>
         <Setting label="基础分支"><input className="code" required placeholder="填写要跟踪的本地分支" value={draft.baseBranch} onChange={event => setDraft({ ...draft, baseBranch: event.target.value })} /></Setting>
         <Setting label="交付到" description={draft.repo ? '推分支、开 PR、评论 issue。' : '把分支推回这个目录。'}>
           <input className="code" readOnly value={draft.repo ? `github.com/${draft.repo}` : draft.localPath ?? ''} /></Setting>
-        <Setting label="项目说明" description="背景、目标、约束。已读入仓库里的 AGENTS.md / CLAUDE.md / README，可以改。">
+        <Setting stacked label="项目说明" description="背景、目标、约束。已读入仓库里的 AGENTS.md / CLAUDE.md / README，可以改。">
           <Textarea rows={5} value={draft.brief} onChange={event => setDraft({ ...draft, brief: event.target.value })} /></Setting>
       </SettingsGroup>
       <SettingsGroup title="Agent">
@@ -81,7 +81,7 @@ export function NewProject() {
       <SettingsGroup title="工作区与验收">
         <EnvironmentFields context={{ project: draft, agent, model, execution }} value={workspace} onWorkspace={setWorkspace} settings={verification} onSettings={patch => setVerification(current => ({ ...current, ...patch }))} />
       </SettingsGroup>
-      <div className="row" style={{ marginTop: -14 }}>
+      <div className="row wrap">
         <button className="primary" disabled={create.isPending || drafting || !draft.name.trim() || !draft.baseBranch.trim()} onClick={() => create.mutate()}>{create.isPending ? '创建中…' : '创建项目'}</button>
         <span className="faint small">创建后自动启动两轮 agent 历史分析与交叉审查，自动生成项目说明、规则与记忆。</span>
       </div>

@@ -52,9 +52,9 @@ function Brief({ project, onboarding, onAnalyze, analyzing }: { project: Project
           <button className="ghost small" style={{ marginLeft: 'auto' }} disabled={analyzing} onClick={onAnalyze}>重新分析</button>
         </div>
       </div>}
-      <Setting label="项目说明" description="定位、核心模块、架构习惯、配置与发布方式。判断、编码和每个节点都会读。">
+      <Setting stacked label="项目说明" description="定位、核心模块、架构习惯、配置与发布方式。判断、编码和每个节点都会读。">
         <Textarea rows={6} value={brief} onChange={event => { editedRef.current.brief = true; setBrief(event.target.value); }} /></Setting>
-      <Setting label="规则" description="必须遵守的约束与边界。比如：不接受新依赖；破坏性 API 变更一律问我。">
+      <Setting stacked label="规则" description="必须遵守的约束与边界。比如：不接受新依赖；破坏性 API 变更一律问我。">
         <Textarea rows={4} value={rules} onChange={event => { editedRef.current.rules = true; setRules(event.target.value); }} /></Setting>
     </SettingsGroup>
     <SaveBar dirty={brief !== project.brief || rules !== project.rules} saving={save.isPending} error={save.error}
@@ -73,7 +73,7 @@ function PolicyTab({ project }: { project: Project }) {
   const save = useSave(project);
   const set = (kind: ActionKind, level: Autonomy) => setPolicy({ ...policy, levels: { ...policy.levels, [kind]: level } });
   return <div className="settings">
-    <SettingsGroup title="对外动作" description="每一类动作自动做、先问你，还是不做；新版本不继承旧版本的批准。">
+    <SettingsGroup compact title="对外动作" description="每一类动作自动做、先问你，还是不做；新版本不继承旧版本的批准。">
       {kinds.map(({ kind, hint }) => <Setting key={kind} label={actionLabel[kind]} description={hint}>
         <div><Segmented<Autonomy> value={policy.levels[kind]} onChange={level => set(kind, level)}
           options={[{ value: 'auto', label: '自动' }, { value: 'ask', label: '问我', tone: 'signal' }, { value: 'off', label: '不做', tone: 'muted' }]} /></div>
@@ -81,7 +81,7 @@ function PolicyTab({ project }: { project: Project }) {
       <Setting label="高风险时先问我" description="开启时，高风险的编码和交付动作从「自动」改为「问我」。关闭后遵循各动作策略，不影响独立验收。">
         <label className="check"><input type="checkbox" checked={policy.askOnHighRisk} onChange={event => setPolicy({ ...policy, askOnHighRisk: event.target.checked })} />开启</label></Setting>
     </SettingsGroup>
-    <SettingsGroup title="外部用户">
+    <SettingsGroup compact title="外部用户">
       <Setting label="外部贡献的编码、合并或直接发版先问我" description="仅信任所有者和协作者的新评论来唤醒任务。外部代码始终在 Docker 内执行。">
         <label className="check"><input type="checkbox" checked={policy.codeTrustedOnly} onChange={event => setPolicy({ ...policy, codeTrustedOnly: event.target.checked })} />开启</label></Setting>
       <Setting label="回复前先给我看" description="给外部用户的回复，发出去之前等你确认。">
@@ -291,7 +291,7 @@ export function ProjectPage({ compose }: { compose: () => void }) {
           : <span className="row mono small" style={{ gap: 5 }}><Folder size={13} />{project.localPath}</span>}
           <span className="sep" /><span className="row" style={{ gap: 4 }}><GitBranch size={13} />{project.baseBranch}</span>
           {project.paused && <><span className="sep" /><span className="tone-signal">已暂停</span></>}</div></div>
-      <div className="row">
+      <div className="row wrap">
         <button className="ghost" disabled={analyze.isPending || analyzing} onClick={() => analyze.mutate()}><Sparkles size={15} />{analyzing ? '分析中…' : '深度分析'}</button>
         {project.repo && <button className="ghost" disabled={sync.isPending || project.paused} title={project.paused ? '恢复项目后自动拉取' : undefined} onClick={() => sync.mutate()}><RefreshCw size={15} className={sync.isPending ? 'spin' : ''} />拉取</button>}
         <button className="ghost" onClick={() => pause.mutate(!project.paused)}>{project.paused ? <><Play size={15} />恢复</> : <><Pause size={15} />暂停</>}</button>

@@ -109,15 +109,15 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   return <label className="field"><span className="label">{label}</span>{children}{hint && <span className="hint">{hint}</span>}</label>;
 }
 
-export function Setting({ label, description, children }: { label: ReactNode; description?: ReactNode; children: ReactNode }) {
-  return <div className="setting">
+export function Setting({ label, description, stacked, children }: { label: ReactNode; description?: ReactNode; stacked?: boolean; children: ReactNode }) {
+  return <div className={stacked ? 'setting stacked' : 'setting'}>
     <div><div className="setting-label">{label}</div>{description && <div className="setting-desc">{description}</div>}</div>
     <div className="setting-control">{children}</div>
   </div>;
 }
 
-export function SettingsGroup({ title, description, children }: { title: string; description?: ReactNode; children: ReactNode }) {
-  return <section className="settings-group">
+export function SettingsGroup({ title, description, compact, children }: { title: string; description?: ReactNode; compact?: boolean; children: ReactNode }) {
+  return <section className={compact ? 'settings-group compact' : 'settings-group'}>
     <header className="settings-group-head">
       <h2>{title}</h2>
       {description && <p className="group-desc">{description}</p>}

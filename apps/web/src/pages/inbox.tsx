@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, Check, CircleCheck, Inbox as InboxIcon, MessageSquare, PackageCheck, Sparkles, X } from 'lucide-react';
 import type { AgentStatus, InboxEntry, Project } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { ago, decisionLabel, errorBrief, runState } from '../format.js';
+import { ago, decisionLabel, errorBrief, money, runState } from '../format.js';
 import { GithubMark, Skeleton, StatusIcon, toast, useProviders } from '../ui.js';
 
 function Setup() {
@@ -48,7 +48,12 @@ export function EntryRow({ entry, showProject = true }: { entry: InboxEntry; sho
   return <Link className="entry" to={`/runs/${run.id}`}>
     <span className="entry-icon"><StatusIcon run={run} /></span>
     <div className="entry-title"><span className="ellipsis">{run.decision?.title ?? item.title}</span>{run.replayOf && <span className="badge">重放</span>}</div>
-    <span className="entry-side">{ago(run.updatedAt)}</span>
+    <span className="entry-side">
+      {run.diff && run.diff.files.length > 0 && <span className="diffstat"><span className="add">+{run.diff.added}</span><span className="del">−{run.diff.removed}</span></span>}
+      {run.round > 1 && <span className="mono">R{run.round}</span>}
+      {run.usage.costUsd >= 0.01 && <span className="mono">{money(run.usage.costUsd)}</span>}
+      <span>{ago(run.updatedAt)}</span>
+    </span>
     <div className="entry-meta">
       {showProject && <><span>{run.projectName}</span><span>·</span></>}
       <Source item={item} /><span>·</span>

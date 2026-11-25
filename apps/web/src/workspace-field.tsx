@@ -27,9 +27,15 @@ type EnvironmentSettings = Pick<ProjectSettings, 'verifyExecution' | 'image' | '
 type Editor = { type: 'service'; name?: string } | { type: 'repo'; path?: string } | { type: 'primary' } | { type: 'pin'; index?: number };
 
 function Entry({ name, detail, edit, remove }: { name: string; detail: string; edit: () => void; remove?: () => void }) {
-  return <div className="line-item"><span className="grow ellipsis" title={detail}><strong>{name}</strong><br /><span className="mono small faint">{detail}</span></span>
-    <button className="ghost icon small" aria-label={`编辑 ${name}`} title={`编辑 ${name}`} onClick={edit}><Pencil size={14} /></button>
-    {remove && <button className="ghost icon small" aria-label={`移除 ${name}`} title={`移除 ${name}`} onClick={remove}><Trash2 size={14} /></button>}
+  return <div className="config-item">
+    <div className="config-item-main">
+      <span className="config-item-name ellipsis" title={name}>{name}</span>
+      <span className="mono small faint ellipsis" title={detail}>{detail}</span>
+    </div>
+    <div className="actions">
+      <button className="ghost icon small" aria-label={`编辑 ${name}`} title={`编辑 ${name}`} onClick={edit}><Pencil size={14} /></button>
+      {remove && <button className="ghost icon small" aria-label={`移除 ${name}`} title={`移除 ${name}`} onClick={remove}><Trash2 size={14} /></button>}
+    </div>
   </div>;
 }
 
@@ -69,8 +75,8 @@ export function EnvironmentFields({ value, onWorkspace, settings, onSettings, co
       <div className="actions"><button className="small" onClick={() => setEditor({ type: 'repo' })}><Plus size={14} />添加联合仓库</button>
         {workspace.repositories.length > 0 && <button className="small" onClick={() => setEditor({ type: 'pin' })}>添加版本引用</button>}</div>
     </Setting></>}
-    <Setting label="工作区配置">
-      <details className="stack tight" open={error ? true : undefined}><summary>编辑完整 JSON</summary>
+    <Setting stacked label="工作区配置">
+      <details className="stack tight" open={error ? true : undefined}><summary className="small muted" style={{ cursor: 'pointer' }}>编辑完整 JSON</summary>
         <Textarea aria-label="联合工作区（JSON）" aria-invalid={Boolean(error)} className="code" rows={8} spellCheck={false} placeholder='{"primary":".","repositories":[],"pins":[],"services":{}}' value={value} onChange={event => onWorkspace(event.target.value)} />
       </details>{error && <p className="error-text" role="alert">{error}</p>}
     </Setting>
@@ -79,10 +85,10 @@ export function EnvironmentFields({ value, onWorkspace, settings, onSettings, co
     <Setting label="基础镜像" description="默认工作镜像含 Go、Node 和常用构建工具。">
       <input aria-label="基础镜像" className="code" placeholder={workbenchImage} value={settings.image} onChange={event => onSettings({ image: event.target.value })} />
     </Setting>
-    <Setting label="初始化脚本" description="构建镜像时执行，用于安装系统库和工具。">
+    <Setting stacked label="初始化脚本" description="构建镜像时执行，用于安装系统库和工具。">
       <Textarea aria-label="初始化脚本" className="code" rows={3} spellCheck={false} value={settings.environment} onChange={event => onSettings({ environment: event.target.value })} />
     </Setting>
-    <Setting label="独立验收脚本"><Textarea aria-label="独立验收脚本" className="code" rows={4} spellCheck={false} placeholder="sh scripts/acceptance.sh" value={settings.verifyScript} onChange={event => onSettings({ verifyScript: event.target.value })} /></Setting>
+    <Setting stacked label="独立验收脚本"><Textarea aria-label="独立验收脚本" className="code" rows={4} spellCheck={false} placeholder="sh scripts/acceptance.sh" value={settings.verifyScript} onChange={event => onSettings({ verifyScript: event.target.value })} /></Setting>
     {editor?.type === 'service' && <ServiceEditor {...controls} name={editor.name} />}
     {(editor?.type === 'repo' || editor?.type === 'primary') && <RepositoryEditor {...controls} primary={editor.type === 'primary'} entry={editor.type === 'repo' ? workspace.repositories.find(repo => repo.path === editor.path) : undefined} />}
     {editor?.type === 'pin' && <PinEditor {...controls} index={editor.index} />}

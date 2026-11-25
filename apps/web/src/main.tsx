@@ -108,8 +108,10 @@ function Sidebar({ open, compose, close, theme, toggleTheme }: { open: boolean; 
       <div className="nav-section grow">
         {projects.map(project => {
           const running = active(project.id);
-          return <NavLink key={project.id} className="nav-link" to={`/projects/${project.id}`} title={project.repo ?? project.localPath ?? ''}>
-            <span className={`project-dot ${project.paused ? 'paused' : running ? 'live' : ''}`} /><span className="ellipsis">{project.name}</span>
+          const dot = `project-dot ${project.paused ? 'paused' : running ? 'live' : ''}`;
+          return <NavLink key={project.id} className="nav-link" to={`/projects/${project.id}`} title={`${project.name}${project.repo ?? project.localPath ? ` · ${project.repo ?? project.localPath}` : ''}`}>
+            <span className="project-badge" aria-hidden="true">{project.name.trim().slice(0, 2).toUpperCase()}<span className={dot} /></span>
+            <span className={dot} /><span className="ellipsis">{project.name}</span>
             {project.paused ? <span className="side">暂停</span> : running > 0 && <span className="side">{running}</span>}
           </NavLink>;
         })}

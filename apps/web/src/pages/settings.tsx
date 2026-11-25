@@ -48,8 +48,8 @@ function ProviderForm({ provider, onClose }: { provider: Provider | null; onClos
         <div className="stack tight">
           {form.models.length > 0 && <div className="chips">{form.models.map(entry => <span key={entry} className="chip">{entry}
             <button aria-label={`移除 ${entry}`} onClick={() => setForm({ ...form, models: form.models.filter(other => other !== entry) })}><X size={12} /></button></span>)}</div>}
-          <div className="row">
-            <input className="code" placeholder="模型 ID，回车添加" value={model} onChange={event => setModel(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); add(); } }} />
+          <div className="row wrap">
+            <input className="code grow" style={{ minWidth: 180 }} placeholder="模型 ID，回车添加" value={model} onChange={event => setModel(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); add(); } }} />
             <button onClick={add}>添加</button>
             <button disabled={fetchModels.isPending || !form.baseUrl || !(form.apiKey || saved?.hasKey)} onClick={() => fetchModels.mutate()}>{fetchModels.isPending ? '获取中…' : '从供应商获取'}</button>
           </div>
@@ -75,7 +75,7 @@ function Models() {
   const remove = useMutation({ mutationFn: (id: string) => api(`/providers/${id}`, { method: 'DELETE' }), onSuccess: () => { toast('已删除'); void queryClient.invalidateQueries({ queryKey: ['providers'] }); } });
   const list = providers.data ?? [];
   return <div className="stack">
-    <div className="row" style={{ alignItems: 'flex-start' }}><p className="muted grow">任意 OpenAI / Anthropic 兼容的服务。agent 原生不支持的协议，autoship 在中间转换。</p>
+    <div className="row wrap" style={{ alignItems: 'flex-start' }}><p className="muted grow">任意 OpenAI / Anthropic 兼容的服务。agent 原生不支持的协议，autoship 在中间转换。</p>
       {list.length > 0 && <button onClick={() => setEditing('new')}><Plus size={15} />接一个模型</button>}</div>
     {providers.isPending ? <Skeleton rows={3} /> : list.length ? <div className="panel panel-list">{list.map(provider => { const result = results[provider.id]; return <div key={provider.id} className="item-row" style={{ alignItems: 'flex-start' }}>
       <KeyRound size={16} className="faint" style={{ marginTop: 2 }} />
@@ -114,13 +114,13 @@ function Agents() {
   const image = list[0]?.image;
   if (agents.isPending) return <Skeleton rows={4} />;
   return <div className="settings">
-    <SettingsGroup title="Docker 工作镜像">
+    <SettingsGroup compact title="Docker 工作镜像">
       <Setting label={<span className="row"><Boxes size={15} />{image?.name}</span>} description="node 24、go、python、ripgrep 和下面的 agent。每个会话一个容器，只挂载这次运行的仓库副本。">
-        <div className="row">{image && <Badge tone={image.built ? 'ok' : 'signal'}>{image.built ? '已构建' : '未构建'}</Badge>}
+        <div className="row wrap">{image && <Badge tone={image.built ? 'ok' : 'signal'}>{image.built ? '已构建' : '未构建'}</Badge>}
           <button className="small" disabled={start.isPending || !!job} onClick={() => start.mutate('/agents/image')}>{image?.built ? '重新构建' : '构建'}</button></div>
       </Setting>
     </SettingsGroup>
-    <SettingsGroup title="Agents">
+    <SettingsGroup compact title="Agents">
       {list.map(agent => <Setting key={agent.id} label={agent.name} description={<>原生协议：{agent.protocols.join('、')}{agent.host.path && <><br /><span className="mono">{agent.host.path}</span>{!agent.host.managed && '（系统已有）'}</>}</>}>
         <div className="row wrap"><Badge tone={agent.host.installed ? 'ok' : 'muted'}>{agent.host.installed ? `宿主机 ${agent.host.version ?? ''}` : '宿主机未安装'}</Badge>
           <button className="small" disabled={start.isPending || !!job} onClick={() => start.mutate(`/agents/${agent.id}/install`)}>{agent.host.installed ? '重新安装' : '安装到宿主机'}</button></div>

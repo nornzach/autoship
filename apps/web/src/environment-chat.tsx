@@ -31,13 +31,13 @@ export function EnvironmentChat({ context, draft, onDraft }: { context: Environm
       setInput('');
     } });
   }
-  return <Setting label="和 Agent 配置环境" description="说出仓库、依赖或想验证的行为，可以继续追问和修改。建议会填入下方表单，保存后生效。">
-    {messages.length > 0 && <div className="environment-chat" role="log" aria-label="环境对话记录" ref={log}>{messages.map((turn, index) => <div key={index}>
-      <strong className="small">{turn.role === 'user' ? '你' : 'Agent'}</strong><Markdown>{turn.content}</Markdown>
+  return <Setting stacked label="和 Agent 配置环境" description="说出仓库、依赖或想验证的行为，可以继续追问和修改。建议会填入下方表单，保存后生效。">
+    {messages.length > 0 && <div className="environment-chat" role="log" aria-label="环境对话记录" ref={log}>{messages.map((turn, index) => <div key={index} className={`env-turn ${turn.role}`}>
+      <strong className="tiny faint">{turn.role === 'user' ? '你' : 'Agent'}</strong><Markdown>{turn.content}</Markdown>
     </div>)}</div>}
     <Textarea aria-label="环境需求" rows={2} placeholder={messages.length ? '继续描述要调整的地方…' : '描述项目需要怎样的开发和测试环境…'} value={input} disabled={chat.isPending}
       onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); send(); } }} />
-    <div><button className="small" disabled={!draft || chat.isPending || (!input.trim() && !suggestFromRepo)} onClick={send}><Send size={14} />{chat.isPending ? 'Agent 正在整理…' : suggestFromRepo ? '根据仓库建议' : '发送给 Agent'}</button></div>
+    <div className="row wrap"><button className="small" disabled={!draft || chat.isPending || (!input.trim() && !suggestFromRepo)} onClick={send}><Send size={14} />{chat.isPending ? 'Agent 正在整理…' : suggestFromRepo ? '根据仓库建议' : '发送给 Agent'}</button></div>
     {(notice || chat.error) && <p className="error-text" role="alert">{notice || errorText(chat.error)}</p>}
   </Setting>;
 }

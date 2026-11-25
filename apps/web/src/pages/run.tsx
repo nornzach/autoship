@@ -326,11 +326,20 @@ function ActionList({ actions }: { actions: Action[] }) {
   return <div>{actions.map(action => {
     const Icon = actionIcon[action.kind];
     const tone = action.status === 'done' ? 'tone-ok' : action.status === 'failed' || action.status === 'rejected' ? 'tone-bad' : action.status === 'proposed' ? 'tone-signal' : 'faint';
-    return <div key={action.id} className="line-item">
-      <Icon size={14} className={tone} /><span className="ellipsis">{actionLabel[action.kind]}{typeof action.payload.tag === 'string' && ` · ${action.payload.tag}`}{typeof action.payload.repository === 'string' && ` · ${action.payload.repository}`}</span><span className="faint small">{state(action)}</span>
-      {typeof action.result?.url === 'string' && <a className="link small" href={action.result.url} target="_blank" rel="noreferrer">打开</a>}
-      {action.kind === 'release' && Array.isArray(action.result?.workflows) && action.result.workflows.length > 0 && <details className="small"><summary>构建记录</summary>
-        {action.result.workflows.map(build => <div key={build.id}><a className="link" href={build.url} target="_blank" rel="noreferrer">{String(build.workflow)} #{build.id} · 第 {build.attempt} 次</a></div>)}</details>}
+    const title = `${actionLabel[action.kind]}${typeof action.payload.tag === 'string' ? ` · ${action.payload.tag}` : ''}${typeof action.payload.repository === 'string' ? ` · ${action.payload.repository}` : ''}`;
+    const label = state(action);
+    return <div key={action.id} className="action-item">
+      <div className="action-item-top">
+        <Icon size={14} className={tone} />
+        <span className="ellipsis grow" title={title}>{title}</span>
+        {typeof action.result?.url === 'string' && <a className="link small nowrap" href={action.result.url} target="_blank" rel="noreferrer">打开</a>}
+      </div>
+      {label && <div className="action-item-sub">{label}</div>}
+      {action.kind === 'release' && Array.isArray(action.result?.workflows) && action.result.workflows.length > 0 && <div className="action-item-sub">
+        <details><summary><ChevronRight size={12} />构建记录（{action.result.workflows.length}）</summary>
+          <div>{action.result.workflows.map(build => <div key={build.id}><a className="link" href={build.url} target="_blank" rel="noreferrer">{String(build.workflow)} #{build.id} · 第 {build.attempt} 次</a></div>)}</div>
+        </details>
+      </div>}
     </div>;
   })}</div>;
 }
@@ -455,10 +464,10 @@ function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void
         : <Badge>{run.status === 'running' ? '运行中' : run.status === 'queued' ? '排队' : '未执行'}</Badge>}>
       {verification && <dl className="kv">
         <dt>环境</dt><dd>{verification.execution === 'docker' ? 'Docker' : '宿主机'}</dd>
-        {run.verify?.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt>实测 · {repo.path}</dt><dd title={repo.sha} className="mono small">{repo.sha.slice(0, 12)}</dd></div>)}
+        {run.verify?.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt title={`实测 · ${repo.path}`}>实测 · {repo.path}</dt><dd title={repo.sha} className="mono small">{repo.sha.slice(0, 12)}</dd></div>)}
         {run.verify && !run.verify.repositories?.length && <><dt>实测版本</dt><dd>旧记录未保存提交，交付前会补验</dd></>}
         {verification.execution === 'docker' && <><dt>镜像</dt><dd className="mono small" title={run.verify?.image ?? verification.image}>{verification.image}{run.verify?.image && run.verify.image !== verification.image && ` · ${run.verify.image.slice(0, 19)}`}</dd></>}
-        {verification.services.map(service => <div key={service.name} style={{ display: 'contents' }}><dt>{service.name}</dt>
+        {verification.services.map(service => <div key={service.name} style={{ display: 'contents' }}><dt title={service.name}>{service.name}</dt>
           <dd className="mono small" title={run.verify?.serviceImages?.[service.name] ?? service.image}>{service.image}</dd></div>)}
       </dl>}
       {run.verify?.commands.map(command => <More key={command.command} label={command.exitCode === 0 ? `通过 · ${duration(command.durationMs)}` : '未通过'}>
@@ -477,8 +486,8 @@ function Facts({ detail, onCompare }: { detail: RunDetail; onCompare: () => void
         <dt>Agent</dt><dd>{run.agent ? agentName[run.agent] : '—'}{run.model ? ` · ${run.model}` : ''}{provider ? <span className="faint"> · {provider.name}</span> : ''}</dd>
         <dt>会话环境</dt><dd>{(sessions.at(-1)?.execution ?? run.execution) === 'docker' ? 'Docker' : '宿主机'}</dd>
         {run.branch && <><dt>分支</dt><dd className="mono small">{run.branch}</dd></>}
-        {run.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt>基线 · {repo.path}</dt><dd title={repo.baseSha} className="mono small">{repo.repo ?? repo.localPath} @ {repo.baseSha.slice(0, 12)}</dd></div>)}
-        {actions.filter(action => action.kind === 'merge' && action.status === 'done' && typeof action.result?.sha === 'string').map(action => <div key={action.id} style={{ display: 'contents' }}><dt>已合并 · {String(action.payload.path ?? '.')}</dt><dd className="mono small" title={String(action.result!.sha)}>{String(action.result!.sha).slice(0, 12)}</dd></div>)}
+        {run.repositories?.map(repo => <div key={repo.path} style={{ display: 'contents' }}><dt title={`基线 · ${repo.path}`}>基线 · {repo.path}</dt><dd title={repo.baseSha} className="mono small">{repo.repo ?? repo.localPath} @ {repo.baseSha.slice(0, 12)}</dd></div>)}
+        {actions.filter(action => action.kind === 'merge' && action.status === 'done' && typeof action.result?.sha === 'string').map(action => <div key={action.id} style={{ display: 'contents' }}><dt title={`已合并 · ${String(action.payload.path ?? '.')}`}>已合并 · {String(action.payload.path ?? '.')}</dt><dd className="mono small" title={String(action.result!.sha)}>{String(action.result!.sha).slice(0, 12)}</dd></div>)}
         {run.baseSha && <><dt>基线</dt><dd className="mono small">{run.baseSha.slice(0, 10)}</dd></>}
         <dt>用量</dt><dd>{tokens(run.usage.inputTokens)} 入 · {tokens(run.usage.outputTokens)} 出{run.usage.cacheReadTokens ? ` · ${tokens(run.usage.cacheReadTokens)} 缓存` : ''}{run.usage.costUsd ? ` · ${money(run.usage.costUsd)}` : ''}</dd>
         <dt>开始</dt><dd>{ago(run.createdAt)}</dd>
@@ -510,6 +519,7 @@ export function RunPage() {
   const { events, streaming } = useRunEvents(runId);
   const [replay, setReplay] = useState(false);
   const [compare, setCompare] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(true);
   const cancel = useMutation({ mutationFn: () => api(`/runs/${runId}/cancel`, { body: {} }), onSuccess: () => { toast('已停止'); void queryClient.invalidateQueries({ queryKey: ['run', runId] }); } });
   const again = useMutation({ mutationFn: () => api<{ runId: string }>(`/runs/${runId}/retry`, { body: {} }), onSuccess: ({ runId: next }) => navigate(`/runs/${next}`) });
   const bottom = useRef<HTMLDivElement>(null);
@@ -543,7 +553,7 @@ export function RunPage() {
           {run.replayOf && <Badge>重放</Badge>}
         </div>
       </div>
-      <div className="row">
+      <div className="row wrap">
         {run.decision && run.baseSha && !run.replayOf && !live && <button className="ghost" onClick={() => setReplay(true)}><Repeat size={15} />重放</button>}
         <button className="ghost" onClick={() => { window.location.href = `/api/runs/${run.id}/bundle`; }}><Download size={15} />导出</button>
         {live && <button className="danger" onClick={() => cancel.mutate()} disabled={cancel.isPending}><Square size={13} fill="currentColor" />停止</button>}
@@ -555,7 +565,15 @@ export function RunPage() {
       <div>
         <Attention detail={detail.data} />
         {(again.error || cancel.error) && <p className="error-text" role="alert">{errorText(again.error ?? cancel.error)}</p>}
-        {!live && <section className="summary"><div className="summary-head"><h2>总结</h2><CopyButton text={detail.data.brief} /></div><Markdown>{detail.data.brief}</Markdown></section>}
+        {!live && <section className={`summary ${summaryOpen ? 'open' : ''}`}>
+          <div className="summary-head">
+            <button type="button" className="summary-toggle" aria-expanded={summaryOpen} onClick={() => setSummaryOpen(open => !open)}>
+              <ChevronRight size={13} className="summary-chevron" /><h2>总结</h2>
+            </button>
+            <CopyButton text={detail.data.brief} />
+          </div>
+          {summaryOpen && <Markdown>{detail.data.brief}</Markdown>}
+        </section>}
         <div className="section-label">{live && <span className="live-dot" />}过程</div>
         <Timeline events={events} streaming={streaming} running={run.status === 'running'} />
         {live && item.kind !== 'acceptance' && <InterjectBar runId={run.id} running={run.status === 'running'} />}
