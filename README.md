@@ -14,6 +14,8 @@
 
 需要 Node.js 24+、MySQL 8.4。用 Docker 执行时还需要 Docker（macOS 上可以用 colima）。
 
+一键启动：macOS 双击 `start.command`，Linux 在终端运行 `./start.sh`（或双击 `autoship.desktop`）。脚本会装依赖、构建、启动，并打开页面。本机没有 MySQL 时，用 Docker 自动起一个（容器 `autoship-mysql`，数据在卷 `autoship-mysql`）；Docker 没开时会尝试启动 colima / Docker Desktop。已有 MySQL 或设了 `DATABASE_URL` 就直接用。
+
 ```bash
 npm install
 npm run build

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=autoship
+Comment=启动 autoship
+Exec=sh -c 'cd "$(dirname "%k")" && exec ./start.sh'
+Terminal=true
+Categories=Development;
