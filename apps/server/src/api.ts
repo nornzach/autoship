@@ -11,7 +11,7 @@ import { githubRepository, imageReference, workspaceSchema } from '../../../pack
 import { environmentChatSchema } from '../../../packages/contracts/src/environment.js';
 import { executionProject, regressionChecks } from './acceptance.js';
 import { adapter, adapters, agentIds, hostVersion, installOnHost } from './agents.js';
-import { authenticated, checkPassword, closeSession, initialized, openSession, setPassword } from './auth.js';
+import { authenticated, checkPassword, closeSession, initialized, openSession, revokeOtherSessions, setPassword } from './auth.js';
 import { composeBrief } from './brief.js';
 import { writeBundle } from './bundle.js';
 import { exec, rows } from './db.js';
@@ -47,11 +47,15 @@ const text = (value: unknown, name: string, max = 100_000) => {
 };
 
 const jobs = new Map<string, Job>();
-function startJob(title: string, work: (log: (text: string) => void) => Promise<void>) {
-  const job: Job = { id: randomUUID(), title, status: 'running', log: '' };
+function startJob(key: string, title: string, work: (log: (text: string) => void) => Promise<void>) {
+  for (const existing of jobs.values()) {
+    if (existing.key === key && existing.status === 'running') return existing;
+  }
+  const job: Job = { id: randomUUID(), key, title, status: 'running', log: '', startedAt: new Date().toISOString(), finishedAt: null };
   jobs.set(job.id, job);
   const log = (chunk: string) => { job.log = (job.log + chunk).slice(-200_000); };
-  work(log).then(() => { job.status = 'done'; }, error => { job.status = 'failed'; log(`\n${error instanceof Error ? error.message : error}\n`); });
+  const cleanup = () => { job.finishedAt = new Date().toISOString(); setTimeout(() => jobs.delete(job.id), 10 * 60_000).unref(); };
+  work(log).then(() => { job.status = 'done'; cleanup(); }, error => { job.status = 'failed'; log(`\n${error instanceof Error ? error.message : error}\n`); cleanup(); });
   return job;
 }
 
@@ -146,7 +150,7 @@ function validChannel(body: any, existing: { kind: ChannelKind; secrets: string[
   const config: Record<string, string> = {};
   for (const field of channelKinds[kind].fields) {
     const value = typeof body?.config?.[field.key] === 'string' ? body.config[field.key].trim() : '';
-    if (!value && !(field.secret && existing?.secrets.includes(field.key))) fail(400, `填写${field.label}`);
+    if (!value && !field.optional && !(field.secret && existing?.secrets.includes(field.key))) fail(400, `填写${field.label}`);
     if (value && field.type === 'url' && !/^https?:\/\/[^\s]+$/.test(value)) fail(400, `${field.label}不是合法地址`);
     config[field.key] = value;
   }
@@ -159,7 +163,9 @@ function validChannel(body: any, existing: { kind: ChannelKind; secrets: string[
 function validProvider(body: any): ProviderInput {
   const protocol = protocols.find(candidate => candidate === body?.protocol) ?? fail(400, '协议不正确');
   const baseUrl = text(body?.baseUrl, 'Base URL', 500);
-  try { new URL(baseUrl); } catch { fail(400, 'Base URL 不是合法地址'); }
+  let parsed: URL;
+  try { parsed = new URL(baseUrl); } catch { fail(400, 'Base URL 不是合法地址'); }
+  if (parsed!.protocol !== 'http:' && parsed!.protocol !== 'https:') fail(400, 'Base URL 要以 http:// 或 https:// 开头');
   return {
     name: text(body?.name, '名称', 100), protocol: protocol as Protocol, baseUrl,
     models: Array.isArray(body?.models) ? body.models.map(String) : [], ...(typeof body?.apiKey === 'string' && body.apiKey.trim() ? { apiKey: body.apiKey.trim() } : {}),
@@ -189,15 +195,25 @@ async function probe(provider: NonNullable<Awaited<ReturnType<typeof getProvider
   return { ok: true, message: `${Date.now() - started} ms · ${payload.slice(0, 160)}` };
 }
 
-async function remoteModels(provider: NonNullable<Awaited<ReturnType<typeof getProvider>>>) {
+async function remoteModels(provider: { protocol: Protocol; baseUrl: string; apiKey: string }) {
+  const baseUrl = provider.baseUrl.trim().replace(/\/+$/, '');
   const anthropic = provider.protocol === 'anthropic-messages';
-  const response = await fetch(anthropic ? `${provider.baseUrl}/v1/models` : `${provider.baseUrl}/models`, {
+  const response = await fetch(anthropic ? `${baseUrl}/v1/models` : `${baseUrl}/models`, {
     headers: anthropic ? { 'x-api-key': provider.apiKey, authorization: `Bearer ${provider.apiKey}`, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${provider.apiKey}` },
     signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) fail(502, `获取模型列表失败：HTTP ${response.status}`);
   const payload = await response.json() as { data?: { id: string }[]; models?: { name?: string; id?: string }[] };
   return (payload.data ?? payload.models ?? []).map(model => String((model as any).id ?? (model as any).name)).filter(Boolean).sort();
+}
+
+async function canAutoOnboard(project: Project) {
+  const { execution, triage, image } = project.settings;
+  if (execution === 'docker') {
+    if (!triage.model.providerId || !triage.model.model) return false;
+    return imageExists(image);
+  }
+  return Boolean(await hostVersion(adapter(triage.agent)));
 }
 
 async function agentStatuses(): Promise<AgentStatus[]> {
@@ -220,6 +236,8 @@ async function settings(): Promise<Settings> {
   return {
     github: { mode: setting.mode, hasToken: Boolean(setting.token), login },
     maxConcurrentRuns: await getSetting('maxConcurrentRuns', 3),
+    maxRunCostUsd: await getSetting<number | null>('maxRunCostUsd', null),
+    maxDailyCostUsd: await getSetting<number | null>('maxDailyCostUsd', null),
     gitAuthor: await getSetting('gitAuthor', { name: 'autoship', email: 'autoship@users.noreply.github.com' }),
     publicUrl: await getSetting('publicUrl', ''),
     defaultPublicUrl: defaultPublicUrl(),
@@ -254,20 +272,34 @@ async function startAcceptance(project: Project) {
   return { runId };
 }
 
-function stream(request: FastifyRequest, reply: FastifyReply) {
+function stream(request: FastifyRequest<{ Querystring: { runId?: string } }>, reply: FastifyReply) {
+  const runId = request.query?.runId?.trim() || null;
   reply.hijack();
   reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
   reply.raw.write(': connected\n\n');
-  const send = (event: LiveEvent) => reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
-  const ping = setInterval(() => reply.raw.write(': ping\n\n'), 20_000);
+  const send = (event: LiveEvent) => {
+    if (runId) {
+      if (event.runId !== runId) return;
+    } else if (event.kind === 'delta' || event.kind === 'event' && !['action', 'phase', 'session', 'note', 'error'].includes(event.event.type)) {
+      return;
+    }
+    if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+  const ping = setInterval(() => { if (!reply.raw.destroyed) reply.raw.write(': ping\n\n'); }, 20_000);
   bus.on('live', send);
   request.raw.on('close', () => { clearInterval(ping); bus.off('live', send); });
 }
 
 export function registerApi(app: FastifyInstance) {
-  app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
+  app.setErrorHandler((error: Error & { statusCode?: number; code?: string }, _request, reply) => {
     const status = error instanceof HttpError ? error.status : error.statusCode ?? 500;
-    if (status >= 500) console.error(error);
+    if (status >= 500) {
+      console.error(error);
+      const message = error instanceof HttpError ? error.message
+        : error.code?.startsWith('ER_') || error.code === 'ECONNREFUSED' ? '数据库暂时不可用，请检查 MySQL 连接后重试'
+        : '服务处理请求时出错，请稍后重试';
+      return reply.code(status).send({ error: message });
+    }
     reply.code(status).send({ error: error.message });
   });
 
@@ -285,8 +317,17 @@ export function registerApi(app: FastifyInstance) {
     await openSession(request, reply);
     return { ok: true };
   });
+  const loginFailures = new Map<string, { count: number; until: number }>();
   app.post('/api/auth/login', async (request, reply) => {
-    if (!await checkPassword(String((request.body as any)?.password ?? ''))) fail(401, '密码不对');
+    const ip = request.ip;
+    const state = loginFailures.get(ip);
+    if (state && state.until > Date.now()) fail(429, '密码错误次数过多，请一分钟后再试');
+    if (!await checkPassword(String((request.body as any)?.password ?? ''))) {
+      const count = (state && state.until <= Date.now() ? 0 : state?.count ?? 0) + 1;
+      loginFailures.set(ip, { count, until: count >= 10 ? Date.now() + 60_000 : 0 });
+      fail(401, '密码不对');
+    }
+    loginFailures.delete(ip);
     await openSession(request, reply);
     return { ok: true };
   });
@@ -297,7 +338,11 @@ export function registerApi(app: FastifyInstance) {
 
   app.get('/api/stream', stream);
   app.get('/api/monitor', async () => monitor());
-  app.get<{ Querystring: { projectId?: string } }>('/api/inbox', async request => listInbox({ ...(request.query.projectId ? { projectId: request.query.projectId } : {}) }));
+  app.get<{ Querystring: { projectId?: string; q?: string; limit?: string } }>('/api/inbox', async request => listInbox({
+    ...(request.query.projectId ? { projectId: request.query.projectId } : {}),
+    ...(request.query.q ? { q: request.query.q } : {}),
+    ...(request.query.limit ? { limit: Number(request.query.limit) } : {}),
+  }));
 
   app.get('/api/projects', async () => listProjects());
   app.post('/api/projects/detect', async request => {
@@ -323,10 +368,14 @@ export function registerApi(app: FastifyInstance) {
       brief: typeof body.brief === 'string' ? body.brief : '',
     }, base).catch((error: Error) => { if (error.message.includes('Duplicate')) fail(409, '项目名称已存在'); throw error; });
     const created = (await getProject(id))!;
-    const onboard = await triggerSystemRun(created, 'onboarding', '项目历史深度分析与初始化', '自动分析仓库 Git 历史、维护记录、代码架构与习惯，生成项目说明、规则与专有记忆。');
-    touched(onboard.runId, created.id);
+    let onboardingRunId: string | null = null;
+    if (await canAutoOnboard(created)) {
+      const onboard = await triggerSystemRun(created, 'onboarding', '项目历史深度分析与初始化', '自动分析仓库 Git 历史、维护记录、代码架构与习惯，生成项目说明、规则与专有记忆。');
+      touched(onboard.runId, created.id);
+      onboardingRunId = onboard.runId;
+    }
     if (created.repo) void syncProject(created.id).catch(error => request.log.warn({ err: error }, '创建后拉取 GitHub 失败'));
-    return { ...created, onboardingRunId: onboard.runId };
+    return { ...created, onboardingRunId };
   });
   app.get<{ Params: { id: string } }>('/api/projects/:id', async request => need(await getProject(request.params.id), '项目不存在'));
   app.post<{ Params: { id: string } }>('/api/projects/:id/verify', async request =>
@@ -448,7 +497,8 @@ export function registerApi(app: FastifyInstance) {
   app.get<{ Params: { id: string }; Querystring: { after?: string } }>('/api/runs/:id/events', async request =>
     eventsAfter(request.params.id, Number(request.query.after ?? 0)));
   app.get<{ Params: { id: string } }>('/api/runs/:id/diff', async (request, reply) => {
-    const patch = await readFile(path.join(runDir(request.params.id), 'diff.patch'), 'utf8').catch(() => '');
+    const run = need(await getRun(request.params.id), '运行不存在');
+    const patch = await readFile(path.join(runDir(run.id), 'diff.patch'), 'utf8').catch(() => '');
     return reply.type('text/plain; charset=utf-8').send(patch);
   });
   app.get<{ Params: { id: string } }>('/api/runs/:id/bundle', async (request, reply) => {
@@ -524,6 +574,11 @@ export function registerApi(app: FastifyInstance) {
       note = message ? note : `跳过「${run.steps.at(-1)?.name ?? '节点'}」，继续`;
     } else if (waiting === 'step_failed' && queue) {
       await patchRun(run.id, { status: 'queued', phase: 'step', waiting: null });
+    } else if (waiting === 'budget') {
+      await patchRun(run.id, { status: 'queued', waiting: null });
+      await record(run.id, 'note', { kind: 'budget_override', message: message ? `维护者放行费用上限并继续：${message}` : '维护者放行本次费用上限，继续运行' });
+      touched(run.id, run.projectId);
+      return { runId: run.id };
     } else {
       fail(409, '当前状态不能重试');
     }
@@ -569,6 +624,18 @@ export function registerApi(app: FastifyInstance) {
   });
 
   app.get('/api/providers', async () => listProviders());
+  app.post('/api/providers/preview-models', async request => {
+    const body = request.body as { id?: string | null; protocol?: string; baseUrl?: string; apiKey?: string };
+    const protocol = protocols.find(candidate => candidate === body?.protocol) ?? fail(400, '协议不正确');
+    const baseUrl = text(body?.baseUrl, 'Base URL', 500);
+    let parsed: URL;
+    try { parsed = new URL(baseUrl); } catch { fail(400, 'Base URL 不是合法地址'); }
+    if (parsed!.protocol !== 'http:' && parsed!.protocol !== 'https:') fail(400, 'Base URL 要以 http:// 或 https:// 开头');
+    let apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey && body?.id) apiKey = (await getProvider(body.id))?.apiKey ?? '';
+    if (!apiKey) fail(400, '请先填写 API Key');
+    return remoteModels({ protocol: protocol as Protocol, baseUrl, apiKey });
+  });
   app.post('/api/providers', async request => {
     const id = await saveProvider(null, validProvider(request.body));
     return (await listProviders()).find(provider => provider.id === id);
@@ -593,14 +660,15 @@ export function registerApi(app: FastifyInstance) {
   app.get('/api/agents', async () => agentStatuses());
   app.post<{ Params: { id: string } }>('/api/agents/:id/install', async request => {
     const agent = adapter(request.params.id);
-    return startJob(`在宿主机安装 ${agent.name}`, log => installOnHost(agent, log));
+    return startJob(`install:${agent.id}`, `在宿主机安装 ${agent.name}`, log => installOnHost(agent, log));
   });
-  app.post('/api/agents/image', async () => startJob('构建 Docker 工作镜像', buildWorkbench));
+  app.post('/api/agents/image', async () => startJob('image:workbench', '构建 Docker 工作镜像', buildWorkbench));
+  app.get('/api/jobs', async () => [...jobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)));
   app.get<{ Params: { id: string } }>('/api/jobs/:id', async request => need(jobs.get(request.params.id), '任务不存在'));
 
   app.get('/api/settings', async () => settings());
   app.patch('/api/settings', async request => {
-    const body = request.body as { github?: { mode?: string; token?: string }; maxConcurrentRuns?: number; gitAuthor?: { name?: string; email?: string }; publicUrl?: string };
+    const body = request.body as { github?: { mode?: string; token?: string }; maxConcurrentRuns?: number; maxRunCostUsd?: number | null; maxDailyCostUsd?: number | null; gitAuthor?: { name?: string; email?: string }; publicUrl?: string };
     if (body?.github) {
       const current = await getSetting<github.GithubSetting>('github', { mode: 'gh' });
       const mode = ['gh', 'token', 'none'].includes(String(body.github.mode)) ? body.github.mode as github.GithubSetting['mode'] : current.mode;
@@ -608,6 +676,16 @@ export function registerApi(app: FastifyInstance) {
       github.forgetGithubToken();
     }
     if (Number.isInteger(body?.maxConcurrentRuns)) await setSetting('maxConcurrentRuns', Math.min(Math.max(body.maxConcurrentRuns!, 1), 20));
+    if (body?.maxRunCostUsd !== undefined) {
+      const cap = body.maxRunCostUsd === null ? null : Number(body.maxRunCostUsd);
+      if (cap !== null && (!Number.isFinite(cap) || cap <= 0)) fail(400, '单次费用上限需大于 0，或留空表示不限制');
+      await setSetting('maxRunCostUsd', cap);
+    }
+    if (body?.maxDailyCostUsd !== undefined) {
+      const cap = body.maxDailyCostUsd === null ? null : Number(body.maxDailyCostUsd);
+      if (cap !== null && (!Number.isFinite(cap) || cap <= 0)) fail(400, '每日费用上限需大于 0，或留空表示不限制');
+      await setSetting('maxDailyCostUsd', cap);
+    }
     if (body?.gitAuthor?.name?.trim() && body.gitAuthor.email?.trim()) await setSetting('gitAuthor', { name: body.gitAuthor.name.trim(), email: body.gitAuthor.email.trim() });
     if (typeof body?.publicUrl === 'string') {
       const url = body.publicUrl.trim().replace(/\/+$/, '');
@@ -615,6 +693,15 @@ export function registerApi(app: FastifyInstance) {
       await setSetting('publicUrl', url);
     }
     return settings();
+  });
+  app.post('/api/settings/password', async request => {
+    const body = request.body as { currentPassword?: string; newPassword?: string };
+    if (!await checkPassword(String(body?.currentPassword ?? ''))) fail(401, '当前密码不对');
+    const next = text(body?.newPassword, '新密码', 200);
+    if (next.length < 8) fail(400, '新密码至少 8 位');
+    await setPassword(next);
+    await revokeOtherSessions(request);
+    return { ok: true };
   });
 }
 

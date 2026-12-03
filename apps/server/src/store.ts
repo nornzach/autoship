@@ -590,9 +590,12 @@ export async function deleteChannel(projectId: string, id: string) {
 }
 
 export async function claimNotification(runId: string, channelId: string, key: string) {
-  const result = await exec(`INSERT IGNORE INTO notifications (id, run_id, channel_id, dedupe_key, status) VALUES (?, ?, ?, ?, 'sending')`,
+  const inserted = await exec(`INSERT IGNORE INTO notifications (id, run_id, channel_id, dedupe_key, status) VALUES (?, ?, ?, ?, 'sending')`,
     [randomUUID(), runId, channelId, key]);
-  return result.affectedRows === 1;
+  if (inserted.affectedRows === 1) return true;
+  const retried = await exec(`UPDATE notifications SET status = 'sending', error = NULL WHERE run_id = ? AND channel_id = ? AND dedupe_key = ? AND status = 'failed'`,
+    [runId, channelId, key]);
+  return retried.affectedRows === 1;
 }
 
 export async function finishNotification(runId: string, channelId: string, key: string, error: string | null) {
@@ -600,11 +603,29 @@ export async function finishNotification(runId: string, channelId: string, key: 
     [error ? 'failed' : 'sent', error, runId, channelId, key]);
 }
 
-export async function listInbox(filter: { projectId?: string; limit?: number } = {}): Promise<InboxEntry[]> {
+export async function listInbox(filter: { projectId?: string; q?: string; limit?: number } = {}): Promise<InboxEntry[]> {
+  const limit = Math.min(Math.max(Number(filter.limit) || 200, 1), 1000);
+  const q = filter.q?.trim() ?? '';
+  const where = ['r.replay_of IS NULL'];
+  const params: unknown[] = [];
+  if (filter.projectId) { where.push('r.project_id = ?'); params.push(filter.projectId); }
+  if (q) {
+    const num = q.replace(/^#/, '');
+    const like = `%${q}%`;
+    if (/^\d+$/.test(num)) {
+      where.push(`(i.number = ? OR i.title LIKE ? OR COALESCE(r.decision->>'$.title', '') LIKE ? OR p.name LIKE ?)`);
+      params.push(Number(num), like, like, like);
+    } else {
+      where.push(`(i.title LIKE ? OR COALESCE(r.decision->>'$.title', '') LIKE ? OR p.name LIKE ?)`);
+      params.push(like, like, like);
+    }
+  }
+  params.push(limit);
   const found = await rows(`${runSelect}
+    JOIN items i ON i.id = r.item_id
     JOIN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, id DESC) AS pos FROM runs WHERE replay_of IS NULL) ranked WHERE pos = 1) l
-    ON l.id = r.id WHERE r.replay_of IS NULL ${filter.projectId ? 'AND r.project_id = ?' : ''}
-    ORDER BY r.updated_at DESC LIMIT ?`, filter.projectId ? [filter.projectId, filter.limit ?? 200] : [filter.limit ?? 200]);
+    ON l.id = r.id WHERE ${where.join(' AND ')}
+    ORDER BY r.updated_at DESC LIMIT ?`, params);
   if (!found.length) return [];
   const runs = found.map(toRun);
   const items = await rows(`SELECT id, source, kind, number, title, author, url FROM items WHERE id IN (?)`, [runs.map(run => run.itemId)]);
@@ -626,23 +647,33 @@ export async function liveRuns() {
     FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.status IN ('queued', 'running') ORDER BY r.created_at`);
   const runs = live.map(toRun);
   if (!runs.length) return [];
-  const [items, sessions] = await Promise.all([
+  const runIds = runs.map(run => run.id);
+  const [items, sessions, activities, startedEvents] = await Promise.all([
     rows('SELECT id, title, kind FROM items WHERE id IN (?)', [runs.map(run => run.itemId)]),
-    rows(`SELECT * FROM sessions WHERE run_id IN (?) AND status = 'running'`, [runs.map(run => run.id)]),
+    rows(`SELECT * FROM sessions WHERE run_id IN (?) AND status = 'running'`, [runIds]),
+    rows(`SELECT e.run_id, e.type, e.data, e.created_at FROM run_events e
+      JOIN (SELECT run_id, MAX(seq) AS seq FROM run_events WHERE run_id IN (?) AND type IN ('tool', 'command', 'phase', 'message', 'note', 'action') GROUP BY run_id) latest
+      ON latest.run_id = e.run_id AND latest.seq = e.seq`, [runIds]),
+    rows(`SELECT e.run_id, e.data FROM run_events e
+      JOIN (SELECT run_id, MAX(seq) AS seq FROM run_events WHERE run_id IN (?) AND type = 'session' GROUP BY run_id) latest
+      ON latest.run_id = e.run_id AND latest.seq = e.seq`, [runIds]),
   ]);
-  const activity = await Promise.all(runs.map(run => row(`SELECT type, data, created_at FROM run_events WHERE run_id = ?
-    AND type IN ('tool', 'command', 'phase', 'message', 'note', 'action') ORDER BY seq DESC LIMIT 1`, [run.id])));
-  const started = await Promise.all(runs.map(run => row(`SELECT data FROM run_events WHERE run_id = ? AND type = 'session' ORDER BY seq DESC LIMIT 1`, [run.id])));
   const byItem = new Map(items.map(item => [item.id, item]));
-  return runs.map((run, index) => ({
-    run,
-    title: run.decision?.title ?? byItem.get(run.itemId)?.title ?? '',
-    kind: byItem.get(run.itemId)?.kind as Item['kind'] | undefined,
-    leaseUntil: iso(live[index]!.lease_until), phaseStartedAt: iso(live[index]!.phase_started),
-    session: sessions.filter(session => session.run_id === run.id).map(toSession).at(-1) ?? null,
-    label: (started[index]?.data?.label as string | undefined) ?? null,
-    activity: activity[index] ? { type: activity[index]!.type as string, data: activity[index]!.data as Record<string, any>, at: iso(activity[index]!.created_at)! } : null,
-  }));
+  const byActivity = new Map(activities.map(entry => [entry.run_id as string, entry]));
+  const byStarted = new Map(startedEvents.map(entry => [entry.run_id as string, entry]));
+  return runs.map((run, index) => {
+    const act = byActivity.get(run.id);
+    const start = byStarted.get(run.id);
+    return {
+      run,
+      title: run.decision?.title ?? byItem.get(run.itemId)?.title ?? '',
+      kind: byItem.get(run.itemId)?.kind as Item['kind'] | undefined,
+      leaseUntil: iso(live[index]!.lease_until), phaseStartedAt: iso(live[index]!.phase_started),
+      session: sessions.filter(session => session.run_id === run.id).map(toSession).at(-1) ?? null,
+      label: (start?.data?.label as string | undefined) ?? null,
+      activity: act ? { type: act.type as string, data: act.data as Record<string, any>, at: iso(act.created_at)! } : null,
+    };
+  });
 }
 
 export async function waitingCount() {
@@ -662,11 +693,18 @@ export async function recentDecisions(projectId: string, excludeItemId: string) 
     WHERE r.project_id = ? AND r.item_id <> ? AND r.decision IS NOT NULL AND r.replay_of IS NULL ORDER BY r.created_at DESC LIMIT 15`, [projectId, excludeItemId]);
 }
 
+export async function todayCostUsd(): Promise<number> {
+  const found = await row<{ total: string | number | null }>(
+    `SELECT COALESCE(SUM(CAST(JSON_EXTRACT(usage_stats, '$.costUsd') AS DECIMAL(12, 6))), 0) AS total
+     FROM sessions WHERE started_at >= UTC_DATE()`);
+  return Number(found?.total ?? 0);
+}
+
 export async function findRunForPr(repo: string, prNumber: number): Promise<Run | null> {
   const found = await row(`${runSelect} JOIN actions a ON a.run_id = r.id
-    WHERE COALESCE(a.payload->>'$.repository', r.snapshot->>'$.project.repo') = ? AND r.replay_of IS NULL AND a.kind = 'pr'
-    AND CAST(JSON_EXTRACT(a.result, '$.number') AS UNSIGNED) = ?
-    ORDER BY r.created_at DESC LIMIT 1`, [repo, prNumber]);
+    WHERE a.kind = 'pr' AND a.pr_number = ? AND r.replay_of IS NULL
+    AND COALESCE(a.payload->>'$.repository', r.snapshot->>'$.project.repo') = ?
+    ORDER BY r.created_at DESC LIMIT 1`, [prNumber, repo]);
   return found ? toRun(found) : null;
 }
 

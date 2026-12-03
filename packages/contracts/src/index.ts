@@ -15,7 +15,9 @@ export interface Provider {
   createdAt: string;
 }
 
-export type AgentId = 'pi' | 'claude-code';
+export const agentIds = ['pi', 'claude-code'] as const;
+export type AgentId = typeof agentIds[number];
+export const agentLabel: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
 export type Execution = 'docker' | 'host';
 export const workbenchImage = 'autoship/workbench:latest';
 
@@ -30,9 +32,12 @@ export interface AgentStatus {
 
 export interface Job {
   id: string;
+  key?: string;
   title: string;
   status: 'running' | 'done' | 'failed';
   log: string;
+  startedAt: string;
+  finishedAt: string | null;
 }
 
 export type ActionKind = 'code' | 'reply' | 'label' | 'close' | 'pr' | 'merge' | 'release';
@@ -205,7 +210,7 @@ export interface ObserverReport {
 }
 
 export interface Waiting {
-  kind: 'approval' | 'question' | 'plan_input' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed';
+  kind: 'approval' | 'question' | 'plan_input' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed' | 'budget';
   message: string;
 }
 
@@ -330,18 +335,21 @@ export interface Memory {
 export interface Settings {
   github: { mode: 'gh' | 'token' | 'none'; hasToken: boolean; login: string | null };
   maxConcurrentRuns: number;
+  maxRunCostUsd: number | null;
+  maxDailyCostUsd: number | null;
   gitAuthor: { name: string; email: string };
   publicUrl: string;
   defaultPublicUrl: string;
 }
 
-export type ChannelKind = 'feishu';
+export type ChannelKind = 'feishu' | 'webhook';
 
 export interface ChannelField {
   key: string;
   label: string;
   type: 'url' | 'text';
   secret: boolean;
+  optional?: boolean;
   placeholder: string;
   hint?: string;
 }
@@ -351,6 +359,15 @@ export const channelKinds: Record<ChannelKind, { label: string; fields: ChannelF
     label: '飞书机器人',
     fields: [{ key: 'webhook', label: 'Webhook 地址', type: 'url', secret: true, placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/…',
       hint: '群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。不要开启签名校验。' }],
+  },
+  webhook: {
+    label: '通用 Webhook',
+    fields: [
+      { key: 'url', label: '接收地址', type: 'url', secret: true, placeholder: 'https://example.com/hooks/autoship',
+        hint: 'POST JSON：{ title, tone, markdown, link, timestamp }，可用于接入 Slack、Discord、钉钉或自有脚本。' },
+      { key: 'secret', label: '签名密钥（可选）', type: 'text', secret: true, optional: true, placeholder: '留空不签名',
+        hint: '填写后会附带请求头 X-Autoship-Signature: sha256=<HMAC-SHA256>，便于接收端验签。' },
+    ],
   },
 };
 
@@ -407,6 +424,7 @@ export interface SyncResult { checked: number; created: number; updated: number 
 
 export interface Monitor {
   worker: { id: string; capacity: number; active: number; startedAt: string; pollSeconds: number };
+  usage: { todayCostUsd: number; dailyCapUsd: number | null };
   docker: { available: boolean; version: string | null; cpus: number | null; memoryBytes: number | null; limits: { cpus: number; memoryBytes: number } | null };
   sources: (SyncResult & { projectId: string; projectName: string; at: string | null; error: string | null })[];
   active: MonitorActive[];

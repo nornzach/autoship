@@ -46,7 +46,7 @@ export function run(command: string, args: string[], options: ProcessOptions = {
     const resetIdle = () => {
       if (!options.idleTimeoutMs || timedOut || aborted) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { timedOut = true; idleTimedOut = true; stop(); }, options.idleTimeoutMs);
+      idleTimer = setTimeout(() => { timedOut = true; idleTimedOut = true; stop(); }, options.idleTimeoutMs).unref();
     };
     const feed = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
       resetIdle();
@@ -63,7 +63,7 @@ export function run(command: string, args: string[], options: ProcessOptions = {
     };
     child.stdout.on('data', chunk => feed('stdout', chunk));
     child.stderr.on('data', chunk => feed('stderr', chunk));
-    const timer = options.timeoutMs ? setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs) : null;
+    const timer = options.timeoutMs ? setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs).unref() : null;
     resetIdle();
     const onAbort = () => { aborted = true; stop(); };
     options.signal?.addEventListener('abort', onAbort, { once: true });

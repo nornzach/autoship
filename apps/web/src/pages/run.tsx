@@ -3,19 +3,19 @@ import type { ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Archive, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, Eye, FileDiff, FileText, Globe,
+  Archive, ArrowDown, ArrowUp, Bell, BellOff, Bot, Boxes, Check, ChevronRight, CircleAlert, CircleMinus, CircleX, Code, Columns2, CornerDownRight, Download, Eye, FileDiff, FileText, Globe,
   GitMerge, GitPullRequest, Hourglass, Info, ListChecks, MessageSquare, PackageCheck, PenLine, Repeat, RotateCcw, RotateCw, Search, ShieldAlert,
   ShieldCheck, Signpost, Sparkles, Square, Tag, Terminal, Wrench, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import type { Action, ActionKind, AgentId, AgentStatus, ModelChoice, Phase, RunDetail, RunEvent, StepPoint } from '../../../../packages/contracts/src/index.js';
+import { agentLabel, type Action, type ActionKind, type AgentId, type AgentStatus, type ModelChoice, type Phase, type RunDetail, type RunEvent, type StepPoint } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
 import { actionLabel, ago, decisionLabel, duration, errorBrief, errorNextStep, money, phaseLabel, pointLabel, tokens, waitingLabel } from '../format.js';
 import { useRunEvents } from '../live.js';
-import { Badge, CopyButton, GithubMark, Markdown, Modal, ModelPicker, Skeleton, Status, Textarea, toast, useProviders } from '../ui.js';
+import { Badge, ConfirmModal, CopyButton, GithubMark, Markdown, Modal, ModelPicker, Skeleton, Status, Textarea, toast, useProviders } from '../ui.js';
 import { Containers, useMonitor } from './monitor.js';
 
-const agentName: Record<AgentId, string> = { pi: 'pi', 'claude-code': 'Claude Code' };
+const agentName = agentLabel;
 const after: Partial<Record<Phase, StepPoint>> = { triage: 'after_triage', work: 'after_work', verify: 'after_verify', deliver: 'after_deliver' };
 
 function Rail({ detail }: { detail: RunDetail }) {
@@ -264,12 +264,13 @@ function Attention({ detail }: { detail: RunDetail }) {
   });
   const retry = useMutation({ mutationFn: (options: { phase?: 'verify'; skip?: boolean }) => api<{ runId: string }>(`/runs/${run.id}/retry`, { body: { message, ...options } }),
     onSuccess: ({ runId }) => { setMessage(''); if (runId !== run.id) navigate(`/runs/${runId}`); else void refresh(); } });
-  const cancel = useMutation({ mutationFn: () => api(`/runs/${run.id}/cancel`, { body: {} }), onSuccess: refresh });
+  const cancel = useMutation({ mutationFn: () => api(`/runs/${run.id}/cancel`, { body: {} }), onSuccess: () => { setConfirmGiveUp(false); void refresh(); } });
+  const [confirmGiveUp, setConfirmGiveUp] = useState(false);
   const busy = retry.isPending || cancel.isPending;
   const error = decide.error ?? retry.error ?? cancel.error;
   const errorLine = error && <p className="error-text">{errorText(error)}</p>;
   if (run.status === 'failed') {
-    const next = errorNextStep(run.error);
+    const next = errorNextStep(run.error, run.projectId);
     return <div className="attention bad">
       <div className="attention-title"><CircleX size={17} />出错了</div>
       <p className="attention-brief">{errorBrief(run.error)}</p>
@@ -277,8 +278,11 @@ function Attention({ detail }: { detail: RunDetail }) {
         : next && <Link className="link small" to={next.to}>{next.label} →</Link>}
       <details className="raw-log"><summary><ChevronRight size={12} />查看原始日志</summary><pre className="log">{run.error}</pre></details>
       {item.kind !== 'acceptance' && <Textarea rows={2} placeholder="可选：补充一句说明，重试时交给 agent" value={message} onChange={event => setMessage(event.target.value)} />}
-      <div className="row"><button className="primary" disabled={busy} onClick={() => retry.mutate({})}><RotateCcw size={14} />{item.kind === 'acceptance' ? '按当前配置重跑' : '重试'}</button><button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>放弃</button></div>
+      <div className="row"><button className="primary" disabled={busy} onClick={() => retry.mutate({})}><RotateCcw size={14} />{item.kind === 'acceptance' ? '按当前配置重跑' : '重试'}</button>
+        <button className="ghost" disabled={busy} onClick={() => setConfirmGiveUp(true)}>放弃</button></div>
       {errorLine}
+      {confirmGiveUp && <ConfirmModal title="放弃这次运行？" message="将把本次运行标记为已停止，不再继续尝试。" confirmLabel="确认放弃" danger busy={cancel.isPending}
+        onConfirm={() => cancel.mutate()} onClose={() => setConfirmGiveUp(false)} />}
     </div>;
   }
   if (run.status !== 'waiting') return null;
@@ -292,26 +296,72 @@ function Attention({ detail }: { detail: RunDetail }) {
     {errorLine}
   </div>;
   const kind = run.waiting?.kind ?? 'question';
-  const question = kind === 'question', stepFailed = kind === 'step_failed' || kind === 'plan_input';
-  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? '可选：补充说明，重新跑这个节点' : '可选：告诉 agent 该怎么改，再来一轮';
+  const question = kind === 'question', stepFailed = kind === 'step_failed' || kind === 'plan_input', budget = kind === 'budget';
+  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? '可选：补充说明，重新跑这个节点' : budget ? '可选：补充说明后继续运行' : '可选：告诉 agent 该怎么改，再来一轮';
   return <div className="attention">
     <div className="attention-title"><CircleAlert size={17} />{question ? '它在问你' : waitingLabel[kind]}</div>
     <Markdown>{run.waiting?.message ?? ''}</Markdown>
+    {budget && <Link className="link small" to="/settings/system">去调整费用上限 →</Link>}
     <Textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
     <div className="row wrap"><button className="primary" disabled={busy || question && !message.trim()} onClick={() => retry.mutate({})}>
-      {question ? '回答并继续' : stepFailed ? '重新检查' : '再来一轮'}</button>
+      {question ? '回答并继续' : stepFailed ? '重新检查' : budget ? '继续运行' : '再来一轮'}</button>
       {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={busy} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
       {stepFailed && <button disabled={busy} onClick={() => retry.mutate({ skip: true })}>忽略，继续</button>}
-      <button className="ghost" disabled={busy} onClick={() => cancel.mutate()}>结束</button></div>
+      <button className="ghost" disabled={busy} onClick={() => setConfirmGiveUp(true)}>结束</button></div>
     {errorLine}
+    {confirmGiveUp && <ConfirmModal title="结束这次运行？" message="将把本次运行标记为已停止，工作区中已做的改动仍会保留。" confirmLabel="确认结束" danger busy={cancel.isPending}
+      onConfirm={() => cancel.mutate()} onClose={() => setConfirmGiveUp(false)} />}
+  </div>;
+}
+
+interface PatchSection { title: string; added: number; removed: number; lines: string[] }
+
+function splitPatch(patch: string): PatchSection[] {
+  if (!patch) return [];
+  const sections: PatchSection[] = [];
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const match = line.match(/^diff --git a\/(.+) b\/(.+)$/);
+      sections.push({ title: match ? match[2]! : line.slice(11), added: 0, removed: 0, lines: [line] });
+      continue;
+    }
+    if (!sections.length) sections.push({ title: '补丁', added: 0, removed: 0, lines: [] });
+    const current = sections.at(-1)!;
+    current.lines.push(line);
+    if (line.startsWith('+') && !line.startsWith('+++')) current.added++;
+    else if (line.startsWith('-') && !line.startsWith('---')) current.removed++;
+  }
+  return sections;
+}
+
+function PatchFile({ section, defaultOpen }: { section: PatchSection; defaultOpen: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return <div className="d-section">
+    <button type="button" className="d-file" onClick={() => setOpen(value => !value)}>
+      <ChevronRight size={13} className={`d-chevron ${open ? 'open' : ''}`} />
+      <span className="ellipsis grow">{section.title}</span>
+      <span className="diffstat"><span className="add">+{section.added}</span><span className="del">−{section.removed}</span></span>
+      {!open && section.lines.length > 400 && <span className="faint tiny">{section.lines.length} 行</span>}
+    </button>
+    {open && <div className="d-lines">{section.lines.slice(1).map((line, index) => <div key={index} className={
+      line.startsWith('@@') ? 'd-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'd-add' : line.startsWith('-') && !line.startsWith('---') ? 'd-del' : ''}>{line || ' '}</div>)}</div>}
+  </div>;
+}
+
+function PatchView({ patch, maxHeight }: { patch: string; maxHeight?: number }) {
+  const sections = useMemo(() => splitPatch(patch), [patch]);
+  const totalLines = useMemo(() => sections.reduce((sum, section) => sum + section.lines.length, 0), [sections]);
+  if (!sections.length) return <p className="faint small">这次运行没有改动文件。</p>;
+  return <div className="diff" style={maxHeight ? { maxHeight } : undefined}>
+    {sections.map((section, index) => <PatchFile key={`${section.title}-${index}`} section={section}
+      defaultOpen={section.lines.length <= 400 && (totalLines <= 2500 || index < 8)} />)}
   </div>;
 }
 
 function DiffModal({ runId, onClose }: { runId: string; onClose: () => void }) {
   const patch = useQuery({ queryKey: ['diff', runId], queryFn: () => api<string>(`/runs/${runId}/diff`) });
   return <Modal title="改动" large onClose={onClose}>
-    {patch.isPending ? <Skeleton rows={8} /> : <div className="diff">{(patch.data ?? '').split('\n').map((line, index) => <div key={index} className={
-      line.startsWith('diff --git') ? 'd-file' : line.startsWith('@@') ? 'd-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'd-add' : line.startsWith('-') && !line.startsWith('---') ? 'd-del' : ''}>{line || ' '}</div>)}</div>}
+    {patch.isPending ? <Skeleton rows={8} /> : <PatchView patch={patch.data ?? ''} />}
   </Modal>;
 }
 
@@ -398,9 +448,7 @@ function CompareModal({ detail, onClose }: { detail: RunDetail; onClose: () => v
       <div className="stack tight">
         <div className="row"><span className="small muted grow">点击上方任意一行切换查看对应的代码改动（Diff）</span>
           <Link className="link small" to={`/runs/${selected}`} onClick={onClose}>打开该运行 ↗</Link></div>
-        {patch.isPending ? <Skeleton rows={6} /> : patch.data ? <div className="diff" style={{ maxHeight: 360 }}>{patch.data.split('\n').map((line, index) => <div key={index} className={
-          line.startsWith('diff --git') ? 'd-file' : line.startsWith('@@') ? 'd-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'd-add' : line.startsWith('-') && !line.startsWith('---') ? 'd-del' : ''}>{line || ' '}</div>)}</div>
-          : <p className="faint small">这次运行没有改动文件。</p>}
+        {patch.isPending ? <Skeleton rows={6} /> : <PatchView patch={patch.data ?? ''} maxHeight={360} />}
       </div>
     </div>
   </Modal>;
@@ -411,13 +459,19 @@ function ReplayForm({ detail, onClose }: { detail: RunDetail; onClose: () => voi
   const providers = useProviders().data ?? [];
   const [agent, setAgent] = useState<AgentId>(detail.run.agent === 'pi' ? 'claude-code' : 'pi');
   const [choice, setChoice] = useState<ModelChoice>({ providerId: providers[0]?.id ?? null, model: providers[0]?.models[0] ?? '' });
+  const pickedRef = useRef(false);
+  useEffect(() => {
+    if (pickedRef.current || choice.providerId || !providers.length) return;
+    const first = providers.find(entry => entry.hasKey && entry.models.length > 0) ?? providers[0];
+    if (first) setChoice({ providerId: first.id, model: first.models[0] ?? '' });
+  }, [providers, choice.providerId]);
   const navigate = useNavigate();
   const replay = useMutation({ mutationFn: () => api<{ runId: string }>(`/runs/${detail.run.id}/replay`, { body: { agent, ...choice } }), onSuccess: ({ runId }) => { onClose(); navigate(`/runs/${runId}`); } });
   return <Modal title="换一个 agent 重放" onClose={onClose} footer={<><button className="ghost" onClick={onClose}>取消</button><button className="primary" disabled={replay.isPending} onClick={() => replay.mutate()}><Repeat size={14} />开始重放</button></>}>
     <div className="stack">
       <p className="muted">同一个基线提交、同一份指令和判断，用同样的验证命令打分。重放不会推送、评论或合并。</p>
       <select value={agent} onChange={event => setAgent(event.target.value as AgentId)}>{agents.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
-      <ModelPicker value={choice} onChange={setChoice} allowNative protocols={agents.find(entry => entry.id === agent)?.protocols} />
+      <ModelPicker value={choice} onChange={next => { pickedRef.current = true; setChoice(next); }} allowNative protocols={agents.find(entry => entry.id === agent)?.protocols} />
       {replay.error && <p className="error-text">{errorText(replay.error)}</p>}
     </div>
   </Modal>;
@@ -519,13 +573,19 @@ export function RunPage() {
   const { events, streaming } = useRunEvents(runId);
   const [replay, setReplay] = useState(false);
   const [compare, setCompare] = useState(false);
+  const [confirmStop, setConfirmStop] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(true);
-  const cancel = useMutation({ mutationFn: () => api(`/runs/${runId}/cancel`, { body: {} }), onSuccess: () => { toast('已停止'); void queryClient.invalidateQueries({ queryKey: ['run', runId] }); } });
+  const [atBottom, setAtBottom] = useState(true);
+  const cancel = useMutation({ mutationFn: () => api(`/runs/${runId}/cancel`, { body: {} }), onSuccess: () => { setConfirmStop(false); toast('已停止'); void queryClient.invalidateQueries({ queryKey: ['run', runId] }); } });
   const again = useMutation({ mutationFn: () => api<{ runId: string }>(`/runs/${runId}/retry`, { body: {} }), onSuccess: ({ runId: next }) => navigate(`/runs/${next}`) });
   const bottom = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   useEffect(() => {
-    const onScroll = () => { follow.current = window.innerHeight + window.scrollY >= document.body.scrollHeight - 160; };
+    const onScroll = () => {
+      const near = window.innerHeight + window.scrollY >= document.body.scrollHeight - 160;
+      follow.current = near;
+      setAtBottom(near);
+    };
     window.addEventListener('scroll', onScroll);
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
@@ -556,7 +616,7 @@ export function RunPage() {
       <div className="row wrap">
         {run.decision && run.baseSha && !run.replayOf && !live && <button className="ghost" onClick={() => setReplay(true)}><Repeat size={15} />重放</button>}
         <button className="ghost" onClick={() => { window.location.href = `/api/runs/${run.id}/bundle`; }}><Download size={15} />导出</button>
-        {live && <button className="danger" onClick={() => cancel.mutate()} disabled={cancel.isPending}><Square size={13} fill="currentColor" />停止</button>}
+        {live && <button className="danger" onClick={() => setConfirmStop(true)} disabled={cancel.isPending}><Square size={13} fill="currentColor" />停止</button>}
         {['done', 'cancelled'].includes(run.status) && !run.replayOf && <button onClick={() => again.mutate()} disabled={again.isPending}><RotateCcw size={15} />{item.kind === 'acceptance' ? '按当前配置重跑' : '重新处理'}</button>}
       </div>
     </header>
@@ -581,6 +641,11 @@ export function RunPage() {
       </div>
       <Facts detail={detail.data} onCompare={() => setCompare(true)} />
     </div>
+    {live && !atBottom && <button type="button" className="primary small jump-bottom" onClick={() => {
+      follow.current = true; setAtBottom(true); bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+    }}><ArrowDown size={13} />回到最新输出</button>}
+    {confirmStop && <ConfirmModal title="停止这次运行？" message="将终止当前正在运行的容器或进程。已经做出的改动会保留，之后可以点击「重新处理」。"
+      confirmLabel="停止运行" danger busy={cancel.isPending} onConfirm={() => cancel.mutate()} onClose={() => setConfirmStop(false)} />}
     {replay && <ReplayForm detail={detail.data} onClose={() => setReplay(false)} />}
     {compare && <CompareModal detail={detail.data} onClose={() => setCompare(false)} />}
   </div>;

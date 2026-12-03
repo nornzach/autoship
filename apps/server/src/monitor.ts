@@ -1,7 +1,7 @@
 import type { Monitor, MonitorActive, MonitorQueued } from '../../../packages/contracts/src/index.js';
 import { config } from './config.js';
 import { autoshipImages, builds, containerLimits, dockerInfo, runningContainers } from './docker.js';
-import { getSetting, listProjects, liveRuns, waitingCount } from './store.js';
+import { getSetting, listProjects, liveRuns, todayCostUsd, waitingCount } from './store.js';
 import { pollSeconds, workerStatus } from './worker.js';
 
 const coding = ['work', 'verify', 'step'];
@@ -20,8 +20,9 @@ function describe(type: string, data: Record<string, any>) {
 }
 
 export async function monitor(): Promise<Monitor> {
-  const [capacity, live, waiting, host, limits, containers, images, projects] = await Promise.all([
-    getSetting('maxConcurrentRuns', 3), liveRuns(), waitingCount(), dockerInfo(), containerLimits(), runningContainers(), autoshipImages(), listProjects(),
+  const [capacity, dailyCapUsd, todayCost, live, waiting, host, limits, containers, images, projects] = await Promise.all([
+    getSetting('maxConcurrentRuns', 3), getSetting<number | null>('maxDailyCostUsd', null), todayCostUsd(),
+    liveRuns(), waitingCount(), dockerInfo(), containerLimits(), runningContainers(), autoshipImages(), listProjects(),
   ]);
   const running = live.filter(entry => entry.run.status === 'running');
   const busy = new Set(running.filter(entry => coding.includes(entry.run.phase)).map(entry => entry.run.projectId));
@@ -42,6 +43,7 @@ export async function monitor(): Promise<Monitor> {
   }));
   return {
     worker: { id: config.workerId, capacity, active: running.length, startedAt: workerStatus.startedAt, pollSeconds },
+    usage: { todayCostUsd: todayCost, dailyCapUsd },
     docker: { available: Boolean(host), version: host?.version ?? null, cpus: host?.cpus ?? null, memoryBytes: host?.memoryBytes ?? null, limits },
     sources: projects.filter(project => project.repo).map(project => {
       const status = workerStatus.sources.get(project.id);

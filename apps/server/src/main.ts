@@ -1,4 +1,5 @@
 import { access } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import cookie from '@fastify/cookie';
 import staticFiles from '@fastify/static';
@@ -8,7 +9,7 @@ import { config } from './config.js';
 import { connect } from './db.js';
 import { dockerAvailable, removeStaleContainers } from './docker.js';
 import { activeRuns, stopRun, waitAllRuns } from './flow.js';
-import { registerGateway } from './gateway.js';
+import { registerGateway, setDockerGatewayBase, setGatewayListening } from './gateway.js';
 import { loadKey } from './secrets.js';
 import { startWorker, stopWorker } from './worker.js';
 
@@ -34,6 +35,19 @@ if (hasWeb) {
 }
 
 await app.listen({ host: config.host, port: config.port });
+setGatewayListening(true);
+
+// Linux 原生 Docker 下，容器经 docker0 访问宿主机无法连入 127.0.0.1；
+// 自动在 docker0 网桥上额外暴露仅含 /gateway 的轻量监听，不暴露管理 API
+if (process.platform === 'linux' && (config.host === '127.0.0.1' || config.host === 'localhost')) {
+  const bridge = os.networkInterfaces().docker0?.find(entry => entry.family === 'IPv4' && !entry.internal)?.address;
+  if (bridge) {
+    const gw = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
+    registerGateway(gw);
+    await gw.listen({ host: bridge, port: 0 }).then(address => setDockerGatewayBase(address)).catch(() => undefined);
+  }
+}
+
 await startWorker();
 console.log(`autoship 已启动：http://${config.host}:${config.port}（数据目录 ${config.home}）`);
 

@@ -32,7 +32,7 @@ import type { SessionRequest } from './runner.js';
 import {
   addActions, addMemory, addUsage, appendProjectEnvironment, applyPrFeedback, codingElsewhere, getItem, getProject, getRun, getSnapshot, lastEvolutionAnchor,
   lastPassedVerify, listActions, listMemories, patchAction, patchRun, patchRunningRun, recentDecisions, refreshSnapshot, replaceLearnedMemories, replacePlannedActions,
-  getSetting, refreshControls, feedbackBatch, finishFeedback, noteExternalHead, requiredKind, sameProjectSource, setItemState, shouldAutoConsolidate, triggerSystemRun, updateProject,
+  getSetting, refreshControls, feedbackBatch, finishFeedback, noteExternalHead, requiredKind, sameProjectSource, setItemState, shouldAutoConsolidate, todayCostUsd, triggerSystemRun, updateProject,
 } from './store.js';
 import type { RunSnapshot } from './store.js';
 
@@ -95,6 +95,14 @@ export function processRun(runId: string): Promise<void> {
           return;
         }
         const context: Context = { run, project: executionProject(snapshot.project, item), pinned: snapshot.pinned, memories: snapshot.memories, item, signal: controller.signal };
+        if (['triage', 'work', 'step', 'analyze', 'review'].includes(run.phase)) {
+          const exceeded = await checkBudget(context);
+          if (exceeded) {
+            await wait(context, 'budget', exceeded);
+            touched(runId, run.projectId);
+            return;
+          }
+        }
         const step = await phases[run.phase](context);
         touched(runId, run.projectId);
         if (step === 'stop') return;
@@ -129,6 +137,27 @@ async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'],
   await record(context.run.id, 'note', { kind: 'waiting', waiting: kind, message });
   void notifyRun(context.run.id);
   return 'stop';
+}
+
+async function checkBudget(context: Context): Promise<string | null> {
+  const [runCap, dailyCap] = await Promise.all([
+    getSetting<number | null>('maxRunCostUsd', null),
+    getSetting<number | null>('maxDailyCostUsd', null),
+  ]);
+  if (runCap !== null && runCap > 0 && context.run.usage.costUsd >= runCap) {
+    const events = await eventsAfter(context.run.id, 0);
+    const overridden = events.some(event => event.type === 'note' && event.data.kind === 'budget_override');
+    if (!overridden) {
+      return `本次运行已消耗 $${context.run.usage.costUsd.toFixed(2)}，达到单次上限 $${runCap.toFixed(2)}。确认继续或到「设置 → 系统」调整上限。`;
+    }
+  }
+  if (dailyCap !== null && dailyCap > 0) {
+    const spent = await todayCostUsd();
+    if (spent >= dailyCap) {
+      return `今日累计费用已达 $${spent.toFixed(2)}（上限 $${dailyCap.toFixed(2)}）。可到「设置 → 系统」提高每日上限后再继续。`;
+    }
+  }
+  return null;
 }
 
 async function sandbox(context: Context, execution: Execution, extraSetup = '') {

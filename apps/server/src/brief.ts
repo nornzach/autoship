@@ -2,7 +2,7 @@ import type { Action, Item, Run } from '../../../packages/contracts/src/index.js
 import { actionLabel, decisionLabel } from '../../../packages/contracts/src/index.js';
 
 const waitingLabel = {
-  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了，等你指示', blocked: 'agent 停下了，等你指示', no_changes: '没有改动，等你指示', step_failed: '节点没通过，等你处理',
+  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了，等你指示', blocked: 'agent 停下了，等你指示', no_changes: '没有改动，等你指示', step_failed: '节点没通过，等你处理', budget: '已达费用上限，等你确认',
 } as const;
 
 export function runStateLabel(run: Run) {

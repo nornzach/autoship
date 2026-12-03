@@ -92,6 +92,17 @@ export function Modal({ title, onClose, children, footer, large }: { title: Reac
   </div>, document.body);
 }
 
+export function ConfirmModal({ title, message, confirmLabel = '确定', danger = false, busy = false, onConfirm, onClose }: {
+  title: string; message: ReactNode; confirmLabel?: string; danger?: boolean; busy?: boolean; onConfirm: () => void; onClose: () => void;
+}) {
+  return <Modal title={title} onClose={onClose} footer={<>
+    <button className="ghost" disabled={busy} onClick={onClose}>取消</button>
+    <button className={danger ? 'danger' : 'primary'} disabled={busy} autoFocus onClick={onConfirm}>{busy ? '处理中…' : confirmLabel}</button>
+  </>}>
+    <div className="muted" style={{ lineHeight: 1.6 }}>{message}</div>
+  </Modal>;
+}
+
 export function Textarea({ rows = 3, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   const ref = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
@@ -106,7 +117,9 @@ export function Textarea({ rows = 3, ...rest }: TextareaHTMLAttributes<HTMLTextA
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
-  return <label className="field"><span className="label">{label}</span>{children}{hint && <span className="hint">{hint}</span>}</label>;
+  // 不用 <label>：Field 常包多个控件，label 的激活行为会把任意空白点击转发给第一个
+  // 可标记后代——在「模型」里就是第一个 chip 的删除按钮，点一下芯片就少一个模型
+  return <div className="field"><span className="label">{label}</span>{children}{hint && <span className="hint">{hint}</span>}</div>;
 }
 
 export function Setting({ label, description, stacked, children }: { label: ReactNode; description?: ReactNode; stacked?: boolean; children: ReactNode }) {

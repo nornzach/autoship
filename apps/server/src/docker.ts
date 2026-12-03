@@ -161,7 +161,19 @@ const bytes = (text: string) => {
   return Math.round(Number(match[1]) * (unit.includes('I') ? 1024 : 1000) ** power);
 };
 
-export async function runningContainers(): Promise<(MonitorContainer & { runId: string })[]> {
+function cachedLoader<T>(ttlMs: number, load: () => Promise<T>) {
+  let entry: { value: T; at: number } | null = null;
+  let inflight: Promise<T> | null = null;
+  return async (): Promise<T> => {
+    if (entry && Date.now() - entry.at < ttlMs) return entry.value;
+    if (!inflight) {
+      inflight = load().then(value => { entry = { value, at: Date.now() }; return value; }).finally(() => { inflight = null; });
+    }
+    return inflight;
+  };
+}
+
+export const runningContainers = cachedLoader(2500, async (): Promise<(MonitorContainer & { runId: string })[]> => {
   const listed = await output('docker', ['ps', '--filter', `label=${instanceLabel}`, '--format', '{{.Names}}\t{{.Label "autoship.run"}}\t{{.Label "autoship.role"}}'], { timeoutMs: 15_000 }).catch(() => '');
   const containers = listed.split('\n').filter(Boolean).map(line => { const [name, runId, role] = line.split('\t'); return { name: name!, runId: runId ?? '', role: role ?? '' }; });
   if (!containers.length) return [];
@@ -173,16 +185,16 @@ export async function runningContainers(): Promise<(MonitorContainer & { runId: 
     return [name!.trim(), { cpu: Number.isFinite(percent) ? percent : null, memoryBytes: bytes(used ?? ''), memoryLimitBytes: bytes(limit ?? '') }];
   }));
   return containers.map(container => ({ ...container, ...(byName.get(container.name) ?? { cpu: null, memoryBytes: null, memoryLimitBytes: null }) }));
-}
+});
 
-export async function autoshipImages() {
+export const autoshipImages = cachedLoader(5000, async () => {
   const text = await output('docker', ['images', '--filter', 'reference=autoship/*', '--format', '{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}'], { timeoutMs: 15_000 }).catch(() => '');
   return text.split('\n').filter(Boolean).map(line => {
     const [name, size, created] = line.split('\t');
     const date = new Date((created ?? '').replace(/ [A-Z]+$/, ''));
     return { name: name!, sizeBytes: bytes(size ?? ''), createdAt: Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString() };
   });
-}
+});
 
 export function containerUrl(url: string) {
   const parsed = new URL(url);

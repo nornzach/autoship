@@ -52,7 +52,8 @@ export async function draftEnvironment(input: EnvironmentChatRequest, signal: Ab
   const inspected = new Map<string, unknown>();
   const context = { project: input.project, repository: repository?.root ?? { error: readError || '未指定来源仓库' }, draft: input.draft, messages: input.messages };
   const system = input.suggestFromRepository ? `${instructions}\n本轮是自动补全：已经配置的仓库、服务、版本引用、镜像和非空脚本一律保留；必要的修改建议只在 message 说明，不要删除或替换这些值。没有需要补齐的内容时返回空 patch。` : instructions;
-  let correction = '';
+  let correction = '', rounds = 0;
+  const maxInspectRounds = 12;
   for (;;) {
     signal.throwIfAborted();
     const prompt = JSON.stringify({ ...context, inspected: [...inspected.values()], ...(correction ? { correction } : {}) });
@@ -61,12 +62,14 @@ export async function draftEnvironment(input: EnvironmentChatRequest, signal: Ab
       const request = inspection.safeParse(parseJson(answer));
       if (request.success) {
         if (!repository) throw new Error('仓库资料不可用，请按维护者已提供的信息回答');
+        if (rounds >= maxInspectRounds) throw new Error('已达到单轮最多查看次数，请直接根据已收集的资料给出配置建议或向维护者提问');
         const before = inspected.size;
         for (const { path, offset } of request.data.inspect) {
           const key = JSON.stringify([path, offset]);
           if (!inspected.has(key)) inspected.set(key, { path, offset, ...await repository.inspect(path, offset) });
         }
         if (inspected.size === before) throw new Error('这些路径已在 inspected 中，请根据已提供的资料回答或查看其他路径');
+        rounds++;
         correction = '';
         continue;
       }

@@ -45,6 +45,12 @@ export async function closeSession(request: FastifyRequest, reply: FastifyReply)
   reply.clearCookie(cookieName, { path: '/' });
 }
 
+export async function revokeOtherSessions(request: FastifyRequest) {
+  const token = request.cookies[cookieName];
+  if (token) await exec('DELETE FROM auth_sessions WHERE token_hash <> ?', [hashToken(token)]);
+  else await exec('DELETE FROM auth_sessions');
+}
+
 export async function authenticated(request: FastifyRequest) {
   const token = request.cookies[cookieName];
   if (!token) return false;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { adapters } from '../apps/server/src/agents.js';
+import { adapters, parseJson } from '../apps/server/src/agents.js';
 
 const parse = (id: keyof typeof adapters, lines: unknown[]) => {
   const parser = adapters[id].parser();
@@ -67,4 +67,10 @@ test('pi resolves the provider key at request time without persisting it in the 
   assert.equal(launch.env.AUTOSHIP_MODEL_KEY, provider.apiKey);
   assert.equal(JSON.parse(launch.files[0]!.content).providers.autoship.apiKey, '!printenv AUTOSHIP_MODEL_KEY');
   assert.ok(!JSON.stringify([launch.files, launch.args]).includes(provider.apiKey));
+});
+
+test('parseJson extracts the final JSON object even when prose includes braces or markdown fences', () => {
+  assert.deepEqual(parseJson('Inspecting {foo} first.\n```json\n{"action":"reply","reason":"ok"}\n```'), { action: 'reply', reason: 'ok' });
+  assert.deepEqual(parseJson('Example {a: 1} in prose.\n{"verdict":"ok","summary":"done"}'), { verdict: 'ok', summary: 'done' });
+  assert.equal(parseJson('[1, 2, 3]'), null);
 });

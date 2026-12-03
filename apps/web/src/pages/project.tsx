@@ -4,10 +4,10 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { CircleAlert, FlaskConical, Folder, GitBranch, Inbox as InboxIcon, MessageSquare, Pause, Pencil, Pin, PinOff, Play, RefreshCw, Sparkles, Trash } from 'lucide-react';
 import type { ActionKind, AgentId, AgentStatus, Autonomy, InboxEntry, Memory, Phase, Policy, Project, ProjectSettings, RunStatus, SyncResult } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { actionLabel, ago, errorBrief, phaseLabel } from '../format.js';
-import { Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, Textarea, toast } from '../ui.js';
+import { actionLabel, ago, errorBrief, errorNextStep, phaseLabel } from '../format.js';
+import { ConfirmModal, Empty, GithubMark, ModelPicker, SaveBar, Segmented, Setting, SettingsGroup, Skeleton, Textarea, toast, useProviders } from '../ui.js';
 import { FlowTab } from './flow.js';
-import { EntryGroups } from './inbox.js';
+import { EntryGroups, InboxSearch, useDebounced } from './inbox.js';
 import { NotifyTab } from './notify.js';
 import { EnvironmentFields, parseWorkspace } from '../workspace-field.js';
 
@@ -27,20 +27,45 @@ function useSave(project: Project) {
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function Runs({ project, compose }: { project: Project; compose: () => void }) {
-  const entries = useQuery({ queryKey: ['inbox', project.id], queryFn: () => api<InboxEntry[]>(`/inbox?projectId=${project.id}`) });
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'all' | 'needs' | 'active' | 'done'>('all');
+  const [limit, setLimit] = useState(200);
+  const q = useDebounced(search.trim());
+  const params = new URLSearchParams({ projectId: project.id });
+  if (q) params.set('q', q);
+  if (limit !== 200) params.set('limit', String(limit));
+  const entries = useQuery({
+    queryKey: q || limit !== 200 ? ['inbox', project.id, q, limit] : ['inbox', project.id],
+    queryFn: () => api<InboxEntry[]>(`/inbox?${params.toString()}`),
+  });
   if (entries.isPending) return <Skeleton rows={5} />;
-  if (!entries.data?.length) return <Empty icon={InboxIcon} title="还没有运行"><p className="muted">{project.repo ? '新的 issue 和 PR 会自动出现在这里。' : '发一条消息，让它开始第一次运行。'}</p>
+  const list = entries.data ?? [];
+  if (!list.length && !q) return <Empty icon={InboxIcon} title="还没有运行"><p className="muted">{project.repo ? '新的 issue 和 PR 会自动出现在这里。' : '发一条消息，让它开始第一次运行。'}</p>
     <button className="primary" style={{ marginTop: 4 }} onClick={compose}><MessageSquare size={15} />发消息</button></Empty>;
-  return <EntryGroups entries={entries.data} showProject={false} />;
+  const counts = {
+    all: list.length,
+    needs: list.filter(entry => entry.run.status === 'waiting' || entry.run.status === 'failed').length,
+    active: list.filter(entry => entry.run.status === 'queued' || entry.run.status === 'running').length,
+    done: list.filter(entry => entry.run.status === 'done' || entry.run.status === 'cancelled').length,
+  };
+  return <>
+    <InboxSearch value={search} onChange={setSearch} filter={filter} onFilter={setFilter} counts={counts} />
+    <EntryGroups entries={list} showProject={false} query={q} filter={filter} hasMore={list.length >= limit && limit < 1000}
+      onLoadMore={() => setLimit(current => Math.min(current + 200, 1000))} />
+  </>;
 }
 
 interface OnboardingInfo { id: string; status: RunStatus; phase: Phase; error: string | null; updatedAt: string; finishedAt: string | null }
 
-function Brief({ project, onboarding, onAnalyze, analyzing }: { project: Project; onboarding: OnboardingInfo | null; onAnalyze: () => void; analyzing: boolean }) {
+function Brief({ project, onboarding, onAnalyze, analyzing, onDirty }: {
+  project: Project; onboarding: OnboardingInfo | null; onAnalyze: () => void; analyzing: boolean; onDirty?: (dirty: boolean) => void;
+}) {
   const [brief, setBrief] = useState(project.brief), [rules, setRules] = useState(project.rules);
   const editedRef = useRef({ brief: false, rules: false });
   useEffect(() => { if (!editedRef.current.brief) setBrief(project.brief); }, [project.brief]);
   useEffect(() => { if (!editedRef.current.rules) setRules(project.rules); }, [project.rules]);
+  const dirty = brief !== project.brief || rules !== project.rules;
+  useEffect(() => { onDirty?.(dirty); return () => onDirty?.(false); }, [dirty, onDirty]);
   const save = useSave(project);
   return <div className="settings">
     <SettingsGroup title="项目上下文" description="由 agent 从提交历史、维护记录与代码结构中自动提炼，你可以随时补充、修改或重新分析。">
@@ -57,7 +82,7 @@ function Brief({ project, onboarding, onAnalyze, analyzing }: { project: Project
       <Setting stacked label="规则" description="必须遵守的约束与边界。比如：不接受新依赖；破坏性 API 变更一律问我。">
         <Textarea rows={4} value={rules} onChange={event => { editedRef.current.rules = true; setRules(event.target.value); }} /></Setting>
     </SettingsGroup>
-    <SaveBar dirty={brief !== project.brief || rules !== project.rules} saving={save.isPending} error={save.error}
+    <SaveBar dirty={dirty} saving={save.isPending} error={save.error}
       onSave={() => save.mutate({ brief, rules }, { onSuccess: () => { editedRef.current = { brief: false, rules: false }; } })}
       onReset={() => { editedRef.current = { brief: false, rules: false }; setBrief(project.brief); setRules(project.rules); }} />
   </div>;
@@ -68,8 +93,11 @@ const kinds: { kind: ActionKind; hint: string }[] = [
   { kind: 'pr', hint: '验证通过后推分支、开 PR' }, { kind: 'close', hint: '关闭 issue' }, { kind: 'merge', hint: 'CI 通过后合并 PR' }, { kind: 'release', hint: '按 Agent 提议发布' },
 ];
 
-function PolicyTab({ project }: { project: Project }) {
+function PolicyTab({ project, onDirty }: { project: Project; onDirty?: (dirty: boolean) => void }) {
   const [policy, setPolicy] = useState<Policy>(project.policy);
+  const dirty = !same(policy, project.policy);
+  useEffect(() => { if (!dirty) setPolicy(project.policy); }, [project.policy]);
+  useEffect(() => { onDirty?.(dirty); return () => onDirty?.(false); }, [dirty, onDirty]);
   const save = useSave(project);
   const set = (kind: ActionKind, level: Autonomy) => setPolicy({ ...policy, levels: { ...policy.levels, [kind]: level } });
   return <div className="settings">
@@ -87,7 +115,7 @@ function PolicyTab({ project }: { project: Project }) {
       <Setting label="回复前先给我看" description="给外部用户的回复，发出去之前等你确认。">
         <label className="check"><input type="checkbox" checked={policy.askBeforeReplyingStrangers} onChange={event => setPolicy({ ...policy, askBeforeReplyingStrangers: event.target.checked })} />开启</label></Setting>
     </SettingsGroup>
-    <SaveBar dirty={!same(policy, project.policy)} saving={save.isPending} error={save.error} onSave={() => save.mutate({ policy })} onReset={() => setPolicy(project.policy)} />
+    <SaveBar dirty={dirty} saving={save.isPending} error={save.error} onSave={() => save.mutate({ policy })} onReset={() => setPolicy(project.policy)} />
   </div>;
 }
 
@@ -147,10 +175,11 @@ function MemoryTab({ project }: { project: Project }) {
 const repositoryForm = (project: Project) => ({ name: project.name, source: project.repo ? 'github' as const : 'local' as const,
   repo: project.repo ?? '', localPath: project.localPath ?? '', baseBranch: project.baseBranch });
 
-function SettingsTab({ project }: { project: Project }) {
+function SettingsTab({ project, onDirty }: { project: Project; onDirty?: (dirty: boolean) => void }) {
   const initial = repositoryForm(project);
   const drafting = useIsMutating({ mutationKey: ['environment-draft'] }) > 0;
   const [form, setForm] = useState(initial);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const github = form.source === 'github';
   const source = { repo: github ? form.repo.trim() || null : null, localPath: github ? null : form.localPath.trim() || null };
   const [settings, setSettings] = useState<ProjectSettings>(project.settings);
@@ -169,6 +198,7 @@ function SettingsTab({ project }: { project: Project }) {
     });
   }, [project.settings]);
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api<AgentStatus[]>('/agents') }).data ?? [];
+  const providers = useProviders().data ?? [];
   const save = useSave(project);
   const navigate = useNavigate(), queryClient = useQueryClient();
   const remove = useMutation({ mutationFn: () => api(`/projects/${project.id}`, { method: 'DELETE' }), onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['projects'] }); toast('项目已删除'); navigate('/'); } });
@@ -190,6 +220,21 @@ function SettingsTab({ project }: { project: Project }) {
     return diff;
   };
   const dirty = workspaceDraft !== null || !same(form, initial) || Object.keys(changedSettings()).length > 0;
+  useEffect(() => { onDirty?.(dirty); return () => onDirty?.(false); }, [dirty, onDirty]);
+  const dockerMissingModel = !native && (!settings.triage.model.providerId || !settings.coding.agents[settings.coding.default]?.model.providerId);
+  const firstProvider = providers.find(entry => entry.hasKey && entry.models.length > 0) ?? providers[0];
+  const fillDefaultModel = () => {
+    if (!firstProvider) return;
+    const model = { providerId: firstProvider.id, model: firstProvider.models[0] ?? '' };
+    const nextAgents = { ...settings.coding.agents };
+    for (const id of Object.keys(nextAgents) as AgentId[]) {
+      if (nextAgents[id].enabled && !nextAgents[id].model.providerId) nextAgents[id] = { ...nextAgents[id], model };
+    }
+    patch({
+      ...(settings.triage.model.providerId ? {} : { triage: { ...settings.triage, model } }),
+      coding: { ...settings.coding, agents: nextAgents },
+    });
+  };
   const where = [{ value: 'docker' as const, label: 'Docker 容器' }, { value: 'host' as const, label: '宿主机' }];
   return <div className="settings">
     <SettingsGroup title="仓库">
@@ -201,6 +246,11 @@ function SettingsTab({ project }: { project: Project }) {
     </SettingsGroup>
     <SettingsGroup title="Agent 与模型">
       <Setting label="Agent 在哪里跑"><div><Segmented value={settings.execution} options={where} onChange={execution => patch({ execution })} /></div></Setting>
+      {dockerMissingModel && <div className="settings-pad" style={{ paddingTop: 0, paddingBottom: 0 }}>
+        <div className="notice signal"><CircleAlert size={15} /><span className="grow">Docker 模式需要为判断和编码指定模型供应商（不能使用宿主机自带登录）。</span>
+          {firstProvider ? <button type="button" className="small" onClick={fillDefaultModel}>填入 {firstProvider.name}</button>
+            : <Link className="link nowrap" to="/settings">去接一个模型 →</Link>}</div>
+      </div>}
       <Setting label="判断用" description="读条目、看代码，决定怎么处理。流程节点默认也用它。">
         <select value={settings.triage.agent} onChange={event => patch({ triage: { ...settings.triage, agent: event.target.value as AgentId } })}>{agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select>
         <ModelPicker value={settings.triage.model} onChange={model => patch({ triage: { ...settings.triage, model } })} allowNative={native} protocols={agents.find(agent => agent.id === settings.triage.agent)?.protocols} />
@@ -238,9 +288,11 @@ function SettingsTab({ project }: { project: Project }) {
     </SettingsGroup>}
     <SettingsGroup title="危险操作">
       <Setting label="删除项目" description="删除项目和它的全部运行记录、记忆、通知渠道，不能恢复。仓库本身不受影响。">
-        <div><button className="danger" disabled={remove.isPending} onClick={() => { if (confirm(`删除项目「${project.name}」和它的全部运行记录？`)) remove.mutate(); }}><Trash size={14} />删除项目</button></div>
+        <div><button className="danger" disabled={remove.isPending} onClick={() => setConfirmDelete(true)}><Trash size={14} />删除项目</button></div>
       </Setting>
     </SettingsGroup>
+    {confirmDelete && <ConfirmModal title={`删除项目「${project.name}」？`} message="这会删除该项目的全部运行记录、记忆和通知渠道且无法恢复；你的代码仓库本身不受影响。"
+      confirmLabel="确认删除" danger busy={remove.isPending} onConfirm={() => remove.mutate()} onClose={() => setConfirmDelete(false)} />}
     <SaveBar dirty={dirty} saving={save.isPending} disabled={drafting} error={save.error}
       onReset={() => { save.reset(); setForm(initial); setSettings(project.settings); setTouched(new Set()); setWorkspaceDraft(null); }}
       onSave={() => {
@@ -264,8 +316,11 @@ function SettingsTab({ project }: { project: Project }) {
 export function ProjectPage({ compose }: { compose: () => void }) {
   const { projectId = '', tab = '' } = useParams();
   const queryClient = useQueryClient(), navigate = useNavigate();
+  const [tabDirty, setTabDirty] = useState(false);
+  const [pendingTab, setPendingTab] = useState<string | null>(null);
   const query = useQuery({ queryKey: ['project', projectId], queryFn: () => api<Project>(`/projects/${projectId}`) });
-  const onboarding = useQuery({ queryKey: ['onboarding', projectId], queryFn: () => api<OnboardingInfo | null>(`/projects/${projectId}/onboarding`) }).data ?? null;
+  const onboardingQuery = useQuery({ queryKey: ['onboarding', projectId], queryFn: () => api<OnboardingInfo | null>(`/projects/${projectId}/onboarding`) });
+  const onboarding = onboardingQuery.data ?? null;
   const project = query.data;
   const sync = useMutation({ mutationFn: () => api<SyncResult>(`/projects/${projectId}/sync`, { body: {} }),
     onSuccess: result => { toast(`匹配 ${result.checked} 条，新建 ${result.created} 个运行，${result.updated} 条更新进入处理队列。${!result.checked ? '请检查监听范围、标签和起始时间。' : !result.created && !result.updated ? '没有新的可处理提交或评论。' : ''}`); void queryClient.invalidateQueries({ queryKey: ['inbox'] }); },
@@ -284,6 +339,8 @@ export function ProjectPage({ compose }: { compose: () => void }) {
   if (query.error) return <div className="page"><div className="notice bad">{errorText(query.error)}</div></div>;
   if (!project) return <div className="page"><Skeleton rows={6} /></div>;
   const analyzing = onboarding?.status === 'queued' || onboarding?.status === 'running';
+  const failedNext = onboarding?.status === 'failed' ? errorNextStep(onboarding.error, project.id) : null;
+  const tabHref = (id: string) => `/projects/${project.id}${id ? `/${id}` : ''}`;
   return <div className="page">
     <header className="page-head">
       <div className="title"><h1>{project.name}</h1>
@@ -305,15 +362,27 @@ export function ProjectPage({ compose }: { compose: () => void }) {
     {onboarding?.status === 'failed' && <div className="notice signal" style={{ marginBottom: 18 }}>
       <CircleAlert size={15} />
       <span className="grow">自动初始化分析失败：{errorBrief(onboarding.error)}</span>
+      {failedNext && <Link className="link nowrap" to={failedNext.to}>{failedNext.label} →</Link>}
       <Link className="link nowrap" to={`/runs/${onboarding.id}`}>查看与重试 →</Link>
     </div>}
-    <nav className="tabs">{tabs.map(entry => <Link key={entry.id} to={`/projects/${project.id}${entry.id ? `/${entry.id}` : ''}`} className={`tab ${tab === entry.id ? 'active' : ''}`}>{entry.label}</Link>)}</nav>
+    {!onboardingQuery.isPending && onboarding === null && <div className="notice" style={{ marginBottom: 18 }}>
+      <Sparkles size={15} className="tone-run" />
+      <span className="grow">尚未对仓库进行自动深度分析。准备好模型和 Agent 后，可一键提炼项目说明、规则与记忆。</span>
+      <button className="small primary" disabled={analyze.isPending} onClick={() => analyze.mutate()}>开始深度分析</button>
+    </div>}
+    <nav className="tabs">{tabs.map(entry => <Link key={entry.id} to={tabHref(entry.id)} className={`tab ${tab === entry.id ? 'active' : ''}`}
+      onClick={event => {
+        if (tabDirty && entry.id !== tab) { event.preventDefault(); setPendingTab(entry.id); }
+      }}>{entry.label}</Link>)}</nav>
     {tab === '' && <Runs project={project} compose={compose} />}
-    {tab === 'brief' && <Brief key={project.id} project={project} onboarding={onboarding} onAnalyze={() => analyze.mutate()} analyzing={analyze.isPending || analyzing} />}
+    {tab === 'brief' && <Brief key={project.id} project={project} onboarding={onboarding} onAnalyze={() => analyze.mutate()} analyzing={analyze.isPending || analyzing} onDirty={setTabDirty} />}
     {tab === 'memory' && <MemoryTab project={project} />}
-    {tab === 'flow' && <FlowTab key={project.id} project={project} />}
-    {tab === 'policy' && <PolicyTab key={project.id} project={project} />}
+    {tab === 'flow' && <FlowTab key={project.id} project={project} onDirty={setTabDirty} />}
+    {tab === 'policy' && <PolicyTab key={project.id} project={project} onDirty={setTabDirty} />}
     {tab === 'notify' && <NotifyTab key={project.id} project={project} />}
-    {tab === 'settings' && <SettingsTab key={project.id} project={project} />}
+    {tab === 'settings' && <SettingsTab key={project.id} project={project} onDirty={setTabDirty} />}
+    {pendingTab !== null && <ConfirmModal title="放弃未保存的修改？" message="当前标签页有尚未保存的配置改动，切换后会丢失。"
+      confirmLabel="放弃并切换" danger onConfirm={() => { const next = pendingTab; setPendingTab(null); setTabDirty(false); navigate(tabHref(next)); }}
+      onClose={() => setPendingTab(null)} />}
   </div>;
 }

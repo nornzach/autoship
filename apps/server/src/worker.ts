@@ -1,4 +1,5 @@
 import { access } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { Project, SyncResult } from '../../../packages/contracts/src/index.js';
 import { pruneSessions } from './auth.js';
@@ -39,7 +40,7 @@ export async function claimRun() {
   if (active.length >= capacity) return null;
   return tx(async conn => {
     const [queued] = await conn.query<any[]>(
-      `SELECT r.id, r.project_id FROM runs r JOIN projects p ON p.id = r.project_id JOIN items i ON i.id = r.item_id
+      `SELECT r.id, r.project_id, r.phase FROM runs r JOIN projects p ON p.id = r.project_id JOIN items i ON i.id = r.item_id
        WHERE r.status = 'queued' AND (p.paused = 0 OR i.kind = 'acceptance')
          AND (r.lease_until IS NULL OR r.lease_until <= NOW(3) OR r.lease_owner IS NOT NULL)
          AND (r.phase NOT IN ('work', 'verify', 'step') OR NOT EXISTS (
@@ -51,6 +52,13 @@ export async function claimRun() {
        ORDER BY (i.kind = 'onboarding') DESC, r.created_at, r.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED`, active.length ? [active] : []);
     const [next] = queued;
     if (!next) return null;
+    if (['work', 'verify', 'step'].includes(next.phase)) {
+      await conn.query('SELECT id FROM projects WHERE id = ? FOR UPDATE', [next.project_id]);
+      const [busy] = await conn.query<any[]>(
+        `SELECT id FROM runs WHERE project_id = ? AND id <> ? AND status = 'running' AND phase IN ('work', 'verify', 'step') LIMIT 1`,
+        [next.project_id, next.id]);
+      if (busy.length) return null;
+    }
     await conn.query(`UPDATE runs SET status = 'running', lease_owner = ?, lease_until = ${lease} WHERE id = ?`, [config.workerId, next.id]);
     return { id: next.id as string, projectId: next.project_id as string };
   });
@@ -134,11 +142,17 @@ async function syncItems(project: Project, repo: string) {
 }
 
 async function poll() {
+  const concurrency = 4;
   while (!stopping) {
-    for (const project of await listProjects().catch(() => [])) {
-      if (!project.repo || project.paused) continue;
-      await syncProject(project.id).catch(error => console.error(`sync ${project.name}`, error instanceof Error ? error.message : error));
-    }
+    const queue = (await listProjects().catch(() => [])).filter(project => project.repo && !project.paused);
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      while (!stopping) {
+        const project = queue.shift();
+        if (!project) break;
+        await syncProject(project.id).catch(error => console.error(`sync ${project.name}`, error instanceof Error ? error.message : error));
+      }
+    });
+    await Promise.all(workers);
     await new Promise(resolve => setTimeout(resolve, pollSeconds * 1000));
   }
 }
@@ -162,7 +176,8 @@ async function gc() {
 
 export async function startWorker() {
   if (await dockerAvailable()) await removeStaleContainers();
-  await exec(`UPDATE runs SET lease_until = NULL WHERE status = 'running'`);
+  // 只立即回收本机历史进程遗留的租约，避免多机部署时误抢其他存活实例的任务
+  await exec(`UPDATE runs SET lease_until = NULL WHERE status = 'running' AND (lease_owner IS NULL OR lease_owner LIKE CONCAT(?, ':%'))`, [os.hostname()]);
   void schedule();
   void heartbeat();
   void poll();

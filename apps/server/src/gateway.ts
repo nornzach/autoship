@@ -8,16 +8,37 @@ import { config } from './config.js';
 interface Route { provider: ResolvedProvider; model: string; native: boolean }
 
 const routes = new Map<string, Route>();
+let dockerBase: string | null = null;
+let listening = false;
+
+export function setGatewayListening(ready: boolean) {
+  listening = ready;
+}
+
+export function isGatewayListening() {
+  return listening;
+}
+
+export function setDockerGatewayBase(base: string | null) {
+  dockerBase = base ? base.replace(/\/+$/, '') : null;
+}
 
 export function openGateway(provider: ResolvedProvider, client: Protocol, model: string) {
   const native = client === provider.protocol;
-  if (!native && (client !== 'anthropic-messages' || provider.protocol !== 'openai-chat')) {
-    throw new Error(`暂不支持把 ${client} 转换到 ${provider.protocol}；请为这个 agent 选择 ${client} 或 openai-chat 协议的模型`);
+  const supported = native || client === 'anthropic-messages' && (provider.protocol === 'openai-chat' || provider.protocol === 'openai-responses');
+  if (!supported) {
+    throw new Error(`暂不支持把 ${client} 转换到 ${provider.protocol}；请为这个 agent 选择 ${client}、openai-chat 或 openai-responses 协议的模型`);
   }
   const token = randomBytes(24).toString('hex');
   routes.set(token, { provider, model, native });
   const prefix = native && client !== 'anthropic-messages' ? '/v1' : '';
-  return { token, url: `http://127.0.0.1:${config.port}/gateway/${token}${prefix}`, close: () => { routes.delete(token); } };
+  const suffix = `/gateway/${token}${prefix}`;
+  return {
+    token,
+    url: `http://127.0.0.1:${config.port}${suffix}`,
+    dockerUrl: dockerBase ? `${dockerBase}${suffix}` : null,
+    close: () => { routes.delete(token); },
+  };
 }
 
 type Block = Record<string, any>;
@@ -148,6 +169,136 @@ async function streamChat(upstream: Response, reply: FastifyReply, model: string
   }
 }
 
+export function toResponses(body: Block, model: string): Block {
+  const input: Block[] = [];
+  for (const message of body.messages ?? []) {
+    if (typeof message.content === 'string') {
+      input.push({ role: message.role, content: [{ type: message.role === 'assistant' ? 'output_text' : 'input_text', text: message.content }] });
+      continue;
+    }
+    const blocks: Block[] = message.content ?? [];
+    if (message.role === 'assistant') {
+      const textParts = blocks.filter(block => block.type === 'text' && block.text).map(block => ({ type: 'output_text', text: String(block.text) }));
+      if (textParts.length) input.push({ role: 'assistant', content: textParts });
+      for (const block of blocks.filter(block => block.type === 'tool_use')) {
+        input.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: JSON.stringify(block.input ?? {}) });
+      }
+      continue;
+    }
+    for (const block of blocks.filter(block => block.type === 'tool_result')) {
+      input.push({ type: 'function_call_output', call_id: block.tool_use_id, output: text(block.content) || (block.is_error ? 'error' : '') });
+    }
+    const parts = blocks.filter(block => block.type === 'text' || block.type === 'image').map(block => block.type === 'text'
+      ? { type: 'input_text', text: String(block.text ?? '') }
+      : { type: 'input_image', image_url: block.source?.type === 'base64' ? `data:${block.source.media_type};base64,${block.source.data}` : block.source?.url });
+    if (parts.length) input.push({ role: 'user', content: parts });
+  }
+  const tools = (body.tools ?? []).filter((tool: Block) => tool.input_schema).map((tool: Block) => ({
+    type: 'function', name: tool.name, description: tool.description ?? '', parameters: tool.input_schema,
+  }));
+  const choice = body.tool_choice?.type;
+  const instructions = text(body.system);
+  return {
+    model, input, stream: Boolean(body.stream),
+    ...(instructions ? { instructions } : {}),
+    ...(body.max_tokens ? { max_output_tokens: body.max_tokens } : {}),
+    ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+    ...(tools.length ? { tools } : {}),
+    ...(tools.length && choice ? { tool_choice: choice === 'any' ? 'required' : choice === 'tool' ? { type: 'function', name: body.tool_choice.name } : choice === 'none' ? 'none' : 'auto' } : {}),
+  };
+}
+
+export function fromResponses(result: Block, model: string): Block {
+  const content: Block[] = [];
+  for (const item of result.output ?? []) {
+    if (item.type === 'reasoning') {
+      const summary = (item.summary ?? []).map((part: Block) => String(part?.text ?? '')).filter(Boolean).join('\n');
+      if (summary) content.push({ type: 'thinking', thinking: summary });
+    } else if (item.type === 'message') {
+      const joined = (item.content ?? []).filter((part: Block) => part?.type === 'output_text' || part?.type === 'text')
+        .map((part: Block) => String(part.text ?? '')).join('');
+      if (joined) content.push({ type: 'text', text: joined });
+    } else if (item.type === 'function_call') {
+      let input = {};
+      try { input = JSON.parse(item.arguments || '{}'); } catch { input = {}; }
+      content.push({ type: 'tool_use', id: item.call_id ?? item.id ?? `call_${randomBytes(6).toString('hex')}`, name: item.name, input });
+    }
+  }
+  const hasTools = content.some(block => block.type === 'tool_use');
+  const stop = hasTools ? 'tool_use' : result.status === 'incomplete' && result.incomplete_details?.reason === 'max_output_tokens' ? 'max_tokens' : 'end_turn';
+  return {
+    id: result.id ?? `msg_${randomBytes(8).toString('hex')}`, type: 'message', role: 'assistant', model, content,
+    stop_reason: stop, stop_sequence: null,
+    usage: { input_tokens: result.usage?.input_tokens ?? 0, output_tokens: result.usage?.output_tokens ?? 0 },
+  };
+}
+
+async function streamResponses(upstream: Response, reply: FastifyReply, model: string) {
+  reply.hijack();
+  const out = reply.raw;
+  out.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const send = (event: string, data: Block) => { if (!out.destroyed) out.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+  send('message_start', { type: 'message_start', message: { id: `msg_${randomBytes(8).toString('hex')}`, type: 'message', role: 'assistant', model,
+    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  let index = -1, open: 'thinking' | 'text' | 'tool' | null = null, hasTool = false, incompleteMax = false;
+  const toolIndex = new Map<string, number>();
+  const usage = { input_tokens: 0, output_tokens: 0 };
+  const close = () => { if (open) send('content_block_stop', { type: 'content_block_stop', index }); open = null; };
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+      if (out.destroyed) break;
+      buffer += decoder.decode(chunk, { stream: true });
+      let split;
+      while ((split = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, split).trim();
+        buffer = buffer.slice(split + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        let parsed: Block;
+        try { parsed = JSON.parse(data); } catch { continue; }
+        const type = String(parsed.type ?? '');
+        if ((type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') && parsed.delta) {
+          if (open !== 'thinking') { close(); index++; open = 'thinking'; send('content_block_start', { type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } }); }
+          send('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: String(parsed.delta) } });
+        } else if (type === 'response.output_text.delta' && parsed.delta) {
+          if (open !== 'text') { close(); index++; open = 'text'; send('content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } }); }
+          send('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: String(parsed.delta) } });
+        } else if (type === 'response.output_item.added' && parsed.item?.type === 'function_call') {
+          close(); index++; open = 'tool'; hasTool = true;
+          const itemId = String(parsed.item.id ?? parsed.item.call_id ?? index);
+          toolIndex.set(itemId, index);
+          send('content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id: parsed.item.call_id ?? parsed.item.id ?? `call_${randomBytes(6).toString('hex')}`, name: parsed.item.name ?? '', input: {} } });
+        } else if (type === 'response.function_call_arguments.delta' && parsed.delta) {
+          const target = toolIndex.get(String(parsed.item_id ?? '')) ?? index;
+          if (target >= 0) send('content_block_delta', { type: 'content_block_delta', index: target, delta: { type: 'input_json_delta', partial_json: String(parsed.delta) } });
+        } else if (type === 'response.output_item.done' && parsed.item?.type === 'function_call') {
+          if (open === 'tool') close();
+        } else if (type === 'response.completed' || type === 'response.incomplete') {
+          const resp = parsed.response ?? {};
+          if (resp.usage) { usage.input_tokens = resp.usage.input_tokens ?? 0; usage.output_tokens = resp.usage.output_tokens ?? 0; }
+          if (resp.status === 'incomplete' && resp.incomplete_details?.reason === 'max_output_tokens') incompleteMax = true;
+        } else if (type === 'response.failed' || type === 'error') {
+          const message = parsed.response?.error?.message ?? parsed.error?.message ?? '上游响应失败';
+          send('error', { type: 'error', error: { type: 'api_error', message: String(message) } });
+        }
+      }
+    }
+    close();
+    const stop = hasTool ? 'tool_use' : incompleteMax ? 'max_tokens' : 'end_turn';
+    send('message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage });
+    send('message_stop', { type: 'message_stop' });
+  } catch (error) {
+    if (!out.destroyed && (error as Error)?.name !== 'AbortError') {
+      send('error', { type: 'error', error: { type: 'api_error', message: error instanceof Error ? error.message : String(error) } });
+    }
+  } finally {
+    if (!out.destroyed) out.end();
+  }
+}
+
 export function registerGateway(app: FastifyInstance) {
   const relay = async (route: Route, endpoint: string, body: Block, reply: FastifyReply, inboundBeta?: string) => {
     const anthropic = route.provider.protocol === 'anthropic-messages';
@@ -180,8 +331,22 @@ export function registerGateway(app: FastifyInstance) {
     const model = route.model;
     const abort = new AbortController();
     reply.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
+    if (route.provider.protocol === 'openai-responses') {
+      const upstream = await fetch(`${route.provider.baseUrl}/responses`, {
+        method: 'POST', redirect: 'error',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${route.provider.apiKey}` },
+        body: JSON.stringify(toResponses(body, model)),
+        signal: abort.signal,
+      });
+      if (!upstream.ok) {
+        const detail = await upstream.text();
+        return reply.code(upstream.status).send({ type: 'error', error: { type: 'api_error', message: detail.slice(0, 2000) } });
+      }
+      if (body.stream) return streamResponses(upstream, reply, model);
+      return fromResponses(await upstream.json() as Block, model);
+    }
     const sendUpstream = (includeUsage: boolean) => fetch(`${route.provider.baseUrl}/chat/completions`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${route.provider.apiKey}` },
       body: JSON.stringify(toChat(body, model, { includeUsage })),
       signal: abort.signal,

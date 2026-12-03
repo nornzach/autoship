@@ -10,7 +10,7 @@ import type { ResolvedProvider } from './agents.js';
 import { containerArgs, containerUrl, removeContainer, restoreOwnership } from './docker.js';
 import type { ContainerMount, TestNetwork } from './docker.js';
 import { flush, publish, record } from './events.js';
-import { openGateway } from './gateway.js';
+import { isGatewayListening, openGateway } from './gateway.js';
 import { runDir } from './git.js';
 import { run, tail } from './process.js';
 import { addUsage, emptyUsage, finishSession, getProvider, startSession } from './store.js';
@@ -60,13 +60,14 @@ async function resolveModel(agentId: AgentId, choice: ModelChoice, execution: Ex
   if (!provider) throw new Error('项目选择的模型供应商已被删除，请在项目设置里重新选择');
   if (!choice.model) throw new Error('项目没有选择模型，请在项目设置里选一个模型');
   if (!provider.apiKey) throw new Error(`模型供应商「${provider.name}」没有填写 API Key`);
-  const local = (url: string) => execution === 'docker' ? containerUrl(url) : url;
   const native = agent.protocols.includes(provider.protocol);
-  if (native && !isolated) return { provider, baseUrl: local(provider.baseUrl), close: () => undefined };
+  if (native && !isolated && (execution !== 'docker' || !isGatewayListening())) {
+    return { provider, baseUrl: execution === 'docker' ? containerUrl(provider.baseUrl) : provider.baseUrl, close: () => undefined };
+  }
   const protocol = native ? provider.protocol : agent.protocols[0]!;
   const gateway = openGateway(provider, protocol, choice.model);
   const translated: ResolvedProvider = { ...provider, protocol, apiKey: gateway.token };
-  return { provider: translated, baseUrl: local(gateway.url), close: gateway.close };
+  return { provider: translated, baseUrl: execution === 'docker' ? (gateway.dockerUrl ?? containerUrl(gateway.url)) : gateway.url, close: gateway.close };
 }
 
 type AgentRequest = Pick<SessionRequest, 'agent' | 'choice' | 'execution' | 'system' | 'prompt' | 'isolated'> & { role?: string };

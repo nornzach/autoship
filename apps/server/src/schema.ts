@@ -84,7 +84,9 @@ export const schema = [
     finished_at DATETIME(3) NULL,
     KEY run_queue (status, created_at),
     KEY run_item (item_id, created_at),
-    KEY run_project (project_id, created_at)
+    KEY run_project (project_id, created_at),
+    KEY run_project_status_phase (project_id, status, phase),
+    KEY run_inbox (replay_of, item_id, created_at, id)
   )`,
   `CREATE TABLE IF NOT EXISTS pr_feedback (
     run_id CHAR(36) NOT NULL, comment_id VARCHAR(100) NOT NULL, note JSON NOT NULL, consumed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -112,7 +114,8 @@ export const schema = [
     type VARCHAR(24) NOT NULL,
     data JSON NOT NULL,
     created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-    PRIMARY KEY (run_id, seq)
+    PRIMARY KEY (run_id, seq),
+    KEY event_run_type_seq (run_id, type, seq)
   )`,
   `CREATE TABLE IF NOT EXISTS actions (
     id CHAR(36) PRIMARY KEY,
@@ -124,8 +127,10 @@ export const schema = [
     requires_kind VARCHAR(16) NULL,
     payload JSON NOT NULL,
     result JSON NULL,
+    pr_number INT GENERATED ALWAYS AS (CASE WHEN kind = 'pr' AND JSON_TYPE(JSON_EXTRACT(result, '$.number')) IN ('INTEGER', 'UNSIGNED INTEGER') THEN CAST(JSON_EXTRACT(result, '$.number') AS UNSIGNED) END) STORED,
     error TEXT NULL,${timestamps},
-    UNIQUE KEY action_position (run_id, position)
+    UNIQUE KEY action_position (run_id, position),
+    KEY action_pr_number (kind, pr_number)
   )`,
   `CREATE TABLE IF NOT EXISTS channels (
     id CHAR(36) PRIMARY KEY,

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Code, Flag, Plus, Send, ShieldCheck, Signpost, Trash, X } from 'lucide-react';
@@ -77,8 +77,11 @@ function Slot({ at, empty, onAdd, children }: { at: StepPoint; empty: boolean; o
   </div>;
 }
 
-export function FlowTab({ project }: { project: Project }) {
+export function FlowTab({ project, onDirty }: { project: Project; onDirty?: (dirty: boolean) => void }) {
   const [flow, setFlow] = useState<FlowStep[]>(project.settings.flow);
+  const dirty = JSON.stringify(flow) !== JSON.stringify(project.settings.flow);
+  useEffect(() => { if (!dirty) setFlow(project.settings.flow); }, [project.settings.flow]);
+  useEffect(() => { onDirty?.(dirty); return () => onDirty?.(false); }, [dirty, onDirty]);
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api<AgentStatus[]>('/agents') }).data ?? [];
   const queryClient = useQueryClient();
   const save = useMutation({
@@ -105,7 +108,7 @@ export function FlowTab({ project }: { project: Project }) {
         </Slot>}
       </div>)}
     </div>
-    <SaveBar dirty={JSON.stringify(flow) !== JSON.stringify(project.settings.flow)} saving={save.isPending} error={save.error}
+    <SaveBar dirty={dirty} saving={save.isPending} error={save.error}
       onSave={() => save.mutate()} onReset={() => setFlow(project.settings.flow)} />
   </div>;
 }

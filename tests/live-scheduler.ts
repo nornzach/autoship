@@ -325,7 +325,7 @@ test('scheduler intake, PR verification and saved project acceptance', async con
     for (const id of [stuck, question, approvalRun]) assert.equal((await store.getRun(id))?.status, 'waiting');
 
     const marker = 'verification-started';
-    const localSettings = { ...settings, verifyScript: `touch ${marker}\nwhile test -f ${marker}; do sleep 0.1; done` };
+    const localSettings = { ...settings, verifyScript: `touch ${marker}\nwhile test -f ${marker}; do echo alive; sleep 0.05; done` };
     await store.updateProject(projectId, { settings: localSettings });
     const longRun = async () => {
       const started = await start();
@@ -341,10 +341,15 @@ test('scheduler intake, PR verification and saved project acceptance', async con
       }, { timeout: 15_000 });
       return { id, done, file };
     };
+    const realSetTimeout = globalThis.setTimeout;
+    const realSleep = (ms: number) => new Promise(resolve => realSetTimeout(resolve, ms));
     context.mock.timers.enable({ apis: ['setTimeout'] });
     try {
       const slow = await longRun();
-      context.mock.timers.tick(2 * 60 * 60_000);
+      for (let step = 0; step < 6; step++) {
+        context.mock.timers.tick(20 * 60_000);
+        await realSleep(100);
+      }
       await rm(slow.file);
       await slow.done;
       assert.equal((await store.getRun(slow.id))?.verify?.passed, true);
@@ -375,5 +380,39 @@ test('scheduler intake, PR verification and saved project acceptance', async con
     try { await processRun(failAtTen); } finally { bus.off('live', onRetry); }
     const advanced = (await store.getRun(failAtTen))!;
     assert.deepEqual([advanced.phase, advanced.round, advanced.waiting, advanced.verify?.commands[0]?.exitCode], ['work', 11, null, 43]);
+    await store.cancelRun(failAtTen);
+
+    // 验证 PR 生成列索引查询、通知失败可重试、收件箱搜索、费用上限熔断与改密
+    assert.equal((await store.findRunForPr('fixture/ready', 9))?.id, delivered);
+    assert.equal(await store.claimNotification(delivered, 'ch-1', 'k1'), true);
+    assert.equal(await store.claimNotification(delivered, 'ch-1', 'k1'), false);
+    await store.finishNotification(delivered, 'ch-1', 'k1', 'network error');
+    assert.equal(await store.claimNotification(delivered, 'ch-1', 'k1'), true);
+    await store.finishNotification(delivered, 'ch-1', 'k1', null);
+    assert.equal(await store.claimNotification(delivered, 'ch-1', 'k1'), false);
+
+    const searched = await app.inject({ method: 'GET', url: '/api/inbox?q=Delivered%20work', cookies });
+    assert.equal(searched.statusCode, 200);
+    assert.ok(searched.json().some((entry: { run: { id: string } }) => entry.run.id === delivered));
+
+    assert.equal((await app.inject({ method: 'PATCH', url: '/api/settings', cookies, payload: { maxRunCostUsd: 0.5 } })).statusCode, 200);
+    const budgetRun = await store.createRun(reviewed, await store.createManualItem(reviewed.id, 'Budget cap test', 'fixture'), { phase: 'work', decision });
+    await store.patchRun(budgetRun, { status: 'running', usage_stats: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, costUsd: 0.6 } });
+    await processRun(budgetRun);
+    assert.equal((await store.getRun(budgetRun))?.waiting?.kind, 'budget');
+    const override = await app.inject({ method: 'POST', url: `/api/runs/${budgetRun}/retry`, cookies, payload: {} });
+    assert.equal(override.statusCode, 200);
+    assert.equal((await store.getRun(budgetRun))?.status, 'queued');
+    await store.cancelRun(budgetRun);
+    await store.setSetting('maxRunCostUsd', null);
+
+    const wrongPw = await app.inject({ method: 'POST', url: '/api/settings/password', cookies, payload: { currentPassword: 'wrong', newPassword: 'new-password-123' } });
+    assert.equal(wrongPw.statusCode, 401);
+    const jobsRes = await app.inject({ method: 'GET', url: '/api/jobs', cookies });
+    assert.equal(jobsRes.statusCode, 200);
+    assert.ok(Array.isArray(jobsRes.json()));
+    const monRes = await app.inject({ method: 'GET', url: '/api/monitor', cookies });
+    assert.equal(monRes.statusCode, 200);
+    assert.equal(typeof monRes.json().usage.todayCostUsd, 'number');
   } finally { await app.close(); await db.pool.end(); }
 });

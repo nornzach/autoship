@@ -5,7 +5,7 @@ import { Bell, Pencil, Plus, Send, Trash } from 'lucide-react';
 import type { Channel, ChannelKind, NotifyEvent, Project } from '../../../../packages/contracts/src/index.js';
 import { channelKinds, notifyEvents } from '../../../../packages/contracts/src/index.js';
 import { api, errorText } from '../api.js';
-import { Badge, Empty, Field, toast } from '../ui.js';
+import { Badge, ConfirmModal, Empty, Field, toast } from '../ui.js';
 
 type Draft = Pick<Channel, 'kind' | 'name' | 'config' | 'events' | 'enabled'>;
 
@@ -47,12 +47,13 @@ function ChannelForm({ project, channel, onDone }: { project: Project; channel: 
 
 function ChannelRow({ project, channel, onEdit }: { project: Project; channel: Channel; onEdit: () => void }) {
   const queryClient = useQueryClient();
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const set = (list: Channel[]) => queryClient.setQueryData(['channels', project.id], list);
   const test = useMutation({ mutationFn: () => api<{ ok: boolean; message: string }>(`/projects/${project.id}/channels/${channel.id}/test`, { body: {} }),
     onSuccess: result => toast(result.ok ? result.message : `发送失败：${result.message}`, !result.ok), onError: error => toast(errorText(error), true) });
   const toggle = useMutation({ mutationFn: () => api<Channel[]>(`/projects/${project.id}/channels/${channel.id}`, { method: 'PATCH', body: { ...channel, enabled: !channel.enabled } }),
     onSuccess: list => { set(list); toast(channel.enabled ? '已停用' : '已启用'); } });
-  const remove = useMutation({ mutationFn: () => api<Channel[]>(`/projects/${project.id}/channels/${channel.id}`, { method: 'DELETE' }), onSuccess: list => { set(list); toast('已删除'); } });
+  const remove = useMutation({ mutationFn: () => api<Channel[]>(`/projects/${project.id}/channels/${channel.id}`, { method: 'DELETE' }), onSuccess: list => { setConfirmRemove(false); set(list); toast('已删除'); } });
   return <div className="item-row">
     <Bell size={16} className={channel.enabled ? '' : 'faint'} />
     <div className="grow stack tight">
@@ -64,8 +65,10 @@ function ChannelRow({ project, channel, onEdit }: { project: Project; channel: C
       <button className="small" disabled={test.isPending} onClick={() => test.mutate()}><Send size={13} />{test.isPending ? '发送中…' : '测试'}</button>
       <button className="ghost small" onClick={() => toggle.mutate()}>{channel.enabled ? '停用' : '启用'}</button>
       <button className="ghost icon small" title="编辑" aria-label="编辑" onClick={onEdit}><Pencil size={14} /></button>
-      <button className="ghost icon small" title="删除" aria-label="删除" onClick={() => { if (confirm(`删除通知渠道「${channel.name}」？`)) remove.mutate(); }}><Trash size={14} /></button>
+      <button className="ghost icon small" title="删除" aria-label="删除" onClick={() => setConfirmRemove(true)}><Trash size={14} /></button>
     </div>
+    {confirmRemove && <ConfirmModal title={`删除通知渠道「${channel.name}」？`} message="删除后该渠道不再收到项目运行简报。" confirmLabel="删除" danger busy={remove.isPending}
+      onConfirm={() => remove.mutate()} onClose={() => setConfirmRemove(false)} />}
   </div>;
 }
 

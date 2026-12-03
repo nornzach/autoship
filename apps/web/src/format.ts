@@ -30,7 +30,7 @@ export const phaseLabel: Record<Phase, string> = {
 export const pointLabel: Record<StepPoint, string> = { before_triage: '接入之后', after_triage: '判断之后', after_work: '编码之后', after_verify: '验证通过之后', after_deliver: '交付之后' };
 
 export const waitingLabel = {
-  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了', blocked: 'agent 停下了', no_changes: '没有改动', step_failed: '节点没通过',
+  approval: '等你确认', question: '等你回答', plan_input: '方案缺少新证据', stuck: '卡住了', blocked: 'agent 停下了', no_changes: '没有改动', step_failed: '节点没通过', budget: '已达费用上限',
 } as const;
 
 export function nextPhase(run: Run) {
@@ -69,9 +69,17 @@ export function errorBrief(text: string | null | undefined): string {
   return cause.replace(/^(判断|编码|验证|节点|交付)会话失败：/, '');
 }
 
-export function errorNextStep(text: string | null | undefined): { label: string; to: string } | null {
+export function errorNextStep(text: string | null | undefined, projectId?: string): { label: string; to: string } | null {
   if (!text) return null;
-  if (/no api key|not logged in|use \/login|api key not found/i.test(text)) return { label: '去接一个模型', to: '/settings' };
-  if (/gh auth|github.*token|bad credentials|github.*\b401\b|\b401 unauthorized\b/i.test(text)) return { label: '检查 GitHub 凭据', to: '/settings/github' };
+  if (/镜像.*不存在|构建工作镜像|宿主机上没有安装|安装到宿主机/i.test(text)) return { label: '去准备 Agent', to: '/settings/agents' };
+  if (/需要指定模型供应商|没有选择模型|模型供应商.*已删除|没有填写 API Key|no api key|not logged in|use \/login|api key not found/i.test(text)) {
+    return /项目设置|项目选择|项目没有选择/.test(text) && projectId
+      ? { label: '去项目设置选模型', to: `/projects/${projectId}/settings` }
+      : { label: '去配置模型', to: '/settings' };
+  }
+  if (/没有可用的 GitHub 凭据|gh auth|github.*token|bad credentials|github.*\b401\b|\b401 unauthorized\b/i.test(text)) return { label: '去配置 GitHub', to: '/settings/github' };
+  if (/费用上限|每日上限/i.test(text)) return { label: '调整费用上限', to: '/settings/system' };
+  if (/启动 Docker|Docker 不可用|Cannot connect to the Docker daemon/i.test(text)) return { label: '查看运行台状态', to: '/monitor' };
+  if (/独立验收脚本|验收环境/i.test(text) && projectId) return { label: '检查项目验收设置', to: `/projects/${projectId}/settings` };
   return null;
 }

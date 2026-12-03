@@ -21,20 +21,24 @@ export function remoteUrl(project: Source) {
   throw new Error('项目没有配置仓库地址或本地路径');
 }
 
-async function authArgs(project: Source) {
-  if (!project.repo) return [];
+async function authEnv(project: Source): Promise<Record<string, string>> {
+  if (!project.repo) return {};
   const token = await githubToken();
-  if (!token) return [];
+  if (!token) return {};
   const basic = Buffer.from(`x-access-token:${token}`).toString('base64');
-  return ['-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+  };
 }
 
-export async function git(cwd: string, args: string[], extra: string[] = []) {
+export async function git(cwd: string, args: string[], extraEnv: Record<string, string> = {}) {
   // safe.bareRepository=explicit 拒绝隐式 bare 仓库；自有镜像用显式 --git-dir 通过加固
   const bare = !await exists(path.join(cwd, '.git')) && await exists(path.join(cwd, 'HEAD'));
   const location = bare ? ['--git-dir', cwd] : [];
-  return output('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', ...location, ...extra, ...args], { cwd: bare ? path.dirname(cwd) : cwd, signal: cancellation.getStore(),
-    fullStdout: args[0] === 'diff' && args.includes('--binary'), env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return output('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', ...location, ...args], { cwd: bare ? path.dirname(cwd) : cwd, signal: cancellation.getStore(),
+    fullStdout: args[0] === 'diff' && args.includes('--binary'), env: { ...process.env, ...extraEnv, GIT_TERMINAL_PROMPT: '0' } });
 }
 
 export const mirrorDir = (project: Project) => path.join(config.reposDir, project.id);
@@ -52,8 +56,8 @@ export async function sourceHead(source: Source) {
     const branches = (await git(dir, ['for-each-ref', '--format=%(refname:lstrip=2)', `--points-at=${sha}`, 'refs/heads'])).split('\n').filter(Boolean);
     return { branch: branches.length === 1 ? branches[0]! : '', ref: sha };
   }
-  const head = await output('git', [...await authArgs(source), 'ls-remote', '--symref', '--', remoteUrl(source), 'HEAD'],
-    { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, signal: cancellation.getStore(), timeoutMs: 60_000 });
+  const head = await output('git', ['ls-remote', '--symref', '--', remoteUrl(source), 'HEAD'],
+    { env: { ...process.env, ...await authEnv(source), GIT_TERMINAL_PROMPT: '0' }, signal: cancellation.getStore(), timeoutMs: 60_000 });
   const symbolic = head.match(/^ref: (refs\/heads\/(.+))\tHEAD$/m);
   if (symbolic) return { branch: symbolic[2]!, ref: symbolic[1]! };
   const sha = head.split('\t')[0];
@@ -65,7 +69,7 @@ export async function refreshMirror(project: Project): Promise<string> {
   const previous = mirrorLocks.get(project.id) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(async () => {
     const dir = mirrorDir(project);
-    const auth = await authArgs(project);
+    const auth = await authEnv(project);
     if (!await exists(dir)) {
       await mkdir(path.dirname(dir), { recursive: true });
       await git(config.reposDir, ['clone', '--bare', remoteUrl(project), dir], auth);
@@ -87,12 +91,12 @@ export async function resolveRevision(project: Project, ref: string, pr?: number
   const mirror = await refreshMirror(project);
   if (pr) {
     ref = `refs/autoship/pr/${pr}`;
-    await git(mirror, ['fetch', remoteUrl(project), `+refs/pull/${pr}/head:${ref}`], await authArgs(project));
+    await git(mirror, ['fetch', remoteUrl(project), `+refs/pull/${pr}/head:${ref}`], await authEnv(project));
   }
   const resolve = () => git(mirror, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
   const sha = await resolve().catch(async error => {
     if (!isCommitId(ref)) throw error;
-    await git(mirror, ['fetch', remoteUrl(project), ref], await authArgs(project));
+    await git(mirror, ['fetch', remoteUrl(project), ref], await authEnv(project));
     return resolve();
   });
   await git(mirror, ['update-ref', `refs/autoship/snapshots/${sha}`, sha]);
@@ -105,7 +109,7 @@ export async function discardChanges(dir: string, sha: string) {
 }
 
 export async function checkoutPullHead(project: Project, dir: string, number: number) {
-  await git(dir, ['fetch', remoteUrl(project), `refs/pull/${number}/head`], await authArgs(project));
+  await git(dir, ['fetch', remoteUrl(project), `refs/pull/${number}/head`], await authEnv(project));
   const sha = await git(dir, ['rev-parse', 'FETCH_HEAD']);
   await discardChanges(dir, sha);
   return sha;
@@ -139,10 +143,17 @@ export async function moveToBase(project: Project, dir: string, branch: string, 
   return { conflicts };
 }
 
+const conflictBlock = /^<<<<<<< .+\r?\n[\s\S]*?^=======\r?\n[\s\S]*?^>>>>>>> /m;
+
 export async function conflictFiles(dir: string, baseSha: string) {
   await git(dir, ['add', '-A']);
-  const found = await git(dir, ['diff', '--cached', '--name-only', '-G', '^(<<<<<<<|>>>>>>>) ', baseSha]);
-  return found.split('\n').filter(Boolean);
+  const candidates = (await git(dir, ['diff', '--cached', '--name-only', '-G', '^<<<<<<< ', baseSha])).split('\n').filter(Boolean);
+  const confirmed: string[] = [];
+  for (const file of candidates) {
+    const content = await readText(path.join(dir, file));
+    if (content && conflictBlock.test(content)) confirmed.push(file);
+  }
+  return confirmed;
 }
 
 export async function diff(dir: string, baseSha: string, prefix = ''): Promise<{ stat: DiffStat; patch: string }> {
@@ -168,7 +179,7 @@ export async function commit(dir: string, message: string) {
 
 export async function push(project: Project, dir: string, ref: string, options?: { expectedHead?: string | null; sha?: string; beforeWrite?: () => Promise<void> }) {
   const checkedOut = project.repo ? [] : ['--receive-pack=git -c receive.denyCurrentBranch=updateInstead receive-pack'];
-  const remote = remoteUrl(project), target = `refs/heads/${ref}`, auth = await authArgs(project);
+  const remote = remoteUrl(project), target = `refs/heads/${ref}`, auth = await authEnv(project);
   const previous = (await git(dir, ['ls-remote', '--refs', remote, target], auth)).split('\t')[0];
   const sha = options?.sha ?? await git(dir, ['rev-parse', 'HEAD']);
   if (previous === sha) return;
@@ -177,7 +188,7 @@ export async function push(project: Project, dir: string, ref: string, options?:
 }
 
 export async function pushTag(project: Project, dir: string, tag: string, sha: string, beforeWrite: () => Promise<void>) {
-  const ref = `refs/tags/${tag}`, auth = await authArgs(project);
+  const ref = `refs/tags/${tag}`, auth = await authEnv(project);
   const read = async () => {
     const refs = (await git(dir, ['ls-remote', remoteUrl(project), ref, `${ref}^{}`], auth)).split('\n').map(line => line.split('\t'));
     return (refs.find(([, name]) => name === `${ref}^{}`) ?? refs.find(([, name]) => name === ref))?.[0];
@@ -216,9 +227,10 @@ export async function cleanupProjectFiles(projectId: string, runIds: string[]) {
 
 export async function archaeology(dir: string): Promise<string> {
   const safe = (args: string[]) => git(dir, args).catch(() => '');
-  const [total, dates, authors, recentLog, tags, notable, rootFiles, workflows, rawChanges] = await Promise.all([
+  const [total, rootDates, lastDateRaw, authors, recentLog, tags, notable, rootFiles, workflows, rawChanges] = await Promise.all([
     safe(['rev-list', '--count', 'HEAD']),
-    safe(['log', '--date=short', '--format=%ad', '--reverse']),
+    safe(['log', '--max-parents=0', '--date=short', '--format=%ad', 'HEAD']),
+    safe(['log', '-n', '1', '--date=short', '--format=%ad', 'HEAD']),
     safe(['shortlog', '-sn', '--no-merges', 'HEAD']),
     safe(['log', '-n', '60', '--no-merges', '--date=short', '--pretty=format:%h %ad %an | %s']),
     safe(['tag', '--sort=-creatordate', '--format=%(refname:short) (%(creatordate:short)) %(contents:subject)']),
@@ -228,9 +240,8 @@ export async function archaeology(dir: string): Promise<string> {
     safe(['log', '-n', '300', '--no-merges', '--name-only', '--pretty=format:---COMMIT---']),
   ]);
 
-  const dateLines = dates.split('\n').filter(Boolean);
-  const firstDate = dateLines[0] ?? '未知';
-  const lastDate = dateLines.at(-1) ?? '未知';
+  const firstDate = rootDates.split('\n').filter(Boolean).sort()[0] ?? '未知';
+  const lastDate = lastDateRaw.trim() || '未知';
 
   const fileCounts = new Map<string, number>();
   const dirCounts = new Map<string, number>();

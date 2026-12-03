@@ -3,10 +3,10 @@ import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, ArrowUp, Inbox as InboxIcon, LogOut, Menu, Moon, Plus, Settings as SettingsIcon, Sun } from 'lucide-react';
+import { Activity, ArrowUp, Inbox as InboxIcon, LogOut, Menu, Moon, Plus, Settings as SettingsIcon, Sun, WifiOff } from 'lucide-react';
 import type { InboxEntry, Project } from '../../../packages/contracts/src/index.js';
 import { api, errorText } from './api.js';
-import { connectLive, disconnectLive } from './live.js';
+import { connectLive, disconnectLive, useLiveStatus } from './live.js';
 import { Inbox } from './pages/inbox.js';
 import { MonitorPage } from './pages/monitor.js';
 import { ProjectPage } from './pages/project.js';
@@ -132,6 +132,7 @@ function Sidebar({ open, compose, close, theme, toggleTheme }: { open: boolean; 
 function Shell() {
   const [composing, setComposing] = useState(false), [menu, setMenu] = useState(false);
   const { theme, toggle } = useTheme();
+  const liveStatus = useLiveStatus();
   const location = useLocation();
   useEffect(() => setMenu(false), [location.pathname]);
   useEffect(() => {
@@ -142,6 +143,7 @@ function Shell() {
   return <div className="app">
     <Sidebar open={menu} compose={() => setComposing(true)} close={() => setMenu(false)} theme={theme} toggleTheme={toggle} />
     <main className="main">
+      {liveStatus === 'reconnecting' && <div className="live-banner" role="status"><WifiOff size={13} />实时连接已断开，正在自动重连…</div>}
       <div className="mobile-bar"><button className="ghost icon" onClick={() => setMenu(!menu)} aria-label="菜单"><Menu size={18} /></button><Mark /><strong className="grow">autoship</strong>
         <button className="ghost icon" aria-label="切换明暗主题" onClick={toggle}>{theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}</button>
         <button className="icon primary" aria-label="新消息" onClick={() => setComposing(true)}><Plus size={16} /></button></div>

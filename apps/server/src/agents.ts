@@ -45,6 +45,7 @@ export interface Adapter {
   protocols: Protocol[];
   launch(input: LaunchInput): Launch;
   parser(): (line: string) => Parsed[];
+  postInstall?(dir: string, log: (text: string) => void): Promise<void>;
 }
 
 const textOf = (content: unknown): string => {
@@ -53,11 +54,53 @@ const textOf = (content: unknown): string => {
   return content.map(part => part && typeof part === 'object' && 'text' in part ? String(part.text) : '').join('');
 };
 
+function asObject(value: unknown): Record<string, any> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
+}
+
 export function parseJson(text: string | null): Record<string, any> | null {
   if (!text) return null;
-  const start = text.indexOf('{'), end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+  const trimmed = text.trim();
+  try {
+    const direct = asObject(JSON.parse(trimmed));
+    if (direct) return direct;
+  } catch { /* fall through */ }
+  const fences = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
+  for (const match of fences) {
+    try {
+      const parsed = asObject(JSON.parse(match[1]!.trim()));
+      if (parsed) return parsed;
+    } catch { continue; }
+  }
+  const candidates: string[] = [];
+  let depth = 0, start = -1, inString = false, escaped = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        candidates.push(trimmed.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = asObject(JSON.parse(candidates[i]!));
+      if (parsed) return parsed;
+    } catch { continue; }
+  }
+  return null;
 }
 
 const piApi: Record<Protocol, string> = {
@@ -196,6 +239,10 @@ const claudeCode: Adapter = {
       return [];
     };
   },
+  async postInstall(dir, log) {
+    log('\nnode install.cjs\n');
+    log(await output('node', [path.join(dir, 'node_modules', this.npmPackage, 'install.cjs')]));
+  },
 };
 
 export const adapters: Record<AgentId, Adapter> = { pi, 'claude-code': claudeCode };
@@ -235,10 +282,7 @@ export async function installOnHost(agent: Adapter, log: (text: string) => void)
   await mkdir(dir, { recursive: true });
   log(`npm install ${agent.npmPackage}@${agent.version}\n`);
   log(await output('npm', ['install', '--prefix', dir, '--save-exact', `${agent.npmPackage}@${agent.version}`]));
-  if (agent.id === 'claude-code') {
-    log('\nnode install.cjs\n');
-    log(await output('node', [path.join(dir, 'node_modules', agent.npmPackage, 'install.cjs')]));
-  }
+  await agent.postInstall?.(dir, log);
   const version = await hostVersion(agent);
   log(`\n已安装：${version?.path} ${version?.version ?? ''}\n`);
 }

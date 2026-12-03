@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import { fromChat, openGateway, registerGateway, toChat } from '../apps/server/src/gateway.js';
+import { fromChat, fromResponses, openGateway, registerGateway, toChat, toResponses } from '../apps/server/src/gateway.js';
 import type { ResolvedProvider } from '../apps/server/src/agents.js';
 
 test('isolated native sessions have a revocable capability for one model, not a provider credential', async context => {
@@ -62,4 +62,63 @@ test('gateway preserves reasoning_content as thinking blocks and allows omitting
     usage: { prompt_tokens: 5, completion_tokens: 2 },
   }, 'r1');
   assert.deepEqual(message.content, [{ type: 'thinking', thinking: 'step 1' }, { type: 'text', text: 'done' }]);
+});
+
+test('anthropic requests and responses translate cleanly to and from openai-responses (non-streaming and streaming)', async context => {
+  const req = toResponses({
+    system: 'be concise', max_tokens: 200, stream: false, tool_choice: { type: 'tool', name: 'Read' },
+    tools: [{ name: 'Read', description: 'read file', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'text', text: 'ok' }, { type: 'tool_use', id: 'c1', name: 'Read', input: { path: 'a.ts' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'hello' }] },
+    ],
+  }, 'gpt-5');
+  assert.equal(req.instructions, 'be concise');
+  assert.equal(req.max_output_tokens, 200);
+  assert.deepEqual(req.tool_choice, { type: 'function', name: 'Read' });
+  assert.equal(req.input.length, 4);
+  assert.equal(req.input[2].type, 'function_call');
+  assert.equal(req.input[3].type, 'function_call_output');
+
+  const msg = fromResponses({
+    id: 'resp_1', status: 'completed',
+    output: [
+      { type: 'reasoning', summary: [{ text: 'plan' }] },
+      { type: 'message', content: [{ type: 'output_text', text: 'working' }] },
+      { type: 'function_call', call_id: 'c2', name: 'Bash', arguments: '{"command":"pwd"}' },
+    ],
+    usage: { input_tokens: 11, output_tokens: 4 },
+  }, 'gpt-5');
+  assert.deepEqual(msg.content, [
+    { type: 'thinking', thinking: 'plan' },
+    { type: 'text', text: 'working' },
+    { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pwd' } },
+  ]);
+  assert.equal(msg.stop_reason, 'tool_use');
+  assert.deepEqual(msg.usage, { input_tokens: 11, output_tokens: 4 });
+
+  const app = Fastify();
+  registerGateway(app);
+  context.after(() => app.close());
+  const session = openGateway({ protocol: 'openai-responses', baseUrl: 'https://provider.invalid/v1', apiKey: 'secret' } as ResolvedProvider, 'anthropic-messages', 'gpt-5');
+  context.after(() => session.close());
+  const sse = [
+    `data: ${JSON.stringify({ type: 'response.reasoning_summary_text.delta', delta: 'think' })}`,
+    `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'hi ' })}`,
+    `data: ${JSON.stringify({ type: 'response.output_item.added', item: { id: 'fc_1', type: 'function_call', call_id: 'call_9', name: 'Read' } })}`,
+    `data: ${JSON.stringify({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{"p":1}' })}`,
+    `data: ${JSON.stringify({ type: 'response.output_item.done', item: { id: 'fc_1', type: 'function_call' } })}`,
+    `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 9, output_tokens: 6 } } })}`,
+  ].join('\n\n') + '\n\n';
+  context.mock.method(globalThis, 'fetch', async (upstream: string) => {
+    assert.equal(upstream, 'https://provider.invalid/v1/responses');
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+  const res = await app.inject({ method: 'POST', url: `${new URL(session.url).pathname}/v1/messages`, payload: { stream: true, messages: [{ role: 'user', content: 'hi' }] } });
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /thinking_delta/);
+  assert.match(res.body, /text_delta/);
+  assert.match(res.body, /input_json_delta/);
+  assert.match(res.body, /"stop_reason":"tool_use"/);
 });

@@ -1,42 +1,65 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { QueryClient } from '@tanstack/react-query';
 import type { LiveEvent, RunEvent } from '../../../packages/contracts/src/index.js';
 import { api } from './api.js';
 
-type Listener = (event: LiveEvent) => void;
-const listeners = new Set<Listener>();
-const reconnectListeners = new Set<() => void>();
+export type LiveStatus = 'idle' | 'connected' | 'reconnecting';
+let liveStatus: LiveStatus = 'idle';
+const statusListeners = new Set<() => void>();
+function setLiveStatus(next: LiveStatus) {
+  if (liveStatus === next) return;
+  liveStatus = next;
+  statusListeners.forEach(listener => listener());
+}
+export function useLiveStatus(): LiveStatus {
+  return useSyncExternalStore(listener => { statusListeners.add(listener); return () => statusListeners.delete(listener); }, () => liveStatus);
+}
+
 let source: EventSource | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let everConnected = false;
+const pendingInvalidations = new Map<string, readonly unknown[]>();
+let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleInvalidate(client: QueryClient, queryKey: readonly unknown[]) {
+  pendingInvalidations.set(JSON.stringify(queryKey), queryKey);
+  if (invalidateTimer) return;
+  invalidateTimer = setTimeout(() => {
+    invalidateTimer = null;
+    const batch = [...pendingInvalidations.values()];
+    pendingInvalidations.clear();
+    for (const key of batch) void client.invalidateQueries({ queryKey: key });
+  }, 250);
+}
 
 export function connectLive(client: QueryClient) {
   if (source) return;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   source = new EventSource('/api/stream');
   source.onopen = () => {
+    setLiveStatus('connected');
     if (everConnected) {
-      void client.invalidateQueries({ queryKey: ['inbox'] });
-      void client.invalidateQueries({ queryKey: ['run'] });
-      for (const listener of reconnectListeners) listener();
+      scheduleInvalidate(client, ['inbox']);
+      scheduleInvalidate(client, ['run']);
+      scheduleInvalidate(client, ['monitor']);
     }
     everConnected = true;
   };
   source.onmessage = message => {
     const event = JSON.parse(message.data) as LiveEvent;
     if (event.kind === 'run') {
-      void client.invalidateQueries({ queryKey: ['inbox'] });
-      void client.invalidateQueries({ queryKey: ['run', event.runId] });
-      void client.invalidateQueries({ queryKey: ['project', event.projectId] });
-      void client.invalidateQueries({ queryKey: ['onboarding', event.projectId] });
-      void client.invalidateQueries({ queryKey: ['memories', event.projectId] });
+      scheduleInvalidate(client, ['inbox']);
+      scheduleInvalidate(client, ['run', event.runId]);
+      scheduleInvalidate(client, ['project', event.projectId]);
+      scheduleInvalidate(client, ['onboarding', event.projectId]);
+      scheduleInvalidate(client, ['memories', event.projectId]);
     }
     if (event.kind === 'event' && ['action', 'phase', 'session', 'note', 'error'].includes(event.event.type)) {
-      void client.invalidateQueries({ queryKey: ['run', event.runId] });
+      scheduleInvalidate(client, ['run', event.runId]);
     }
-    for (const listener of listeners) listener(event);
   };
   source.onerror = () => {
+    if (everConnected) setLiveStatus('reconnecting');
     if (source?.readyState === EventSource.CLOSED) {
       source = null;
       reconnectTimer = setTimeout(() => { reconnectTimer = null; connectLive(client); }, 3000);
@@ -46,9 +69,12 @@ export function connectLive(client: QueryClient) {
 
 export function disconnectLive() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (invalidateTimer) { clearTimeout(invalidateTimer); invalidateTimer = null; }
+  pendingInvalidations.clear();
   source?.close();
   source = null;
   everConnected = false;
+  setLiveStatus('idle');
 }
 
 export function useRunEvents(runId: string) {
@@ -67,27 +93,52 @@ export function useRunEvents(runId: string) {
       if (!fresh.length) return;
       for (const event of fresh) seen.current.add(event.seq);
       while (seen.current.has(contiguous.current + 1)) contiguous.current++;
-      setEvents(current => [...current, ...fresh].sort((a, b) => a.seq - b.seq));
+      setEvents(current => {
+        const lastSeq = current.at(-1)?.seq ?? 0;
+        const inOrder = fresh.every((event, index) => event.seq > (index === 0 ? lastSeq : fresh[index - 1]!.seq));
+        return inOrder ? [...current, ...fresh] : [...current, ...fresh].sort((a, b) => a.seq - b.seq);
+      });
       if (fresh.some(event => event.type === 'message' || event.type === 'session')) setStreaming(null);
     };
     const pending: RunEvent[] = [];
     let loaded = false;
-    const listener: Listener = event => {
-      if (event.runId !== runId) return;
-      if (event.kind === 'event') loaded ? merge([event.event]) : pending.push(event.event);
-      if (event.kind === 'delta') setStreaming(current => ({ sessionId: event.sessionId, text: (current?.sessionId === event.sessionId ? current.text : '') + event.text }));
-    };
+    let openedOnce = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let runSource: EventSource | null = null;
     const catchUp = () => {
       void api<RunEvent[]>(`/runs/${runId}/events?after=${contiguous.current}`).then(missed => { if (alive) merge(missed); }).catch(() => undefined);
     };
-    listeners.add(listener);
-    reconnectListeners.add(catchUp);
+    const open = () => {
+      if (!alive) return;
+      runSource = new EventSource(`/api/stream?runId=${encodeURIComponent(runId)}`);
+      runSource.onopen = () => {
+        if (openedOnce) catchUp();
+        openedOnce = true;
+      };
+      runSource.onmessage = message => {
+        const event = JSON.parse(message.data) as LiveEvent;
+        if (event.runId !== runId) return;
+        if (event.kind === 'event') loaded ? merge([event.event]) : pending.push(event.event);
+        if (event.kind === 'delta') setStreaming(current => ({ sessionId: event.sessionId, text: (current?.sessionId === event.sessionId ? current.text : '') + event.text }));
+      };
+      runSource.onerror = () => {
+        if (runSource?.readyState === EventSource.CLOSED) {
+          runSource = null;
+          if (alive) retryTimer = setTimeout(open, 3000);
+        }
+      };
+    };
+    open();
     void api<RunEvent[]>(`/runs/${runId}/events?after=0`).then(history => {
       if (!alive) return;
       loaded = true;
       merge([...history, ...pending]);
     }).catch(() => { loaded = true; });
-    return () => { alive = false; listeners.delete(listener); reconnectListeners.delete(catchUp); };
+    return () => {
+      alive = false;
+      if (retryTimer) clearTimeout(retryTimer);
+      runSource?.close();
+    };
   }, [runId]);
   return { events, streaming };
 }

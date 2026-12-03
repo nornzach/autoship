@@ -60,6 +60,7 @@ export function EnvironmentFields({ value, onWorkspace, settings, onSettings, co
   const controls = { workspace, onApply: update, onClose: () => setEditor(null) };
   return <>
     <EnvironmentChat context={context} draft={error ? null : draft} onDraft={applyDraft} />
+    {error && <p className="error-text small" role="alert">下方工作区 JSON 存在语法或校验错误，修正后即可继续用可视化表单或 Agent 编辑。</p>}
     {!error && <><Setting label="测试服务" description={services.length ? `服务内存上限合计 ${services.reduce((sum, [, spec]) => sum + spec.memoryMiB, 0)} MiB。` : '可按需添加 Docker 服务。'}>
       {services.map(([name, service]) => <Entry key={name} name={name} detail={`${service.image} · ${service.memoryMiB} MiB`} edit={() => setEditor({ type: 'service', name })}
         remove={() => update({ ...workspace, services: Object.fromEntries(services.filter(([key]) => key !== name)) })} />)}

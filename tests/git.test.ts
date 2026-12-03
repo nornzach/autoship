@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { archaeology, checkoutPullHead, git } from '../apps/server/src/git.js';
+import { archaeology, checkoutPullHead, conflictFiles, git } from '../apps/server/src/git.js';
 import { verifyCopy } from '../apps/server/src/workspace.js';
 
 test('a changed pull request is reviewed from its fetched head', async () => {
@@ -88,6 +88,25 @@ test('archaeology extracts hotspots, co-changed files, tags and recent commits f
     assert.match(report, /src\/config\.ts <-> src\/core\.ts/);
     assert.match(report, /v0\.1\.0/);
     assert.match(report, /refactor: simplify config loading/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('conflictFiles flags real three-part merge conflicts without tripping on lone marker text', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'autoship-conflict-'));
+  try {
+    await git(dir, ['init', '-q']);
+    await git(dir, ['config', 'user.name', 'test']);
+    await git(dir, ['config', 'user.email', 'test@example.com']);
+    await writeFile(path.join(dir, 'doc.md'), 'init\n');
+    await git(dir, ['add', '-A']);
+    await git(dir, ['commit', '-q', '-m', 'base']);
+    const base = await git(dir, ['rev-parse', 'HEAD']);
+
+    await writeFile(path.join(dir, 'doc.md'), 'Example mention:\n<<<<<<< HEAD is a marker\n');
+    await writeFile(path.join(dir, 'real.ts'), '<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> main\n');
+    assert.deepEqual(await conflictFiles(dir, base), ['real.ts']);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
