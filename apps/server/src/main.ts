@@ -21,7 +21,18 @@ process.on('unhandledRejection', reason => {
   console.error('未处理的异步错误（服务继续运行）：', reason);
 });
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'warn' }, bodyLimit: 20 * 1024 * 1024 });
+const app = Fastify({
+  logger: { level: process.env.LOG_LEVEL ?? 'warn' },
+  bodyLimit: 20 * 1024 * 1024,
+  trustProxy: ['127.0.0.1', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+});
+app.addHook('onSend', async (_request, reply, payload) => {
+  if (!reply.hasHeader('x-content-type-options')) reply.header('x-content-type-options', 'nosniff');
+  if (!reply.hasHeader('x-frame-options')) reply.header('x-frame-options', 'DENY');
+  if (!reply.hasHeader('referrer-policy')) reply.header('referrer-policy', 'strict-origin-when-cross-origin');
+  if (!reply.hasHeader('permissions-policy')) reply.header('permissions-policy', 'camera=(), microphone=(), geolocation=()');
+  return payload;
+});
 await app.register(cookie);
 registerGateway(app);
 registerApi(app);

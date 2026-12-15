@@ -134,11 +134,16 @@ export async function containerArgs(input: { name: string; image: string; runId:
     '-w', '/workspace', '--entrypoint', input.command[0], input.image, ...input.command.slice(1)];
 }
 
-export async function restoreOwnership(image: string, paths: string[]) {
+export async function restoreOwnership(image: string, paths: string[], fallbackImage?: string) {
   if (process.platform === 'darwin' || !paths.length) return;
   const { uid, gid } = os.userInfo();
-  await run('docker', ['run', '--rm', '--network', 'none', '--user', '0:0', ...paths.flatMap((source, index) => ['-v', `${source}:/own/${index}`]),
-    '--entrypoint', 'chown', image, '-R', `${uid}:${gid}`, ...paths.map((_, index) => `/own/${index}`)], { timeoutMs: 120_000 }).catch(() => undefined);
+  const args = (target: string) => ['run', '--rm', '--network', 'none', '--user', '0:0',
+    ...paths.flatMap((source, index) => ['-v', `${source}:/own/${index}`]),
+    '--entrypoint', 'chown', target, '-R', `${uid}:${gid}`, ...paths.map((_, index) => `/own/${index}`)];
+  // 优先用平台可信镜像，避免被项目环境脚本投毒的镜像以 root 执行；可信镜像缺失时退回本次运行镜像
+  const result = await run('docker', args(image), { timeoutMs: 120_000 }).catch(() => null);
+  if (result?.code === 0 || !fallbackImage || fallbackImage === image) return;
+  await run('docker', args(fallbackImage), { timeoutMs: 120_000 }).catch(() => undefined);
 }
 
 export async function removeContainer(name: string) {

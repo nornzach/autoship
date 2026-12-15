@@ -63,7 +63,7 @@ function StepCard({ step, agents, onChange, onRemove, onMove }: {
 function Slot({ at, empty, onAdd, children }: { at: StepPoint; empty: boolean; onAdd: (step: FlowStep) => void; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const add = (name: string, instruction: string) => {
-    onAdd({ id: crypto.randomUUID(), name, at, instruction, edit: false, enabled: true, agent: null, model: { providerId: null, model: '' } });
+    onAdd({ id: crypto.randomUUID?.() ?? `step-${Date.now()}-${Math.random().toString(36).slice(2)}`, name, at, instruction, edit: false, enabled: true, agent: null, model: { providerId: null, model: '' } });
     setOpen(false);
   };
   return <div className="flow-slot">

@@ -53,6 +53,12 @@ function trustOf(association: string | undefined): Trust {
   return 'other';
 }
 
+const trustedAssociations = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+// 标记可被任何人复制，只有受信作者发的标记才算 autoship 自己的评论，避免伪造 mine 绕过隔离/抑制反馈
+export function isMine(body: string, association: string | undefined) {
+  return markerPattern.test(body) && trustedAssociations.includes(association ?? '');
+}
+
 export async function login() {
   const gh = await client();
   return (await gh.users.getAuthenticated()).data.login;
@@ -100,7 +106,7 @@ export async function updatedItems(repo: string, since: string | null, watch: { 
       ? await gh.paginate(gh.issues.listComments, { owner, repo: name, issue_number: issue.number, per_page: 100 }) : [];
     const thread: Comment[] = comments.map(comment => ({
       id: String(comment.id), author: comment.user?.login ?? 'ghost', trust: trustOf(comment.author_association),
-      body: comment.body ?? '', at: comment.created_at, ...(markerPattern.test(comment.body ?? '') ? { mine: true } : {}),
+      body: comment.body ?? '', at: comment.created_at, ...(isMine(comment.body ?? '', comment.author_association) ? { mine: true } : {}),
     }));
     if (kind === 'pull_request') {
       const [reviews, reviewComments] = await Promise.all([
@@ -116,7 +122,7 @@ export async function updatedItems(repo: string, since: string | null, watch: { 
         thread.push({
           id: `review:${review.id}`, author: review.user?.login ?? 'ghost', trust: trustOf(review.author_association),
           body: `${label}${body || '请根据评审意见修改。'}`, at: review.submitted_at ?? issue.updated_at,
-          ...(markerPattern.test(body) ? { mine: true } : {}), ...(informational.has(review.id) ? { informational: true } : {}),
+          ...(isMine(body, review.author_association) ? { mine: true } : {}), ...(informational.has(review.id) ? { informational: true } : {}),
         });
       }
       for (const comment of reviewComments) {
@@ -126,7 +132,7 @@ export async function updatedItems(repo: string, since: string | null, watch: { 
         thread.push({
           id: `pr-comment:${comment.id}`, author: comment.user?.login ?? 'ghost', trust: trustOf(comment.author_association),
           body: loc ? `[行内评论 ${loc}]\n${body}` : body, at: comment.created_at,
-          ...(markerPattern.test(body) ? { mine: true } : {}),
+          ...(isMine(body, comment.author_association) ? { mine: true } : {}),
           ...(comment.pull_request_review_id != null && informational.has(comment.pull_request_review_id) ? { informational: true } : {}),
         });
       }
@@ -199,27 +205,90 @@ export interface CheckFailure { name: string; conclusion: string; summary: strin
 
 export async function checkState(repo: string, sha: string): Promise<{ state: 'none' | 'pending' | 'success' | 'failure'; failures: CheckFailure[] }> {
   const gh = await client();
-  const [runs, status] = await Promise.all([
-    gh.checks.listForRef({ ...split(repo), ref: sha, per_page: 100 }),
-    gh.repos.getCombinedStatusForRef({ ...split(repo), ref: sha }),
-  ]);
-  const checks = runs.data.check_runs;
-  if (!checks.length && !status.data.statuses.length) return { state: 'none', failures: [] };
-  if (checks.some(check => check.status !== 'completed') || status.data.state === 'pending' && status.data.statuses.length) return { state: 'pending', failures: [] };
+  const target = split(repo);
+  const isForbidden = (error: unknown) => typeof error === 'object' && error !== null && 'status' in error && (error as { status?: number }).status === 403;
+
+  // Fine-grained PAT 无法授予 checks:read，调用 checks.listForRef 会 403；此时自动回退到 Actions workflow runs API
+  type CheckItem = { name: string; status: string | null; conclusion: string | null; summary: string; url: string | null };
+  let checks: CheckItem[] = [];
+  let checksReadable = true;
+  try {
+    const runs = await gh.checks.listForRef({ ...target, ref: sha, per_page: 100 });
+    checks = runs.data.check_runs.map(check => ({
+      name: check.name,
+      status: check.status,
+      conclusion: check.conclusion,
+      summary: [check.output?.title, check.output?.summary, check.output?.text].filter(Boolean).join('\n').slice(0, 2000),
+      url: check.html_url ?? null,
+    }));
+  } catch (error) {
+    if (!isForbidden(error)) throw error;
+    try {
+      const wf = await gh.actions.listWorkflowRunsForRepo({ ...target, head_sha: sha, per_page: 100 });
+      // 同一工作流在重跑时可能存在多条记录，仅保留最新一次运行
+      const latestByWorkflow = new Map<number, (typeof wf.data.workflow_runs)[number]>();
+      for (const run of wf.data.workflow_runs) {
+        const prev = latestByWorkflow.get(run.workflow_id);
+        if (!prev || run.id > prev.id) latestByWorkflow.set(run.workflow_id, run);
+      }
+      const badConclusions = ['failure', 'cancelled', 'timed_out', 'action_required'];
+      checks = await Promise.all([...latestByWorkflow.values()].map(async run => {
+        let summary = '';
+        if (run.status === 'completed' && badConclusions.includes(run.conclusion ?? '')) {
+          const jobs = await gh.actions.listJobsForWorkflowRun({ ...target, run_id: run.id, per_page: 50 }).then(r => r.data.jobs).catch(() => []);
+          const failedJobs = jobs.filter(job => badConclusions.includes(job.conclusion ?? ''));
+          if (failedJobs.length) {
+            summary = failedJobs.map(job => {
+              const failedStep = job.steps?.find(step => badConclusions.includes(step.conclusion ?? ''));
+              return failedStep ? `${job.name} / ${failedStep.name}: ${failedStep.conclusion}` : `${job.name}: ${job.conclusion}`;
+            }).join('\n').slice(0, 2000);
+          }
+        }
+        return {
+          name: run.name ?? `workflow#${run.workflow_id}`,
+          status: run.status,
+          conclusion: run.conclusion,
+          summary,
+          url: run.html_url ?? null,
+        };
+      }));
+    } catch (wfError) {
+      if (!isForbidden(wfError)) throw wfError;
+      checksReadable = false;
+    }
+  }
+
+  let statuses: { state: string; context: string; description: string | null; target_url: string | null }[] = [];
+  let combinedState = 'pending';
+  let statusReadable = true;
+  try {
+    const status = await gh.repos.getCombinedStatusForRef({ ...target, ref: sha });
+    statuses = status.data.statuses;
+    combinedState = status.data.state;
+  } catch (error) {
+    if (!isForbidden(error)) throw error;
+    statusReadable = false;
+  }
+
+  if (!checksReadable && !statusReadable) {
+    throw new Error('GitHub Token 无法读取 CI 检查状态（checks / actions / commit statuses 均返回 403），请在 Fine-grained PAT 中授予 Actions: Read 权限');
+  }
+
+  if (!checks.length && !statuses.length) return { state: 'none', failures: [] };
+  if (checks.some(check => check.status !== 'completed') || combinedState === 'pending' && statuses.length) return { state: 'pending', failures: [] };
   const bad = ['failure', 'cancelled', 'timed_out', 'action_required'];
   const failures: CheckFailure[] = [];
   for (const check of checks) {
     if (bad.includes(check.conclusion ?? '')) {
-      const detail = [check.output?.title, check.output?.summary, check.output?.text].filter(Boolean).join('\n').slice(0, 2000);
-      failures.push({ name: check.name, conclusion: check.conclusion ?? 'failure', summary: detail, url: check.html_url ?? null });
+      failures.push({ name: check.name, conclusion: check.conclusion ?? 'failure', summary: check.summary, url: check.url });
     }
   }
-  for (const entry of status.data.statuses) {
+  for (const entry of statuses) {
     if (entry.state === 'failure' || entry.state === 'error') {
       failures.push({ name: entry.context, conclusion: entry.state, summary: entry.description ?? '', url: entry.target_url ?? null });
     }
   }
-  if (failures.length || status.data.state === 'failure') return { state: 'failure', failures };
+  if (failures.length || combinedState === 'failure') return { state: 'failure', failures };
   return { state: 'success', failures: [] };
 }
 
@@ -269,7 +338,7 @@ export async function archaeology(repo: string): Promise<string> {
       const comments = issue.comments
         ? await gh.issues.listComments({ ...target, issue_number: issue.number, per_page: 20 }).then(res => res.data).catch(() => [])
         : [];
-      const maintainerReply = [...comments].reverse().find(c => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association ?? '')) ?? comments.at(-1);
+      const maintainerReply = [...comments].reverse().find(c => trustedAssociations.includes(c.author_association ?? ''));
       const tags = issue.labels.map(l => typeof l === 'string' ? l : l.name).filter(Boolean).join(', ');
       return `- #${issue.number} ${issue.title}${tags ? ` [${tags}]` : ''}${maintainerReply ? `\n  维护者回复：${clip(maintainerReply.body, 280)}` : ''}`;
     }));

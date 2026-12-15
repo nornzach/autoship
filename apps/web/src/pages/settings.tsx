@@ -206,11 +206,12 @@ function System() {
     gitAuthor: s.gitAuthor, publicUrl: s.publicUrl,
   });
   const [form, setForm] = useState<ReturnType<typeof pick> | null>(null);
+  const [capDraft, setCapDraft] = useState<{ run?: string; daily?: string }>({});
   const initial = settings ? pick(settings) : null;
   useEffect(() => { if (initial && !form) setForm(initial); }, [settings]);
   const save = useMutation({
-    mutationFn: () => api<Settings>('/settings', { method: 'PATCH', body: form }),
-    onSuccess: result => { queryClient.setQueryData(['settings'], result); setForm(pick(result)); toast('已保存'); },
+    mutationFn: (payload: ReturnType<typeof pick>) => api<Settings>('/settings', { method: 'PATCH', body: payload }),
+    onSuccess: result => { queryClient.setQueryData(['settings'], result); setForm(pick(result)); setCapDraft({}); toast('已保存'); },
   });
   if (!form || !initial) return <Skeleton rows={4} />;
   const parseCap = (value: string) => {
@@ -219,16 +220,27 @@ function System() {
     const num = Number(trimmed);
     return Number.isFinite(num) && num > 0 ? num : null;
   };
+  const commitCap = (field: 'maxRunCostUsd' | 'maxDailyCostUsd', key: 'run' | 'daily', raw: string) => {
+    setForm({ ...form, [field]: parseCap(raw) });
+    setCapDraft(draft => ({ ...draft, [key]: undefined }));
+  };
+  const effectiveForm = {
+    ...form,
+    maxRunCostUsd: capDraft.run !== undefined ? parseCap(capDraft.run) : form.maxRunCostUsd,
+    maxDailyCostUsd: capDraft.daily !== undefined ? parseCap(capDraft.daily) : form.maxDailyCostUsd,
+  };
   return <div className="settings">
     <SettingsGroup title="运行">
       <Setting label="同时运行的任务数" description="判断可以并行；同一个项目同一时间只有一个任务在编码或验证。">
         <input type="number" min={1} max={20} style={{ width: 120 }} value={form.maxConcurrentRuns} onChange={event => setForm({ ...form, maxConcurrentRuns: Number(event.target.value) })} /></Setting>
-      <Setting label="单次运行费用上限（USD）" description="超过后在下一阶段暂停等你确认，留空表示不限制。">
-        <input type="number" min={0} step="0.5" placeholder="不限" style={{ width: 120 }} value={form.maxRunCostUsd ?? ''}
-          onChange={event => setForm({ ...form, maxRunCostUsd: parseCap(event.target.value) })} /></Setting>
-      <Setting label="每日总费用上限（USD）" description="按当日 UTC 统计所有会话费用，留空表示不限制。">
-        <input type="number" min={0} step="1" placeholder="不限" style={{ width: 120 }} value={form.maxDailyCostUsd ?? ''}
-          onChange={event => setForm({ ...form, maxDailyCostUsd: parseCap(event.target.value) })} /></Setting>
+      <Setting label="单次运行费用上限（USD）" description="超过后在下一阶段暂停等你确认，留空表示不限制。费用按 agent 自报统计；自定义模型若 CLI 不计价则费用为 0，上限不会触发。">
+        <input type="number" min={0} step="0.5" placeholder="不限" style={{ width: 120 }} value={capDraft.run ?? form.maxRunCostUsd?.toString() ?? ''}
+          onChange={event => setCapDraft(draft => ({ ...draft, run: event.target.value }))}
+          onBlur={event => commitCap('maxRunCostUsd', 'run', event.target.value)} /></Setting>
+      <Setting label="每日总费用上限（USD）" description="按当日 UTC 统计所有会话费用，留空表示不限制。同样依赖 agent 自报费用。">
+        <input type="number" min={0} step="1" placeholder="不限" style={{ width: 120 }} value={capDraft.daily ?? form.maxDailyCostUsd?.toString() ?? ''}
+          onChange={event => setCapDraft(draft => ({ ...draft, daily: event.target.value }))}
+          onBlur={event => commitCap('maxDailyCostUsd', 'daily', event.target.value)} /></Setting>
       <Setting label="访问地址" description="通知里「打开这次运行」用这个地址。想在手机上点开，就填局域网或公网能访问的地址。">
         <input className="code" placeholder={settings?.defaultPublicUrl} value={form.publicUrl} onChange={event => setForm({ ...form, publicUrl: event.target.value })} /></Setting>
     </SettingsGroup>
@@ -237,7 +249,7 @@ function System() {
       <Setting label="邮箱"><input value={form.gitAuthor.email} onChange={event => setForm({ ...form, gitAuthor: { ...form.gitAuthor, email: event.target.value } })} /></Setting>
     </SettingsGroup>
     <PasswordGroup />
-    <SaveBar dirty={JSON.stringify(form) !== JSON.stringify(initial)} saving={save.isPending} error={save.error} onSave={() => save.mutate()} onReset={() => setForm(initial)} />
+    <SaveBar dirty={JSON.stringify(effectiveForm) !== JSON.stringify(initial)} saving={save.isPending} error={save.error} onSave={() => save.mutate(effectiveForm)} onReset={() => { setForm(initial); setCapDraft({}); }} />
   </div>;
 }
 

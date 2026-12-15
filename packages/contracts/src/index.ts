@@ -212,6 +212,7 @@ export interface ObserverReport {
 export interface Waiting {
   kind: 'approval' | 'question' | 'plan_input' | 'stuck' | 'blocked' | 'no_changes' | 'step_failed' | 'budget';
   message: string;
+  cap?: 'run' | 'daily';
 }
 
 export interface Usage {

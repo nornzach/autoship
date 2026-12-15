@@ -11,6 +11,7 @@ import { executionProject, fingerprint, needsIsolation, readAcceptance, verifica
 import { writeBundle } from './bundle.js';
 import { cacheVolume, projectImage, resolveImage } from './docker.js';
 import { eventsAfter, record, touched } from './events.js';
+import { isTransientUpstreamError } from './gateway.js';
 import * as git from './git.js';
 import * as ws from './workspace.js';
 import { withServices } from './services.js';
@@ -75,11 +76,23 @@ interface Context {
 
 type Step = 'next' | 'stop';
 
+const phaseTransientDelaysMs = [10_000, 25_000, 45_000];
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function processRun(runId: string): Promise<void> {
   if (controllers.has(runId)) return runningPromises.get(runId) ?? Promise.resolve();
   const controller = new AbortController();
   controllers.set(runId, controller);
   const task = git.cancellation.run(controller.signal, async () => {
+    let transientKey = '', transientRetries = 0;
     try {
       for (;;) {
         const run = await getRun(runId);
@@ -98,14 +111,28 @@ export function processRun(runId: string): Promise<void> {
         if (['triage', 'work', 'step', 'analyze', 'review'].includes(run.phase)) {
           const exceeded = await checkBudget(context);
           if (exceeded) {
-            await wait(context, 'budget', exceeded);
+            await wait(context, 'budget', exceeded.message, exceeded.cap);
             touched(runId, run.projectId);
             return;
           }
         }
-        const step = await phases[run.phase](context);
-        touched(runId, run.projectId);
-        if (step === 'stop') return;
+        const key = `${run.phase}:${run.round}`;
+        if (key !== transientKey) { transientKey = key; transientRetries = 0; }
+        try {
+          const step = await phases[run.phase](context);
+          transientRetries = 0;
+          touched(runId, run.projectId);
+          if (step === 'stop') return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const delayMs = phaseTransientDelaysMs[transientRetries];
+          if (controller.signal.aborted || delayMs === undefined || !isTransientUpstreamError(message)) throw error;
+          transientRetries++;
+          await record(runId, 'note', { kind: 'retry', message: `上游模型或网络波动，${Math.round(delayMs / 1000)} 秒后自动重试当前阶段（第 ${transientRetries}/${phaseTransientDelaysMs.length} 次）：${message}` });
+          touched(runId, run.projectId);
+          await sleepWithSignal(delayMs, controller.signal);
+          if (controller.signal.aborted) return;
+        }
       }
     } catch (error) {
       const run = await getRun(runId);
@@ -132,14 +159,14 @@ async function enter(context: Context, phase: Phase) {
   await record(context.run.id, 'phase', { phase, round: context.run.round });
 }
 
-async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'], message: string): Promise<Step> {
-  if (!await patchRunningRun(context.run.id, { status: 'waiting', waiting: { kind, message }, lease_owner: null, lease_until: null })) return 'stop';
+async function wait(context: Context, kind: NonNullable<Run['waiting']>['kind'], message: string, cap?: 'run' | 'daily'): Promise<Step> {
+  if (!await patchRunningRun(context.run.id, { status: 'waiting', waiting: { kind, message, ...(cap ? { cap } : {}) }, lease_owner: null, lease_until: null })) return 'stop';
   await record(context.run.id, 'note', { kind: 'waiting', waiting: kind, message });
   void notifyRun(context.run.id);
   return 'stop';
 }
 
-async function checkBudget(context: Context): Promise<string | null> {
+async function checkBudget(context: Context): Promise<{ message: string; cap: 'run' | 'daily' } | null> {
   const [runCap, dailyCap] = await Promise.all([
     getSetting<number | null>('maxRunCostUsd', null),
     getSetting<number | null>('maxDailyCostUsd', null),
@@ -148,13 +175,13 @@ async function checkBudget(context: Context): Promise<string | null> {
     const events = await eventsAfter(context.run.id, 0);
     const overridden = events.some(event => event.type === 'note' && event.data.kind === 'budget_override');
     if (!overridden) {
-      return `本次运行已消耗 $${context.run.usage.costUsd.toFixed(2)}，达到单次上限 $${runCap.toFixed(2)}。确认继续或到「设置 → 系统」调整上限。`;
+      return { cap: 'run', message: `本次运行已消耗 $${context.run.usage.costUsd.toFixed(2)}，达到单次上限 $${runCap.toFixed(2)}。确认继续或到「设置 → 系统」调整上限。` };
     }
   }
   if (dailyCap !== null && dailyCap > 0) {
     const spent = await todayCostUsd();
     if (spent >= dailyCap) {
-      return `今日累计费用已达 $${spent.toFixed(2)}（上限 $${dailyCap.toFixed(2)}）。可到「设置 → 系统」提高每日上限后再继续。`;
+      return { cap: 'daily', message: `今日累计费用已达 $${spent.toFixed(2)}（上限 $${dailyCap.toFixed(2)}）。到「设置 → 系统」提高每日上限后才能继续。` };
     }
   }
   return null;
@@ -969,7 +996,13 @@ async function verify(context: Context): Promise<Step> {
     await executeVerification(context, dir, commands, box, result);
   }
   if (context.signal.aborted) return 'stop';
-  if (result.passed && candidate.fresh.length) await commitEnvironment(context, candidate.fresh);
+  if (result.passed && candidate.fresh.length) {
+    if (needsIsolation(context.item)) {
+      await record(context.run.id, 'note', { kind: 'environment', message: `不受信条目提出的环境依赖未自动写入项目配置（需维护者审查后手动添加）：${candidate.fresh.map(entry => entry.command).join('；')}` });
+    } else {
+      await commitEnvironment(context, candidate.fresh);
+    }
+  }
   result.inputKey = verificationKey(context.project, context.run, result.repositories) ?? undefined;
   await patchRun(context.run.id, { verify: result });
   context.run = { ...context.run, verify: result };
@@ -1195,6 +1228,17 @@ async function deliver(context: Context): Promise<Step> {
       if (context.signal.aborted) return 'stop';
       if (error instanceof ControlsChanged) return 'next';
       if (error instanceof CiPending) {
+        const waitSince = Number(action.payload.ciWaitSince) || Date.now();
+        if (!action.payload.ciWaitSince) {
+          action.payload = { ...action.payload, ciWaitSince: waitSince };
+          await patchAction(action.id, { payload: action.payload });
+        }
+        if (Date.now() - waitSince > 45 * 60_000) {
+          const message = '等待 CI 超过 45 分钟，请检查 CI 状态后重试';
+          await patchAction(action.id, { status: 'failed', error: message });
+          await record(context.run.id, 'action', { kind: action.kind, status: 'failed', summary: describe(action, context), error: message });
+          throw new Error(`${describe(action, context)}失败：${message}`);
+        }
         if (!error.message || action.result?.message !== error.message) await record(context.run.id, 'note', { kind: 'ci', message: error.message || 'CI 正在运行，一分钟后复查' });
         if (!await patchRunningRun(context.run.id, { status: 'queued', lease_owner: null, lease_until: new Date(Date.now() + 60_000) })) return 'stop';
         return 'stop';
@@ -1271,6 +1315,20 @@ async function execute(context: Context, action: DeliveryAction, actions: Action
       if (pull.merged && pull.mergeSha) return { number, sha: pull.mergeSha, changedHead: pull.headSha !== action.payload.sha };
       if (pull.headSha !== action.payload.sha) throw new CiPending();
       const checks = await github.checkState(project.repo, pull.headSha);
+      const now = Date.now();
+      const noneSince = Number(action.payload.ciNoneSince) || 0;
+      if (checks.state === 'none') {
+        // CI 可能在 push 后数秒才注册；none 持续 30s 才认定确无检查，避免抢在 CI 注册前合并
+        if (!noneSince) {
+          action.payload = { ...action.payload, ciNoneSince: now };
+          await patchAction(action.id, { payload: action.payload });
+          throw new CiPending('CI 尚未注册，宽限 30 秒后复查');
+        }
+        if (now - noneSince < 30_000) throw new CiPending('CI 尚未注册，宽限期内，稍后复查');
+      } else if (noneSince) {
+        action.payload = { ...action.payload, ciNoneSince: null };
+        await patchAction(action.id, { payload: action.payload });
+      }
       if (checks.state === 'pending') throw new CiPending();
       if (checks.state === 'failure') throw new CiFailureError(checks.failures);
       try {
@@ -1381,7 +1439,7 @@ async function analyze(context: Context): Promise<Step> {
   await patchRun(context.run.id, { agent: cfg.agent, provider_id: cfg.model.providerId, model: cfg.model.model || null });
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'analyze', label: '深度分析', readOnly: true, agent: cfg.agent, choice: cfg.model,
-    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    execution: context.project.repo ? 'docker' : context.project.settings.execution, ...await sandbox(context, context.project.repo ? 'docker' : context.project.settings.execution),
     workspace: dir, repositoryPaths: repositoryPaths(context), system: analyzeSystem(context.project),
     signal: context.signal,
   }, analyzePrompt, toProfile)
@@ -1416,7 +1474,7 @@ async function reviewProfile(context: Context): Promise<Step> {
   let finalProfile = draft;
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'review', label: '交叉审查', readOnly: true, agent: cfg.agent, choice: cfg.model,
-    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    execution: context.project.repo ? 'docker' : context.project.settings.execution, ...await sandbox(context, context.project.repo ? 'docker' : context.project.settings.execution),
     workspace: dir, repositoryPaths: repositoryPaths(context), system: reviewProfileSystem(context.project),
     signal: context.signal,
   }, reviewProfilePrompt, toProfile)
@@ -1472,7 +1530,7 @@ async function consolidate(context: Context): Promise<Step> {
   await patchRun(context.run.id, { agent: cfg.agent, provider_id: cfg.model.providerId, model: cfg.model.model || null });
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'review', label: '认知演进', readOnly: true, agent: cfg.agent, choice: cfg.model,
-    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    execution: context.project.repo ? 'docker' : context.project.settings.execution, ...await sandbox(context, context.project.repo ? 'docker' : context.project.settings.execution),
     workspace: dir, repositoryPaths: repositoryPaths(context), system: consolidateSystem(context.project),
     signal: context.signal,
   }, consolidatePrompt, raw => Array.isArray(raw.memories) ? {
@@ -1546,7 +1604,7 @@ async function maybeReflect(context: Context) {
   const { triage: cfg } = context.project.settings;
   const outcome = await askForJson(context, {
     runId: context.run.id, role: 'reflect', label: '反思沉淀', readOnly: true, agent: cfg.agent, choice: cfg.model,
-    execution: context.project.settings.execution, ...await sandbox(context, context.project.settings.execution),
+    execution: context.project.repo ? 'docker' : context.project.settings.execution, ...await sandbox(context, context.project.repo ? 'docker' : context.project.settings.execution),
     workspace: dir, repositoryPaths: repositoryPaths(context), system: reflectSystem(context.project),
     signal: context.signal,
   }, reflectPrompt, raw => Array.isArray(raw.memories) ? strings(raw.memories) : null).catch(() => null);

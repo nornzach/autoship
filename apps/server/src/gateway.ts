@@ -162,7 +162,8 @@ async function streamChat(upstream: Response, reply: FastifyReply, model: string
     send('message_stop', { type: 'message_stop' });
   } catch (error) {
     if (!out.destroyed && (error as Error)?.name !== 'AbortError') {
-      send('error', { type: 'error', error: { type: 'api_error', message: error instanceof Error ? error.message : String(error) } });
+      const message = error instanceof Error ? error.message : String(error);
+      send('error', { type: 'error', error: { type: 'api_error', message: `502 server_error: ${message}` } });
     }
   } finally {
     if (!out.destroyed) out.end();
@@ -281,8 +282,10 @@ async function streamResponses(upstream: Response, reply: FastifyReply, model: s
           if (resp.usage) { usage.input_tokens = resp.usage.input_tokens ?? 0; usage.output_tokens = resp.usage.output_tokens ?? 0; }
           if (resp.status === 'incomplete' && resp.incomplete_details?.reason === 'max_output_tokens') incompleteMax = true;
         } else if (type === 'response.failed' || type === 'error') {
-          const message = parsed.response?.error?.message ?? parsed.error?.message ?? '上游响应失败';
-          send('error', { type: 'error', error: { type: 'api_error', message: String(message) } });
+          const message = String(parsed.response?.error?.message ?? parsed.error?.message ?? parsed.message ?? '上游响应失败');
+          const detail = isTransientUpstreamError(message) && !clientRetryablePattern.test(message) ? `502 server_error: ${message}` : message;
+          send('error', { type: 'error', error: { type: 'api_error', message: detail } });
+          return;
         }
       }
     }
@@ -292,25 +295,152 @@ async function streamResponses(upstream: Response, reply: FastifyReply, model: s
     send('message_stop', { type: 'message_stop' });
   } catch (error) {
     if (!out.destroyed && (error as Error)?.name !== 'AbortError') {
-      send('error', { type: 'error', error: { type: 'api_error', message: error instanceof Error ? error.message : String(error) } });
+      const message = error instanceof Error ? error.message : String(error);
+      send('error', { type: 'error', error: { type: 'api_error', message: `502 server_error: ${message}` } });
     }
   } finally {
     if (!out.destroyed) out.end();
   }
 }
 
-export function registerGateway(app: FastifyInstance) {
+const retryableStatuses = new Set([408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 529]);
+const transientErrorPattern = /upstream|http\/?2|stream\s*(failed|closed|reset|interrupted|ended|error)|econnreset|econnrefused|etimedout|epipe|enotfound|eai_again|socket hang up|other side closed|terminated|fetch failed|network.?error|connection.?(error|refused|lost|reset|closed)|timed?\s*out|timeout|reset before headers|overloaded|rate.?limit|too many requests|service.?unavailable|bad gateway|gateway timeout|internal.?error|server.?error|temporarily unavailable|premature close|unexpected eof|ended without|\b(429|500|502|503|504|520|521|522|524|529)\b/i;
+const clientRetryablePattern = /overloaded|rate.?limit|too many requests|service.?unavailable|server.?error|internal.?error|connection.?error|\b(429|500|502|503|504)\b/i;
+
+export function isTransientUpstreamError(message: string | null | undefined): boolean {
+  return Boolean(message && transientErrorPattern.test(message));
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function retryDelayMs(attempt: number, retryAfterHeader: string | null, baseMs: number) {
+  const seconds = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 15_000);
+  return Math.min(baseMs * 2 ** attempt, 10_000);
+}
+
+export async function fetchWithRetry(url: string, init: RequestInit, signal: AbortSignal, options: { maxAttempts?: number; baseDelayMs?: number } = {}): Promise<Response> {
+  const maxAttempts = options.maxAttempts ?? 4;
+  const baseDelayMs = options.baseDelayMs ?? 1000;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, { ...init, signal });
+      if (!retryableStatuses.has(response.status) || attempt === maxAttempts - 1) return response;
+      const delay = retryDelayMs(attempt, response.headers.get('retry-after'), baseDelayMs);
+      await response.body?.cancel().catch(() => undefined);
+      await waitAbortable(delay, signal);
+    } catch (error) {
+      if (signal.aborted || (error as Error)?.name === 'AbortError') throw error;
+      lastError = error;
+      if (attempt === maxAttempts - 1) break;
+      await waitAbortable(retryDelayMs(attempt, null, baseDelayMs), signal);
+    }
+  }
+  const message = lastError instanceof Error ? lastError.message : String(lastError ?? 'upstream request failed');
+  return new Response(JSON.stringify({ type: 'error', error: { type: 'server_error', code: '502', message: `502 server_error: ${message}` } }), {
+    status: 502, headers: { 'content-type': 'application/json' },
+  });
+}
+
+export function normalizeSseErrorLine(line: string, protocol: Protocol): string {
+  if (!line.startsWith('data:')) return line;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return line;
+  let parsed: Block;
+  try { parsed = JSON.parse(payload); } catch { return line; }
+  const type = String(parsed.type ?? '');
+  if (type === 'error' && protocol === 'openai-responses') {
+    const msg = String(parsed.message ?? parsed.error?.message ?? '');
+    if (isTransientUpstreamError(msg) && !clientRetryablePattern.test(`${parsed.code ?? ''} ${msg}`)) {
+      parsed.code = 'server_error';
+      if (parsed.error && typeof parsed.error === 'object' && !parsed.error.code) parsed.error.code = 'server_error';
+      return `data: ${JSON.stringify(parsed)}`;
+    }
+    return line;
+  }
+  if (type === 'response.failed' && parsed.response?.error) {
+    const err = parsed.response.error;
+    const msg = String(err.message ?? '');
+    if (isTransientUpstreamError(msg) && !clientRetryablePattern.test(`${err.code ?? ''} ${msg}`)) {
+      err.code = 'server_error';
+      return `data: ${JSON.stringify(parsed)}`;
+    }
+    return line;
+  }
+  if (parsed.error && typeof parsed.error === 'object') {
+    const msg = String(parsed.error.message ?? '');
+    if (isTransientUpstreamError(msg) && !clientRetryablePattern.test(`${parsed.error.code ?? ''} ${parsed.error.type ?? ''} ${msg}`)) {
+      if (protocol === 'anthropic-messages') parsed.error.message = `502 server_error: ${msg}`;
+      else parsed.error.code = 'server_error';
+      return `data: ${JSON.stringify(parsed)}`;
+    }
+  }
+  return line;
+}
+
+function streamBreakEvent(protocol: Protocol, message: string): string {
+  const detail = `502 server_error: ${message}`;
+  if (protocol === 'openai-responses') return `event: error\ndata: ${JSON.stringify({ type: 'error', code: 'server_error', message: detail })}\n\n`;
+  if (protocol === 'anthropic-messages') return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: detail } })}\n\n`;
+  return `data: ${JSON.stringify({ error: { code: 'server_error', type: 'server_error', message: detail } })}\n\n`;
+}
+
+async function relaySse(upstream: Response, reply: FastifyReply, protocol: Protocol) {
+  reply.hijack();
+  const out = reply.raw;
+  out.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
+      if (out.destroyed) break;
+      buffer += decoder.decode(chunk, { stream: true });
+      let split;
+      while ((split = buffer.indexOf('\n')) >= 0) {
+        const rawLine = buffer.slice(0, split);
+        buffer = buffer.slice(split + 1);
+        const endsCr = rawLine.endsWith('\r');
+        const clean = endsCr ? rawLine.slice(0, -1) : rawLine;
+        const normalized = normalizeSseErrorLine(clean, protocol);
+        if (!out.destroyed) out.write(`${normalized}${endsCr ? '\r' : ''}\n`);
+      }
+    }
+    const tail = buffer + decoder.decode();
+    if (tail && !out.destroyed) out.write(normalizeSseErrorLine(tail, protocol));
+  } catch (error) {
+    if (!out.destroyed && (error as Error)?.name !== 'AbortError') {
+      const msg = error instanceof Error ? error.message : String(error);
+      out.write(streamBreakEvent(protocol, msg));
+    }
+  } finally {
+    if (!out.destroyed) out.end();
+  }
+}
+
+export function registerGateway(app: FastifyInstance, retryOptions: { maxAttempts?: number; baseDelayMs?: number } = {}) {
   const relay = async (route: Route, endpoint: string, body: Block, reply: FastifyReply, inboundBeta?: string) => {
     const anthropic = route.provider.protocol === 'anthropic-messages';
     const base = route.provider.baseUrl.replace(/\/+$/, '');
     const abort = new AbortController();
     reply.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
-    const upstream = await fetch(`${base}${anthropic && !base.endsWith('/v1') ? '/v1' : ''}/${endpoint}`, {
-      method: 'POST', redirect: 'error', signal: abort.signal,
+    const upstream = await fetchWithRetry(`${base}${anthropic && !base.endsWith('/v1') ? '/v1' : ''}/${endpoint}`, {
+      method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json', ...(anthropic ? { 'x-api-key': route.provider.apiKey, 'anthropic-version': '2023-06-01', ...(inboundBeta ? { 'anthropic-beta': inboundBeta } : {}) } : { authorization: `Bearer ${route.provider.apiKey}` }) },
       body: JSON.stringify({ ...body, model: route.model }),
-    });
-    return reply.code(upstream.status).type(upstream.headers.get('content-type') ?? 'application/json').send(upstream.body ? Readable.fromWeb(upstream.body) : '');
+    }, abort.signal, retryOptions);
+    const contentType = upstream.headers.get('content-type') ?? 'application/json';
+    if (upstream.ok && upstream.body && contentType.includes('text/event-stream')) {
+      return relaySse(upstream, reply, route.provider.protocol);
+    }
+    return reply.code(upstream.status).type(contentType).send(upstream.body ? Readable.fromWeb(upstream.body) : '');
   };
   for (const [protocol, endpoint] of [['openai-chat', 'chat/completions'], ['openai-responses', 'responses']] as const) {
     app.post<{ Params: { token: string } }>(`/gateway/:token/v1/${endpoint}`, async (request, reply) => {
@@ -332,12 +462,11 @@ export function registerGateway(app: FastifyInstance) {
     const abort = new AbortController();
     reply.raw.once('close', () => { if (!reply.raw.writableEnded) abort.abort(); });
     if (route.provider.protocol === 'openai-responses') {
-      const upstream = await fetch(`${route.provider.baseUrl}/responses`, {
+      const upstream = await fetchWithRetry(`${route.provider.baseUrl.replace(/\/+$/, '')}/responses`, {
         method: 'POST', redirect: 'error',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${route.provider.apiKey}` },
         body: JSON.stringify(toResponses(body, model)),
-        signal: abort.signal,
-      });
+      }, abort.signal, retryOptions);
       if (!upstream.ok) {
         const detail = await upstream.text();
         return reply.code(upstream.status).send({ type: 'error', error: { type: 'api_error', message: detail.slice(0, 2000) } });
@@ -345,12 +474,11 @@ export function registerGateway(app: FastifyInstance) {
       if (body.stream) return streamResponses(upstream, reply, model);
       return fromResponses(await upstream.json() as Block, model);
     }
-    const sendUpstream = (includeUsage: boolean) => fetch(`${route.provider.baseUrl}/chat/completions`, {
+    const sendUpstream = (includeUsage: boolean) => fetchWithRetry(`${route.provider.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST', redirect: 'error',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${route.provider.apiKey}` },
       body: JSON.stringify(toChat(body, model, { includeUsage })),
-      signal: abort.signal,
-    });
+    }, abort.signal, retryOptions);
     let upstream = await sendUpstream(true);
     if (upstream.status === 400 && body.stream) {
       const detail = await upstream.text();

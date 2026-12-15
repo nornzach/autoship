@@ -297,14 +297,15 @@ function Attention({ detail }: { detail: RunDetail }) {
   </div>;
   const kind = run.waiting?.kind ?? 'question';
   const question = kind === 'question', stepFailed = kind === 'step_failed' || kind === 'plan_input', budget = kind === 'budget';
-  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? '可选：补充说明，重新跑这个节点' : budget ? '可选：补充说明后继续运行' : '可选：告诉 agent 该怎么改，再来一轮';
+  const dailyCap = budget && run.waiting?.cap === 'daily';
+  const placeholder = question ? '回答它，会带着你的回答重新判断' : stepFailed ? '可选：补充说明，重新跑这个节点' : dailyCap ? '每日上限需到「设置 → 系统」调整后才能继续' : budget ? '可选：补充说明后继续运行' : '可选：告诉 agent 该怎么改，再来一轮';
   return <div className="attention">
     <div className="attention-title"><CircleAlert size={17} />{question ? '它在问你' : waitingLabel[kind]}</div>
     <Markdown>{run.waiting?.message ?? ''}</Markdown>
-    {budget && <Link className="link small" to="/settings/system">去调整费用上限 →</Link>}
+    {budget && <Link className={dailyCap ? 'link' : 'link small'} to="/settings/system">{dailyCap ? '去「设置 → 系统」提高每日上限 →' : '去调整费用上限 →'}</Link>}
     <Textarea rows={3} placeholder={placeholder} value={message} onChange={event => setMessage(event.target.value)} />
-    <div className="row wrap"><button className="primary" disabled={busy || question && !message.trim()} onClick={() => retry.mutate({})}>
-      {question ? '回答并继续' : stepFailed ? '重新检查' : budget ? '继续运行' : '再来一轮'}</button>
+    <div className="row wrap">{!dailyCap && <button className="primary" disabled={busy || question && !message.trim()} onClick={() => retry.mutate({})}>
+      {question ? '回答并继续' : stepFailed ? '重新检查' : budget ? '继续运行' : '再来一轮'}</button>}
       {kind === 'stuck' && run.verify && !run.verify.passed && <button disabled={busy} onClick={() => retry.mutate({ phase: 'verify' })}>只重新验证</button>}
       {stepFailed && <button disabled={busy} onClick={() => retry.mutate({ skip: true })}>忽略，继续</button>}
       <button className="ghost" disabled={busy} onClick={() => setConfirmGiveUp(true)}>结束</button></div>

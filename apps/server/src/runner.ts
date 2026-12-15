@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { AgentId, Execution, ModelChoice, Session, Usage } from '../../../packages/contracts/src/index.js';
 import { workbenchImage } from '../../../packages/contracts/src/index.js';
@@ -10,7 +9,7 @@ import type { ResolvedProvider } from './agents.js';
 import { containerArgs, containerUrl, removeContainer, restoreOwnership } from './docker.js';
 import type { ContainerMount, TestNetwork } from './docker.js';
 import { flush, publish, record } from './events.js';
-import { isGatewayListening, openGateway } from './gateway.js';
+import { isGatewayListening, isTransientUpstreamError, openGateway } from './gateway.js';
 import { runDir } from './git.js';
 import { run, tail } from './process.js';
 import { addUsage, emptyUsage, finishSession, getProvider, startSession } from './store.js';
@@ -89,9 +88,21 @@ async function prepareAgent(request: AgentRequest, agentDir: string, readOnly: b
 const dialogueIdleMs = 10 * 60_000;
 const sessionIdleMs = 30 * 60_000;
 const commandIdleMs = 30 * 60_000;
+const dialogueRetryDelaysMs = [3000, 6000];
 
-export async function runDialogue(request: AgentRequest, signal: AbortSignal, onUsage?: (usage: Usage) => void) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'autoship-dialogue-'));
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function runDialogueOnce(request: AgentRequest, signal: AbortSignal, onUsage?: (usage: Usage) => void) {
+  const tmpRoot = path.join(config.home, 'tmp');
+  await mkdir(tmpRoot, { recursive: true });
+  const directory = await mkdtemp(path.join(tmpRoot, 'dialogue-'));
   try {
     const agent = adapter(request.agent);
     const launch = await prepareAgent(request, directory, true, true);
@@ -126,6 +137,19 @@ export async function runDialogue(request: AgentRequest, signal: AbortSignal, on
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
+export async function runDialogue(request: AgentRequest, signal: AbortSignal, onUsage?: (usage: Usage) => void) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runDialogueOnce(request, signal, onUsage);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught);
+      const delay = dialogueRetryDelaysMs[attempt];
+      if (signal.aborted || delay === undefined || !isTransientUpstreamError(message)) throw caught;
+      await sleepAbortable(delay, signal);
+    }
+  }
+}
+
 async function dockerTask(input: { name: string; image: string; runId: string; role: string; cache: string | null; stack?: TestNetwork;
   workspace: string; repositoryPaths: string[]; mounts?: ContainerMount[]; command: [string, ...string[]]; protectTaskFiles?: boolean }, options: NonNullable<Parameters<typeof run>[2]>) {
   const root = await realpath(input.workspace);
@@ -152,7 +176,7 @@ async function dockerTask(input: { name: string; image: string; runId: string; r
       await rm(input.workspace, { recursive: true, force: true });
       throw new Error('容器替换了 Git 元数据或工作区；已丢弃该工作区，不会交付');
     }
-    await restoreOwnership(input.image, [input.workspace]);
+    await restoreOwnership(workbenchImage, [input.workspace], input.image);
     return result;
   } finally { options.signal?.removeEventListener('abort', onAbort); }
 }

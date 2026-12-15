@@ -125,13 +125,13 @@ export async function moveToBase(project: Project, dir: string, branch: string, 
   await git(dir, ['fetch', '-q', mirrorDir(project), `+refs/heads/${project.baseBranch}:refs/autoship/base`]);
   await git(dir, ['add', '-A']);
   await git(dir, ['reset', '-q', '--soft', oldBase]);
-  const staged = await run('git', ['-c', 'safe.directory=*', 'diff', '--cached', '--quiet'], { cwd: dir });
+  const staged = await run('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', 'diff', '--cached', '--quiet'], { cwd: dir });
   if (staged.code === 0) {
     await git(dir, ['reset', '-q', '--hard', newBase]);
     return { conflicts: [] as string[] };
   }
   await git(dir, ['commit', '-q', '--no-verify', '-m', 'autoship: work in progress']);
-  const rebased = await run('git', ['-c', 'safe.directory=*', 'rebase', '-q', '--onto', newBase, oldBase], { cwd: dir, signal: cancellation.getStore() });
+  const rebased = await run('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', 'rebase', '-q', '--onto', newBase, oldBase], { cwd: dir, signal: cancellation.getStore() });
   if (rebased.code === 0) {
     await git(dir, ['reset', '-q', '--soft', newBase]);
     return { conflicts: [] as string[] };
@@ -172,7 +172,7 @@ export async function diff(dir: string, baseSha: string, prefix = ''): Promise<{
 
 export async function commit(dir: string, message: string) {
   await git(dir, ['add', '-A']);
-  const staged = await run('git', ['-c', 'safe.directory=*', 'diff', '--cached', '--quiet'], { cwd: dir });
+  const staged = await run('git', ['-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', 'diff', '--cached', '--quiet'], { cwd: dir });
   if (staged.code === 1) await git(dir, ['commit', '-q', '--no-verify', '-m', message]);
   return git(dir, ['rev-parse', 'HEAD']);
 }

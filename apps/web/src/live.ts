@@ -129,14 +129,24 @@ export function useRunEvents(runId: string) {
       };
     };
     open();
-    void api<RunEvent[]>(`/runs/${runId}/events?after=0`).then(history => {
-      if (!alive) return;
-      loaded = true;
-      merge([...history, ...pending]);
-    }).catch(() => { loaded = true; });
+    let historyTimer: ReturnType<typeof setTimeout> | null = null;
+    const loadHistory = (attempt: number) => {
+      void api<RunEvent[]>(`/runs/${runId}/events?after=0`).then(history => {
+        if (!alive) return;
+        loaded = true;
+        merge([...history, ...pending]);
+      }).catch(() => {
+        if (!alive) return;
+        if (attempt < 3) { historyTimer = setTimeout(() => loadHistory(attempt + 1), 1000 * (attempt + 1)); return; }
+        loaded = true;
+        merge(pending);
+      });
+    };
+    loadHistory(0);
     return () => {
       alive = false;
       if (retryTimer) clearTimeout(retryTimer);
+      if (historyTimer) clearTimeout(historyTimer);
       runSource?.close();
     };
   }, [runId]);

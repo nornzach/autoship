@@ -228,7 +228,7 @@ test('scheduler intake, PR verification and saved project acceptance', async con
       githubFetch.mock.mockImplementation(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
         const url = new URL(String(input)).pathname;
         if (init?.method === 'PUT' && url.endsWith('/merge')) { writes++; await cancel(); return Response.json({ sha: externalSha, merged: true }); }
-        if (url.endsWith('/check-runs')) { if (cancelAt === 'checks') await cancel(); return Response.json({ check_runs: [] }); }
+        if (url.endsWith('/check-runs')) { if (cancelAt === 'checks') await cancel(); return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success', name: 'ci' }] }); }
         if (url.endsWith('/status')) return Response.json({ statuses: [], state: 'success' });
         assert.ok(url.endsWith('/pulls/55'), url);
         return Response.json({ head: { sha: headUpdate.headSha }, base: { ref: 'main' }, merged: false, state: 'open' });
@@ -239,6 +239,33 @@ test('scheduler intake, PR verification and saved project acceptance', async con
       const actions = await store.listActions(id);
       assert.equal(actions[0]?.status, cancelAt === 'checks' ? 'pending' : 'done');
       assert.equal(actions[1]?.status, 'pending');
+    }
+
+    // CI 'none' 宽限：CI 未注册时不得立即合并，先重排；宽限期满后才放行（防 9d80a77 那类回归）
+    {
+      const id = await store.createRun(ghProject, pr.id, { phase: 'deliver', decision: rejected.decision! });
+      await store.patchRun(id, { status: 'running', base_sha: headUpdate.headSha, round: 1 });
+      const heads = [{ path: '.', sha: headUpdate.headSha }];
+      await store.patchRun(id, { verify: { round: 1, passed: true, repositories: heads, commands: [], inputKey: verificationKey(ghProject, (await store.getRun(id))!, heads)! } });
+      await store.addActions(id, [{ kind: 'merge', level: 'auto', payload: { number: 55, sha: headUpdate.headSha } }]);
+      let merged = 0;
+      githubFetch.mock.mockImplementation(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = new URL(String(input)).pathname;
+        if (init?.method === 'PUT' && url.endsWith('/merge')) { merged++; return Response.json({ sha: headUpdate.headSha, merged: true }); }
+        if (url.endsWith('/check-runs')) return Response.json({ check_runs: [] });
+        if (url.endsWith('/status')) return Response.json({ statuses: [], state: 'success' });
+        return Response.json({ head: { sha: headUpdate.headSha }, base: { ref: 'main' }, merged: false, state: 'open' });
+      });
+      await processRun(id);
+      assert.equal((await store.getRun(id))?.status, 'queued');
+      assert.equal(merged, 0);
+      const mergeAction = (await store.listActions(id))[0]!;
+      assert.ok(Number(mergeAction.payload.ciNoneSince) > 0);
+      await store.patchAction(mergeAction.id, { payload: { ...mergeAction.payload, ciNoneSince: Date.now() - 31_000 } });
+      await store.patchRun(id, { status: 'running' });
+      await processRun(id);
+      assert.equal(merged, 1);
+      await store.cancelRun(id);
     }
 
     const created = await app.inject({ method: 'POST', url: '/api/projects', cookies, payload: { name: 'acceptance', localPath: local, baseBranch: 'main', settings: { execution: 'host' } } });
@@ -407,12 +434,18 @@ test('scheduler intake, PR verification and saved project acceptance', async con
     await store.setSetting('maxRunCostUsd', null);
 
     const wrongPw = await app.inject({ method: 'POST', url: '/api/settings/password', cookies, payload: { currentPassword: 'wrong', newPassword: 'new-password-123' } });
-    assert.equal(wrongPw.statusCode, 401);
+    assert.equal(wrongPw.statusCode, 403);
     const jobsRes = await app.inject({ method: 'GET', url: '/api/jobs', cookies });
     assert.equal(jobsRes.statusCode, 200);
     assert.ok(Array.isArray(jobsRes.json()));
     const monRes = await app.inject({ method: 'GET', url: '/api/monitor', cookies });
     assert.equal(monRes.statusCode, 200);
     assert.equal(typeof monRes.json().usage.todayCostUsd, 'number');
+
+    // 登录限流：连续 10 次错密码后第 11 次应 429（修复 until=0 恒重置计数、429 不可达的死代码）
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password: 'definitely-wrong' } })).statusCode, 401);
+    }
+    assert.equal((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password: 'definitely-wrong' } })).statusCode, 429);
   } finally { await app.close(); await db.pool.end(); }
 });

@@ -19,6 +19,18 @@ envval() {
   printf '%s' "${value:-$fallback}"
 }
 
+upsert_env() {
+  local name=$1 value=$2
+  touch .env
+  if grep -q "^${name}=" .env; then
+    sed -i.bak "s|^${name}=.*|${name}=${value}|" .env && rm -f .env.bak
+  else
+    printf '%s=%s\n' "$name" "$value" >> .env
+  fi
+}
+
+rand_pass() { openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
 DATABASE_URL=$(envval DATABASE_URL 'mysql://root@127.0.0.1:3306/autoship')
 HOST=$(envval HOST 127.0.0.1)
 PORT=$(envval PORT 4100)
@@ -64,27 +76,45 @@ else
   die "DATABASE_URL 格式不对：$DATABASE_URL。应类似 mysql://root@127.0.0.1:3306/autoship"
 fi
 
+wait_mysql() {
+  for _ in $(seq 1 60); do
+    docker exec autoship-mysql mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  die "MySQL 容器两分钟内没有就绪。查看日志：docker logs autoship-mysql"
+}
+
 if port_open "$DB_HOST" "$DB_PORT"; then
   say "数据库已在 $DB_HOST:$DB_PORT 运行"
 elif [[ $DB_HOST != 127.0.0.1 && $DB_HOST != localhost ]]; then
   die "连不上数据库 $DB_HOST:$DB_PORT。请确认它在运行，或修改 .env 里的 DATABASE_URL。"
+elif docker container inspect autoship-mysql >/dev/null 2>&1; then
+  ensure_docker || die "Docker 不可用，无法启动已有的 autoship-mysql 容器。"
+  say "启动已有的 MySQL 容器 autoship-mysql"
+  docker start autoship-mysql >/dev/null
+  wait_mysql
+  # 既有空密码容器：设上随机密码并写回 .env，控制库不应对同 bridge 的 agent 容器敞开
+  DB_PASS=$(envval AUTOSHIP_DB_PASSWORD '')
+  if [ -z "$DB_PASS" ] && docker exec autoship-mysql mysql -uroot -e 'SELECT 1' >/dev/null 2>&1; then
+    DB_PASS=$(rand_pass)
+    if docker exec autoship-mysql mysql -uroot -e "ALTER USER 'root'@'%' IDENTIFIED BY '${DB_PASS}'; ALTER USER 'root'@'localhost' IDENTIFIED BY '${DB_PASS}'; FLUSH PRIVILEGES;" >/dev/null 2>&1; then
+      upsert_env AUTOSHIP_DB_PASSWORD "$DB_PASS"
+      upsert_env DATABASE_URL "mysql://root:${DB_PASS}@127.0.0.1:${DB_PORT}/autoship"
+    fi
+  fi
 elif [[ $DB_AUTH == *:* ]]; then
   die "本机 $DB_PORT 端口没有 MySQL 在监听，而 DATABASE_URL 带了密码，无法替你自动创建。请先启动该 MySQL，或去掉密码用自动创建的库。"
 else
   ensure_docker || die "本机没有可用的 MySQL，也没有可用的 Docker 来自动运行一个。请安装 Docker（macOS 推荐 brew install colima docker && colima start；Linux 见 docs.docker.com/engine/install），或自行安装 MySQL 8.4 后重试。"
-  say "用 Docker 启动 MySQL 8.4（数据保存在 Docker 卷 autoship-mysql 里）"
-  if docker container inspect autoship-mysql >/dev/null 2>&1; then
-    docker start autoship-mysql >/dev/null
-  else
-    docker run -d --name autoship-mysql --restart unless-stopped \
-      -p "127.0.0.1:$DB_PORT:3306" -v autoship-mysql:/var/lib/mysql \
-      -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.4 >/dev/null
-  fi
-  for _ in $(seq 1 60); do
-    docker exec autoship-mysql mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 && break
-    sleep 2
-  done
-  docker exec autoship-mysql mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 || die "MySQL 容器两分钟内没有就绪。查看日志：docker logs autoship-mysql"
+  say "用 Docker 启动 MySQL 8.4（随机 root 密码 + 专用网络，数据保存在卷 autoship-mysql 里）"
+  DB_PASS=$(rand_pass)
+  docker network create autoship-db >/dev/null 2>&1 || true
+  docker run -d --name autoship-mysql --network autoship-db --restart unless-stopped \
+    -p "127.0.0.1:$DB_PORT:3306" -v autoship-mysql:/var/lib/mysql \
+    -e MYSQL_ROOT_PASSWORD="$DB_PASS" mysql:8.4 >/dev/null
+  wait_mysql
+  upsert_env AUTOSHIP_DB_PASSWORD "$DB_PASS"
+  upsert_env DATABASE_URL "mysql://root:${DB_PASS}@127.0.0.1:${DB_PORT}/autoship"
 fi
 
 # Docker 执行环境（可选）：装了就顺手拉起来，没有也不影响宿主机模式。

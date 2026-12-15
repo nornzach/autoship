@@ -136,7 +136,10 @@ const pi: Adapter = {
     return {
       args: [...args, '--provider', 'autoship', '--model', model, ...message],
       env: { PI_CODING_AGENT_DIR: `${sessionDir}/pi`, PI_OFFLINE: '1', AUTOSHIP_MODEL_KEY: provider.apiKey },
-      files: [{ path: 'pi/models.json', content: JSON.stringify(models, null, 2) }],
+      files: [
+        { path: 'pi/models.json', content: JSON.stringify(models, null, 2) },
+        { path: 'pi/settings.json', content: JSON.stringify({ retry: { enabled: true, maxRetries: 5, baseDelayMs: 2000 } }, null, 2) },
+      ],
     };
   },
   parser() {

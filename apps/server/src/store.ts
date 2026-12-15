@@ -407,7 +407,8 @@ export async function resolveAction(actionId: string, status: 'approved' | 'reje
 
 export async function retryFailedActions(runId: string) {
   await exec(`UPDATE actions SET status = CASE WHEN level = 'ask' THEN 'approved' ELSE 'pending' END, error = NULL,
-    result = CASE WHEN kind = 'release' THEN JSON_REMOVE(result, '$.reruns', '$.message') ELSE result END WHERE run_id = ? AND status = 'failed'`, [runId]);
+    result = CASE WHEN kind = 'release' THEN JSON_REMOVE(result, '$.reruns', '$.message') ELSE result END,
+    payload = JSON_REMOVE(payload, '$.ciWaitSince', '$.ciNoneSince') WHERE run_id = ? AND status = 'failed'`, [runId]);
 }
 
 export async function applyPrFeedback(runId: string, running = false) {

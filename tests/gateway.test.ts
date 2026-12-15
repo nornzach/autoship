@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import { fromChat, fromResponses, openGateway, registerGateway, toChat, toResponses } from '../apps/server/src/gateway.js';
+import { fromChat, fromResponses, isTransientUpstreamError, normalizeSseErrorLine, openGateway, registerGateway, toChat, toResponses } from '../apps/server/src/gateway.js';
 import type { ResolvedProvider } from '../apps/server/src/agents.js';
 
 test('isolated native sessions have a revocable capability for one model, not a provider credential', async context => {
@@ -121,4 +121,68 @@ test('anthropic requests and responses translate cleanly to and from openai-resp
   assert.match(res.body, /text_delta/);
   assert.match(res.body, /input_json_delta/);
   assert.match(res.body, /"stop_reason":"tool_use"/);
+});
+
+test('gateway retries transient upstream failures and normalizes mid-stream HTTP/2 errors for agent retry', async context => {
+  const app = Fastify();
+  registerGateway(app, { maxAttempts: 3, baseDelayMs: 1 });
+  context.after(() => app.close());
+  const session = openGateway({ protocol: 'openai-responses', baseUrl: 'https://provider.invalid/v1', apiKey: 'secret' } as ResolvedProvider, 'openai-responses', 'infron/a-6.3');
+  context.after(() => session.close());
+
+  let calls = 0;
+  context.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 1) throw new TypeError('fetch failed');
+    if (calls === 2) return new Response('bad gateway', { status: 502 });
+    const sse = [
+      'event: response.output_text.delta',
+      `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'partial' })}`,
+      '',
+      'event: error',
+      `data: ${JSON.stringify({ type: 'error', code: null, message: 'Upstream HTTP/2 stream failed' })}`,
+      '',
+    ].join('\n');
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const res = await app.inject({ method: 'POST', url: `${new URL(session.url).pathname}/responses`, payload: { stream: true, input: 'hi' } });
+  assert.equal(calls, 3);
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /"code":"server_error"/);
+  assert.match(res.body, /Upstream HTTP\/2 stream failed/);
+
+  // Permanent errors must pass through untouched so agents fail fast
+  const permanent = `data: ${JSON.stringify({ type: 'error', code: 'invalid_request_error', message: 'Invalid model' })}`;
+  assert.equal(normalizeSseErrorLine(permanent, 'openai-responses'), permanent);
+  assert.equal(isTransientUpstreamError('Error Code null: Upstream HTTP/2 stream failed'), true);
+  assert.equal(isTransientUpstreamError('Invalid API key'), false);
+});
+
+test('gateway emits a retryable SSE error if the upstream stream drops mid-flight', async context => {
+  const app = Fastify();
+  registerGateway(app, { maxAttempts: 1, baseDelayMs: 1 });
+  context.after(() => app.close());
+  const session = openGateway({ protocol: 'openai-responses', baseUrl: 'https://provider.invalid/v1', apiKey: 'secret' } as ResolvedProvider, 'openai-responses', 'infron/a-6.3');
+  context.after(() => session.close());
+
+  context.mock.method(globalThis, 'fetch', async () => {
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'hi' })}\n\n`));
+          return;
+        }
+        controller.error(new Error('terminated'));
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const res = await app.inject({ method: 'POST', url: `${new URL(session.url).pathname}/responses`, payload: { stream: true, input: 'hi' } });
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /"code":"server_error"/);
+  assert.match(res.body, /terminated/);
 });

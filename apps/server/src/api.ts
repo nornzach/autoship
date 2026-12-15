@@ -317,17 +317,60 @@ export function registerApi(app: FastifyInstance) {
     await openSession(request, reply);
     return { ok: true };
   });
-  const loginFailures = new Map<string, { count: number; until: number }>();
+  const loginFailures = new Map<string, { count: number; strikes: number; until: number; updatedAt: number }>();
+  const globalLoginFailures: number[] = [];
+  let globalLoginLockUntil = 0;
+  const maxIpAttempts = Math.max(3, Number(process.env.AUTOSHIP_LOGIN_MAX_ATTEMPTS ?? 10) || 10);
+  const maxGlobalAttempts = Math.max(maxIpAttempts, Number(process.env.AUTOSHIP_LOGIN_GLOBAL_MAX ?? 25) || 25);
+  const globalWindowMs = 10 * 60_000;
+  const lockoutDurationsMs = [5 * 60_000, 15 * 60_000, 60 * 60_000];
+
   app.post('/api/auth/login', async (request, reply) => {
+    const now = Date.now();
+    if (globalLoginLockUntil > now) {
+      const waitSec = Math.max(1, Math.ceil((globalLoginLockUntil - now) / 1000));
+      reply.header('retry-after', String(waitSec));
+      fail(429, `系统检测到高频登录异常，已临时保护锁定，请 ${Math.ceil(waitSec / 60)} 分钟后再试`);
+    }
     const ip = request.ip;
     const state = loginFailures.get(ip);
-    if (state && state.until > Date.now()) fail(429, '密码错误次数过多，请一分钟后再试');
+    if (state && state.until > now) {
+      const waitSec = Math.max(1, Math.ceil((state.until - now) / 1000));
+      reply.header('retry-after', String(waitSec));
+      fail(429, `密码错误次数过多，请 ${Math.ceil(waitSec / 60)} 分钟后再试`);
+    }
     if (!await checkPassword(String((request.body as any)?.password ?? ''))) {
-      const count = (state && state.until <= Date.now() ? 0 : state?.count ?? 0) + 1;
-      loginFailures.set(ip, { count, until: count >= 10 ? Date.now() + 60_000 : 0 });
+      // 防止海量源 IP 撑爆内存
+      if (loginFailures.size >= 10_000) {
+        for (const [k, v] of loginFailures) {
+          if (v.until <= now && now - v.updatedAt > 60 * 60_000) loginFailures.delete(k);
+        }
+      }
+      const expired = Boolean(state && state.until !== 0 && state.until <= now);
+      const count = (expired ? 0 : state?.count ?? 0) + 1;
+      const prevStrikes = state?.strikes ?? 0;
+      let strikes = prevStrikes;
+      let until = 0;
+      if (count >= maxIpAttempts) {
+        strikes = prevStrikes + 1;
+        const duration = lockoutDurationsMs[Math.min(strikes - 1, lockoutDurationsMs.length - 1)]!;
+        until = now + duration;
+      }
+      loginFailures.set(ip, { count, strikes, until, updatedAt: now });
+
+      // 全局分布式爆破熔断（防跨 IP 僵尸网络撞库单口令）
+      while (globalLoginFailures.length > 0 && now - globalLoginFailures[0]! > globalWindowMs) {
+        globalLoginFailures.shift();
+      }
+      globalLoginFailures.push(now);
+      if (globalLoginFailures.length >= maxGlobalAttempts) {
+        globalLoginLockUntil = now + 15 * 60_000;
+        globalLoginFailures.length = 0;
+      }
       fail(401, '密码不对');
     }
     loginFailures.delete(ip);
+    globalLoginFailures.length = 0;
     await openSession(request, reply);
     return { ok: true };
   });
@@ -696,7 +739,7 @@ export function registerApi(app: FastifyInstance) {
   });
   app.post('/api/settings/password', async request => {
     const body = request.body as { currentPassword?: string; newPassword?: string };
-    if (!await checkPassword(String(body?.currentPassword ?? ''))) fail(401, '当前密码不对');
+    if (!await checkPassword(String(body?.currentPassword ?? ''))) fail(403, '当前密码不对');
     const next = text(body?.newPassword, '新密码', 200);
     if (next.length < 8) fail(400, '新密码至少 8 位');
     await setPassword(next);

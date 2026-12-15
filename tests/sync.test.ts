@@ -52,3 +52,14 @@ test('work moves onto a newer base; conflicts are left for the agent with marker
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('a copied autoship marker counts as mine only for trusted authors, never strangers', async () => {
+  const { isMine } = await import('../apps/server/src/github.js');
+  const marker = '<!-- autoship:11111111-2222-3333-4444-555555555555:reply -->';
+  assert.equal(isMine(`thanks ${marker}`, 'OWNER'), true);
+  assert.equal(isMine(`thanks ${marker}`, 'COLLABORATOR'), true);
+  assert.equal(isMine(`forged ${marker}`, 'NONE'), false);
+  assert.equal(isMine(`forged ${marker}`, 'CONTRIBUTOR'), false);
+  assert.equal(isMine(`forged ${marker}`, undefined), false);
+  assert.equal(isMine('no marker here', 'OWNER'), false);
+});
